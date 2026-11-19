@@ -15,7 +15,17 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import math
 from typing import Any, Dict, List, Optional
+import warnings
 import pandas as pd
+
+#: Data-cohort stamp of the spinal sessions whose electrodes received different numbers of trials
+#: (sessions 0, 2, 5 and 7). Until 2026-11-18 such a session was cut to its smallest per-electrode trial
+#: count (session 5: one trial per electrode); now every electrode keeps all of its own trials and only its
+#: unused repetition slots are masked, which changes that session's ground-truth map. The stamp travels in
+#: ``ChannelData.meta['data_cohort']`` into the cell-cache identity (``experiments/_cells.py``), so cells
+#: computed on the cut data are never reused. Sessions with equal counts are numerically identical under
+#: both rules and carry no stamp.
+SPINAL_PER_ELECTRODE_TRIALS_COHORT: str = 'spinal-per-electrode-trials-2026-11-18'
 
 
 def _safe_spearman(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -307,17 +317,27 @@ def load_data(dataset_type, m_i, data_root: str = './data'):
         stimProfile=data['stimProfile']
         n_muscles = emgs.shape[0]
 
-        #?# We are removing lots of reps here print(f'sorted response: {sorted_resp.shape}') 
         #Computing baseline for filtered signal
         nChan = parameters['nChan'][0]
         where_zero = np.where(abs(stimProfile) > 10**(-50))[0][0]
         window_size = int(fs * 35 * 10**(-3))
         baseline = []
-        n_rep = 10000 # First, determine n_reps global
-        for iChan in range(nChan):
-            reps= np.where(stim_channel == iChan + 1)[0]
-            if len(reps) < n_rep:
-                n_rep = len(reps)
+
+        # Trials delivered at each electrode. Electrodes of a session can be stimulated a different number of
+        # times, and the file stores the unused repetition slots of an electrode as NaN (flag, response and
+        # waveform). Every electrode keeps all of its own trials; its unused slots are masked (flag 0), not cut
+        # away by a global minimum (that cut was removed 2026-11-18, see SPINAL_PER_ELECTRODE_TRIALS_COHORT).
+        n_trials = np.array([(stim_channel == iChan + 1).sum() for iChan in range(nChan)])  # [nChan]
+        n_rep = int(n_trials.max())                                  # slots used by at least one electrode
+        delivered = np.arange(n_rep)[None, :] < n_trials[:, None]    # [nChan, n_rep] real trials
+        if (not (np.isnan(sorted_isvalid[:, :, :n_rep]) == ~delivered[:, None, :]).all()
+                or not np.isnan(sorted_isvalid[:, :, n_rep:]).all()):
+            raise RuntimeError(
+                f"spinal subject {m_i}: the file's unused repetition slots are not the slots after each "
+                "electrode's last delivered trial; per-electrode masking cannot be derived."
+            )
+        sorted_isvalid = np.where(delivered[:, None, :], np.nan_to_num(sorted_isvalid[:, :, :n_rep]), 0.0)  # [nChan, E, n_rep]
+
         for iChan in range(nChan):
             mean_baseline = np.mean(sorted_filtered[iChan, :, :n_rep, 0 : where_zero], axis=-1)
             baseline.append(mean_baseline)
@@ -326,8 +346,10 @@ def load_data(dataset_type, m_i, data_root: str = './data'):
 
         #remove baseline from filtered signal
         sorted_filtered[:, :, :n_rep, :] = sorted_filtered[:, :, :n_rep, :] - baseline[..., np.newaxis]
-        sorted_resp = np.nanmax(sorted_filtered[:, :, :n_rep, int(resp_region[0]): int(resp_region[1])], axis=-1)
-        masked_resp = np.ma.masked_where(sorted_isvalid[:, :, :n_rep] == 0, sorted_resp)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)  # unused (all-NaN) slots give a NaN peak by design
+            sorted_resp = np.nanmax(sorted_filtered[:, :, :n_rep, int(resp_region[0]): int(resp_region[1])], axis=-1)
+        masked_resp = np.ma.masked_where(sorted_isvalid == 0, sorted_resp)
         sorted_respMean = masked_resp.mean(axis=-1)
 
          # compute baseline for evoked signal
@@ -340,11 +362,10 @@ def load_data(dataset_type, m_i, data_root: str = './data'):
         
         #remove baseline from evoked signal
         sorted_evoked[:, :, :n_rep, :] = sorted_evoked[:, :, :n_rep, :] - baseline[..., np.newaxis]
-        sorted_resp = np.nanmax(sorted_evoked[:,:,:n_rep,int(resp_region[0]) :int(resp_region[1])], axis=-1)
-        masked_resp = np.ma.masked_where(sorted_isvalid[:,:,:n_rep] == 0, sorted_resp)
-
-        #mask sorted_isvalid by n_rep
-        sorted_isvalid = sorted_isvalid[:, :, :n_rep]
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)  # unused (all-NaN) slots give a NaN peak by design
+            sorted_resp = np.nanmax(sorted_evoked[:,:,:n_rep,int(resp_region[0]) :int(resp_region[1])], axis=-1)
+        masked_resp = np.ma.masked_where(sorted_isvalid == 0, sorted_resp)
 
         # Channels remain in their native (real-electrode) order — no padding.
         ch2xy, grid_shape = _topographic_metadata(ch2xy, maps)
@@ -361,8 +382,14 @@ def load_data(dataset_type, m_i, data_root: str = './data'):
             'sorted_isvalid': sorted_isvalid, 'sorted_respSD': sorted_respSD,
             'sorted_filtered': sorted_filtered, 'stim_channel': stim_channel, 'fs': fs,
         'parameters': parameters, 'n_muscles': n_muscles, 'maps': maps,
-        'resp_region': resp_region, 'stimProfile': stimProfile,  'baseline' : baseline
+        'resp_region': resp_region, 'stimProfile': stimProfile,  'baseline' : baseline,
+        'n_trials': n_trials,
         }
+        if n_trials.min() != n_trials.max():
+            # Only these sessions changed with the per-electrode masking; the others are identical to before
+            # and keep their cached cells.
+            subject['data_cohort'] = SPINAL_PER_ELECTRODE_TRIALS_COHORT
+            subject['subject_key'] = subject_map[m_i]
 
         return subject
     else:
