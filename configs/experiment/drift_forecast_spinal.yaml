@@ -1,0 +1,97 @@
+# Within-session drift forecasting on the rat3 spinal sessions (Hyp E, task-plan Step 4). PRE-REGISTERED HEADER: this
+# comment is committed before the first reading of any result, and fixes WHICH quantities are computed, nothing else.
+#
+# Nature. Descriptive only (log 2026-11-25, "pure diagnosis"): no margin, no tie rule, no verdict, no decision rule on
+# drift magnitude or wording. Results are reported as per-implant estimates; the text will not claim that a model
+# "tracks better", only report the estimates and their intervals.
+#
+# Task. One-sweep-ahead rolling-origin forecast. For each channel (implant x muscle) and each origin k, a model is fitted on
+# every trial of sweeps <= k and forecasts every stimulation of sweep k + 1 (the predictive of a new observation, raw-EMG
+# scale). Origins: k = 2, 3, ..., S - 1 (origins.first = 2, origins.stride = 1; S = the session's last sweep); ONE
+# origin set is shared by every model row of a channel. Inputs: electrode position (p0, p1) MinMax-scaled over the full
+# electrode grid, the raw sweep index t (never rescaled), and the response y. Response: `evoked`, the unfiltered per-trial
+# evoked peak, no isvalid filter, raw-EMG scale (not log-transformed).
+#
+# Estimand (per implant). For each channel c, the log ratio of the summed CRPS of two models over ALL rolling origins and
+# ALL target stimulations of that channel: log(sum CRPS_a / sum CRPS_b); negative = model a scores lower (better) than b.
+# Channels are weighted equally within an implant (the mean of the channel log ratios); the interval is a percentile
+# bootstrap over the implant's channels (bootstrap.n_boot resamples, bootstrap.ci_level). One estimate and interval per
+# implant and contrast; NO pooled test across implants and NO p-value.
+#
+# Contrasts (a vs b), with their roles:
+#   named   tabpfn_v2_5_t vs gp_static : the named comparison, TabPFN-2.5 given the sweep index against the lab's GP surrogate
+#                                         without time.
+#   beside  tabpfn_v2_5_t vs tabpfn_v2_5 : time vs no time within one model (the cross-family ratio above mixes that with
+#                                         "TabPFN vs GP"), shown beside the named one.
+#   extra   gp_drift vs gp_static, gp_forget vs gp_static : the GP given a time term (additive Matern-5/2 in time) or a
+#                                         forgetting kernel (Matern-1/2 in time) against the GP without time; reported, beating them
+#                                         is welcome, not required.
+# `persistence` (per-electrode mean of the last window_sweeps sweeps) and `recency` (TabPFN-2.5 without t on the last
+# window_sweeps sweeps) are reference rows in channel_scores, not contrasts.
+#
+# Scores. CRPS under tail convention A only (the half-normal outer buckets of TabPFN's own density; no convention-C
+# sensitivity, G8 does not apply: the drift task reconstructs no joint structure); the causal-bin log score (10 bins whose
+# edges are quantiles of the context responses only, outer edges +-inf, mass floored at scores.log_score_floor); the PIT
+# (histogram in scores.pit_bins bins and the central scores.pit_coverage coverage). Diagnostics: the share of target
+# observations in the outer (tail) buckets of the predictive, the number of log-score floor binds, and the electrode choice:
+# pick = argmax of the predicted mean over all grid electrodes at t = k + 1, scored by the relative regret
+# (max GT - GT[pick]) / (max GT - min GT) against the +-gt_window_sweeps-sweep window (ground truth = the per-electrode mean of
+# y over sweeps k, k + 1, k + 2, clipped to the sweeps that exist; a pick with no ground truth is flagged, not imputed).
+#
+# Outputs (tables/ of the run; no other quantity is computed): obs.csv.gz, one row per target observation and model
+# (y, predictive mean and sd, CRPS, causal-bin log score and its floor flag, PIT, outer-bucket flag); origins.csv, per
+# channel x model x origin (summed CRPS, pick, the pick's ground truth, relative regret, whether the pick has a ground truth);
+# channel_scores.csv, per channel x model (summed and mean CRPS, mean log score, floor binds, outer-bucket share, central PIT
+# coverage, mean relative regret, number of picks without ground truth); channel_contrasts.csv, per channel and contrast the
+# log ratio; contrasts.csv, per implant and contrast (n_channels, mean log ratio, bootstrap interval); pit_hist.csv, PIT
+# counts per implant x model.
+#
+# Data. The four rat3 implants (the experimenter's drift label, 2026-11-22). rat3 C4 300 uA: its first 96 stimulations
+# (one complete sweep, then a 32-electrode partial sweep) await a question to the collaborator (gain and floor drop ~100x
+# and ~40x there with flat baseline noise); the C4 rows are read ONLY after the answer.
+#
+# Disclosure. The distributional headline (next-sweep predictive scored by CRPS and the causal-bin log score) was chosen
+# after the drift package's rat3 forecasts were read; the text states this.
+#
+# Models. Every model's params go verbatim to build_drift_model (models/drift.py, task-plan Step 3), which rejects an
+# unknown one. time_lengthscale_floor = 0.2 sweeps (Step 3: below it adjacent sweeps are uncorrelated, so it binds only on
+# "no temporal correlation" fits; a numerical guard, not a prior); the cell cache
+# keys it and the model version, so a change never reuses a stale cell. The GP rows are the converged L-BFGS GP (no
+# hyperparameter prior, a floor only), so no Adam-100 number is reused.
+experiment: drift_forecast
+implants: [rat3_C4_300uA, rat3_C5_200uA, rat3_C5_350uA, rat3_C6_300uA]
+muscles: null            # null = every EMG channel of the implant; a list of muscle names splits a run
+response: evoked
+data_root: ./data
+output_root: output/drift
+cells_root: output/cells
+tag: baseline
+seed: 42
+device: cuda
+origins:
+  first: 2
+  stride: 1
+gt_window_sweeps: 1      # electrode-choice ground truth: sweeps k + 1 -/+ 1
+run_models: null         # null = every model below; a list computes only those (tables then hold only those rows)
+models:
+  tabpfn_v2_5_t: {n_estimators: 8}
+  tabpfn_v2_5: {n_estimators: 8}
+  recency: {n_estimators: 8, window_sweeps: 5}
+  gp_static: {n_restarts: 5, max_cholesky_size: 4096}
+  gp_drift: {n_restarts: 5, max_cholesky_size: 4096, time_lengthscale_floor: 0.2}    # Step 3: 0.2 sweeps, adjacent-sweep corr. < 1e-2 below it (guard, not a prior)
+  gp_forget: {n_restarts: 5, max_cholesky_size: 4096, time_lengthscale_floor: 0.2}   # Step 3: same guard
+  persistence: {window_sweeps: 5, shrinkage: 1.0}
+contrasts:
+  - {a: tabpfn_v2_5_t, b: gp_static, role: named}
+  - {a: tabpfn_v2_5_t, b: tabpfn_v2_5, role: beside}
+  - {a: gp_drift, b: gp_static, role: extra}
+  - {a: gp_forget, b: gp_static, role: extra}
+scores:
+  crps_levels: 1000      # midpoint quantile levels of the CRPS integral for the bar-distribution predictive
+  log_score_bins: 10
+  log_score_floor: 1.0e-12
+  pit_bins: 10
+  pit_coverage: 0.8
+bootstrap:
+  n_boot: 10000
+  ci_level: 0.95
