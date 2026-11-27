@@ -2,6 +2,7 @@
 
     python scripts/workshop_figures.py --config configs/workshop/aaai27_neuroai.yaml
     python scripts/workshop_figures.py --config configs/workshop/aaai27_neuroai.yaml --only stress gp_like
+    python scripts/workshop_figures.py --config configs/workshop/aaai27_neuroai_ei.yaml --only stress --out-dir output/stress
 """
 from __future__ import annotations
 
@@ -15,8 +16,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", required=True, help="Workshop YAML (configs/workshop/*.yaml).")
     ap.add_argument("--only", nargs="+", choices=list(FIGURE_NAMES), default=None, help="Items to render.")
+    ap.add_argument("--out-dir", default=None, help="Write here instead of the config's out_dir.")
     args = ap.parse_args()
-    for path in render_all(args.config, args.only):
+    for path in render_all(args.config, args.only, args.out_dir):
         print(path)
 
 

@@ -51,8 +51,8 @@ submit_unit "P6. K2-global, spinal" stress_sweep scripts/run_stress_sweep.sh con
 submit_unit "P7. K5 slot-fraction heavy tail, spinal" stress_sweep scripts/run_stress_sweep.sh configs/experiment/stress_k5_spinal.yaml pfns4neurostim "tabpfn_v2_5" "gp_mll,gp_naive" 4 "-" "-"
 submit_unit "P8. K6 electrode failure, spinal" stress_sweep scripts/run_stress_sweep.sh configs/experiment/stress_k6_failure_spinal.yaml pfns4neurostim "tabpfn_v2_5" "gp_mll,gp_naive" 4 "-" "-"
 submit_unit "P10. synthetic K2-channel, spinal twins" stress_sweep scripts/run_stress_sweep.sh configs/experiment/stress_k2_channel_synthetic_spinal.yaml pfns4neurostim "tabpfn_v2_5" "gp_mll,gp_naive" 4 "-" "-"
-submit_unit "P13. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), spinal" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_spinal.yaml pfns4neurostim-bench "tabpfn_v2_5,tabicl" "gp_mll" 4 "8G" "-"
-submit_unit "P14. PFNs4BO (native policy), spinal" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_spinal.yaml pfns4neurostim "pfns4bo" "-" 2 "-" "-"
-submit_unit "P15. TabFM, spinal (fixed wrapper)" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_spinal.yaml pfns4neurostim-bench "tabfm" "-" 2 "24G" "-"
+submit_unit "P13. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), spinal" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp_a_spinal.yaml pfns4neurostim-bench "tabpfn_v2_5,tabicl" "gp_mll" 4 "8G" "-"
+submit_unit "P14. PFNs4BO (native policy), spinal" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp_a_spinal.yaml pfns4neurostim "pfns4bo" "-" 2 "-" "-"
+submit_unit "P15. TabFM, spinal (fixed wrapper)" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp_a_spinal.yaml pfns4neurostim-bench "tabfm" "-" 2 "24G" "-"
 
 echo "Done. Check with: squeue --me"

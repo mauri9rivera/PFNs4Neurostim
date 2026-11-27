@@ -84,7 +84,7 @@ def test_failed_cell_does_not_kill_the_grid(cfg: Any, monkeypatch: pytest.Monkey
         store.raise_if_failed()
 
 
-def test_bo_benchmark_runner_resumes_and_uses_family_tag_dir(
+def test_bo_benchmark_runner_resumes_and_uses_tag_dir(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch, channel: ChannelData, capsys: Any
 ) -> None:
     from pfns4neurostim.experiments import bo_benchmark
@@ -95,7 +95,7 @@ def test_bo_benchmark_runner_resumes_and_uses_family_tag_dir(
         f"output_root={tmp_path}",
     ]
     out = bo_benchmark.run_bo_benchmark("configs/experiment/hyp_a_nhp.yaml", args)
-    assert out.endswith("hyp-a-nhp") or out.replace("\\", "/").endswith("benchmark/nhp/hyp-a-nhp")
+    assert out.replace("\\", "/").endswith("benchmark/nhp/baseline")
     capsys.readouterr()
     bo_benchmark.run_bo_benchmark("configs/experiment/hyp_a_nhp.yaml", args)
     text = capsys.readouterr().out
@@ -157,7 +157,7 @@ def test_shards_share_one_run_dir_with_a_provenance_registry(
     args = ["models=[gp_naive]", "n_reps=1", "budget=6", "n_init=3", "device=cpu", f"output_root={tmp_path}"]
     d0 = bo_benchmark.run_bo_benchmark("configs/experiment/hyp_a_nhp.yaml", args, shard=(0, 2))
     d1 = bo_benchmark.run_bo_benchmark("configs/experiment/hyp_a_nhp.yaml", args, shard=(1, 2))
-    assert d0 == d1 and d0.replace("\\", "/").endswith("hyp-a-nhp")
+    assert d0 == d1 and d0.replace("\\", "/").endswith("benchmark/nhp/baseline")
     assert not os.path.exists(os.path.join(d0, "tidy.csv")), "a shard must not write deliverables"
     assert len(_shards.read_shard_records(d0)) == 2
 

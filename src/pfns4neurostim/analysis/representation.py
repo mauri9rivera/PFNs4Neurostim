@@ -9,7 +9,7 @@ This module composes the primitives of :mod:`analysis.cka`, :mod:`analysis.procr
   and, for a GP, its **latent posterior covariance**. Models are named by a short code (:data:`BELIEF_CODES`):
   ``own`` = TabPFN's final predictive, ``mll`` = GP-MLL refit, ``fixed`` = GP-fixed, ``bayes`` = GP-Bayes (optional,
   D3e). ``K_X`` (geometry, the confound itself) and ``K_GT`` (accuracy, a secondary reference) complete the set.
-* **Alignment rows** (:func:`alignment_rows`): debiased CKA, 4-bandwidth deconfounded CKA (GP-fixed's covariance is an
+* **Alignment rows** (:func:`alignment_rows`): plain CKA (2026-11-25), 4-bandwidth deconfounded CKA (GP-fixed's covariance is an
   extra confound for covariance targets, D3d), NBS and the shape distance, a descriptive site-permutation null, and
   the effective rank of both sides.
 * **Chance level** (:func:`surrogate_rows`): the same statistics for smooth-field surrogate representations.
@@ -66,9 +66,9 @@ TARGET_KINDS: tuple[str, ...] = ("mean", "sd", "quant", "cov")
 #: Targets that are not a belief.
 FIXED_TARGETS: tuple[str, ...] = ("K_X", "K_GT")
 
-#: Headline statistics (OPEN, 2026-10-19). ``deconfounded_vs_surrogate`` is the provisional headline (deconfounded
-#: debiased CKA, read against the surrogate's upper quantile); ``floor_subtracted_raw`` is alternative (b) (raw
-#: debiased CKA minus the surrogate median, the deconfounded value secondary).
+#: Headline statistics (decided 2026-10-23; estimator plain since 2026-11-25). ``deconfounded_vs_surrogate`` is the
+#: headline (deconfounded plain CKA, read against the surrogate's upper quantile); ``floor_subtracted_raw`` is
+#: alternative (b) (plain CKA minus the surrogate median, the deconfounded value secondary).
 HEADLINE_STATISTICS: tuple[str, ...] = ("deconfounded_vs_surrogate", "floor_subtracted_raw")
 
 #: Site sets a statistic can be computed on: every site, or the sites outside the context (BETA §2.5, demoted).
@@ -189,26 +189,26 @@ class GramStats:
     Attributes:
         gram: The Gram, [M, M].
         factor: Factor of its double-centred PSD part (NBS), [M, r].
-        self_hsic: Unbiased self-HSIC (> 0 for a usable side).
+        centred_norm: Frobenius norm of the double-centred Gram (> 0 for a usable side).
         eff_rank: Participation-ratio effective rank.
     """
 
     gram: np.ndarray
     factor: np.ndarray
-    self_hsic: float
+    centred_norm: float
     eff_rank: float
 
     @classmethod
     def of(cls, K: np.ndarray) -> "GramStats":
         """Precompute the statistics of one Gram."""
         K = np.asarray(K, dtype=np.float64)
-        return cls(gram=K, factor=P.gram_factor(K, center=True), self_hsic=C.hsic_unbiased(K, K),
+        return cls(gram=K, factor=P.gram_factor(K, center=True), centred_norm=float(np.linalg.norm(C.double_center(K))),
                    eff_rank=C.effective_rank(K))
 
     @property
     def degenerate(self) -> bool:
-        """No usable site structure: a non-positive self-HSIC or an all-zero centred part."""
-        return self.self_hsic <= 0 or self.factor.shape[1] == 0
+        """No usable site structure: a zero double-centred Gram or an all-zero centred PSD part."""
+        return self.centred_norm <= 0 or self.factor.shape[1] == 0
 
 
 def _nbs(a: GramStats, b: GramStats) -> float | None:

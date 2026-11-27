@@ -160,24 +160,24 @@ UNITS: tuple[Unit, ...] = (
        group="bench", note="ts_marginal cells are shared with B0 (same identity): whichever runs second hits them"),
     _u("B2. UCB kappa grid, 5d_rat", "bo_benchmark", "hyp0_ucb_kappa_5d_rat", "5d_rat", _TP, (), 5, group="bench"),
     # ---- externals: the PFN benchmark (one run per dataset, cells from three environments) ----
-    _u("E1. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), 5d_rat", "bo_benchmark", "hyp0_pfn_bench_5d_rat", "5d_rat",
+    _u("E1. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), 5d_rat", "bo_benchmark", "hyp_a_5d_rat", "5d_rat",
        ("tabpfn_v2_5", "tabicl"), ("gp_mll",), group="externals", env=BENCH_ENV,
        note="bench env (TabICL needs py3.11); TabPFN-2.5 / GP-MLL cells are shared with B0 and hit if B0 ran first"),
-    _u("E3. TabFM, NHP (fixed wrapper)", "bo_benchmark", "hyp0_pfn_bench_nhp", "nhp", ("tabfm",), (), group="externals",
+    _u("E3. TabFM, NHP (fixed wrapper)", "bo_benchmark", "hyp_a_nhp", "nhp", ("tabfm",), (), group="externals",
        env=BENCH_ENV,
        note="rerun: raw-scale mean + spread/out-of-fold sigma, batched members (2026-09-25; ~1.3 s/step locally); "
             "24 GB, <=2 lanes; sigma is constructed (G3)"),
     # A subset run (calibration, smoke) ALWAYS gets its own tag: a unit shares its run directory with every
     # other unit of the same config and tag, and its assemble job would overwrite the full run's tidy.csv with
     # the subset (happened to hyp0-pfn-bench-5d_rat on 2026-09-24).
-    _u("E4. TabFM 5d_rat CALIBRATION (1 channel, 2 reps)", "bo_benchmark", "hyp0_pfn_bench_5d_rat", "5d_rat", ("tabfm",), (),
+    _u("E4. TabFM 5d_rat CALIBRATION (1 channel, 2 reps)", "bo_benchmark", "hyp_a_5d_rat", "5d_rat", ("tabfm",), (),
        group="externals", env=BENCH_ENV, lanes=1,
        overrides=("dataset.subjects=[1]", "dataset.emgs=[0]", "n_reps=2", "tag=5d_rat-tabfm-calibration"),
        note="re-measure with the fixed wrapper (old: ~18 min/rep, 12.8 GB RSS) before planning the full 5d_rat TabFM run"),
-    _u("E6. PFNs4BO (native policy), 5d_rat", "bo_benchmark", "hyp0_pfn_bench_5d_rat", "5d_rat", ("pfns4bo",), (),
+    _u("E6. PFNs4BO (native policy), 5d_rat", "bo_benchmark", "hyp_a_5d_rat", "5d_rat", ("pfns4bo",), (),
        group="externals", lanes=2,
        note="main env; cells land in the hyp0-pfn-bench run; ~10 min for 180 reps on 2 lanes (2026-09-24)"),
-    _u("E9. TabPFN-3.5 + Causilo, NHP", "bo_benchmark", "hyp0_pfn_bench_nhp", "nhp", ("tabpfn_v3_5", "causilo"), (),
+    _u("E9. TabPFN-3.5 + Causilo, NHP", "bo_benchmark", "hyp_a_nhp", "nhp", ("tabpfn_v3_5", "causilo"), (),
        group="externals", env=LATEST_ENV,
        note="latest env; one cell each validated 2026-10-04 on Narval (a100_1g.5gb: 31 s / 26 s per cell, "
             "3.8 / 1.8 GB RSS); costs from the full E9 runs (NHP, 5d_rat) and spinal P13b"),
@@ -199,12 +199,12 @@ UNITS: tuple[Unit, ...] = (
        group="spinal", channels=90),
     _u("P10. synthetic K2-channel, spinal twins", "stress_sweep", "stress_k2_channel_synthetic_spinal", "spinal", _TP, _GP, 9,
        group="spinal", channels=90, note="all 90 twins fit without collapse (checked 2026-09-25)"),
-    _u("P13. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), spinal", "bo_benchmark", "hyp0_pfn_bench_spinal", "spinal",
+    _u("P13. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), spinal", "bo_benchmark", "hyp_a_spinal", "spinal",
        ("tabpfn_v2_5", "tabicl"), ("gp_mll",), group="spinal", env=BENCH_ENV,
        note="bench env; TabPFN-2.5 / GP-MLL cells are shared with P1"),
-    _u("P14. PFNs4BO (native policy), spinal", "bo_benchmark", "hyp0_pfn_bench_spinal", "spinal", ("pfns4bo",), (),
+    _u("P14. PFNs4BO (native policy), spinal", "bo_benchmark", "hyp_a_spinal", "spinal", ("pfns4bo",), (),
        group="spinal", lanes=2, note="main env"),
-    _u("P15. TabFM, spinal (fixed wrapper)", "bo_benchmark", "hyp0_pfn_bench_spinal", "spinal", ("tabfm",), (),
+    _u("P15. TabFM, spinal (fixed wrapper)", "bo_benchmark", "hyp_a_spinal", "spinal", ("tabfm",), (),
        group="spinal", env=BENCH_ENV,
        note="done 2026-10-07 (Narval 4929919-22, 4 subject parts); needs a bf16 GPU (Ampere+); sigma is constructed (G3)"),
     # ---- hypc: the mechanism analyses on the shared context ladder (B3, 2026-10-06) ----
@@ -215,11 +215,6 @@ UNITS: tuple[Unit, ...] = (
     _u("C1. OMEGA bayes_update, NHP", "mechanism", "mechanism_bayes_update_nhp",
        "nhp", _TP, (), group="hypc", hours=7.0,
        note="hours are a placeholder until OMEGA Step 6 times one full cell; cells are cached per (channel, level, t, draw), so a timed-out job resumes on resubmission"),
-    _u("C2. CKA (b) embedding placement of the feature-token mean, NHP", "mechanism", "mechanism_cka_nhp",
-       "nhp", _TP, (), group="hypc", hours=0.7,
-       note="MEASURED: (b) ~47-50 s per (t, draw) cell at 2 channels, ~1 min at 18 (40 cells ~0.7 h). CKA (a), its "
-            "controls and the C2b shadow run were removed on 2026-10-21 (BETA s7; replaced by C5). (b) cells are keyed "
-            "by the grid's full channel list: never split this unit by subject"),
     _u("C5. BETA representation (beta2 label-token alignment, beta1a site match, beta1b posterior covariance), NHP",
        "mechanism", "mechanism_representation_nhp", "nhp", _TP, (), group="hypc", hours=None,
        note="NOT TIMED. beta2 + beta1a: one cell per (channel, level, t, draw), 528 cells, one TabPFN forward + two GP fits "
@@ -233,11 +228,6 @@ UNITS: tuple[Unit, ...] = (
             "split by subject (6 / 8 / 4 channels -> ~1.6 / 2.2 / 1.1 h) and assemble with --only-cached (the M0 "
             "ladder gate runs on channels[0] = the subject-0 job's). Its MMD gate FAILED in that run (0.900 vs > 0.9). "
             "needs libs/tabpfn-v1-prior (bash scripts/mila_setup.sh submodules)"),
-    _u("C4. Placement MMD / W2 (ladder 10...200 + full), 5d_rat", "mechanism", "mechanism_placement_5d_rat", "5d_rat",
-       (), ("placement",), group="hypc", cpu_only=True, hours=None,
-       note="PARTLY MEASURED 2026-10-06 (local, 1 channel): the prior + noise banks on the 2048-condition 5D set take "
-            "~7 min (cached once per grid); the M0 ladder gate alone runs > 20 min at ~2.3 cores. Size the unit from "
-            "the full one-channel timing before submitting"),
     # ---- nhp: EVERY NHP deliverable, recomputed under the canonical online y scaling (2026-09-30) ----
     # `online_y_scaler: minmax` entered every experiment config on 2026-09-30, and it is part of each cell's
     # identity, so none of the 2026-09-24 NHP cells is addressable any more: these units are re-runs, not new
@@ -249,15 +239,15 @@ UNITS: tuple[Unit, ...] = (
     _u("N3. K5 slot-fraction heavy tail, NHP", "stress_sweep", "stress_k5_nhp", "nhp", _TP, _GP, 6, group="nhp"),
     _u("N4. K6 electrode failure, NHP", "stress_sweep", "stress_k6_failure_nhp", "nhp", _TP, _GP, 5, group="nhp"),
     _u("N6. synthetic K2-channel, NHP twins", "stress_sweep", "stress_k2_channel_synthetic_nhp", "nhp", _TP, _GP, 9,
-       group="nhp", note="then --replot --bridge on the N1 run directory for S10"),
+       group="nhp"),
     _u("N8. Hyp A (TabPFN vs GP), NHP", "bo_benchmark", "hyp_a_nhp", "nhp", _TP, _BASE_CPU, 1, group="nhp"),
     _u("N9. Acquisition core (ts/ei/ucb), NHP", "bo_benchmark", "hyp0_acq_core_nhp", "nhp", _TP, _BASE_CPU, 3,
        group="nhp", note="ts_marginal cells are shared with N8 (same identity)"),
     _u("N10. UCB kappa grid, NHP", "bo_benchmark", "hyp0_ucb_kappa_nhp", "nhp", _TP, (), 5, group="nhp"),
-    _u("N11. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), NHP", "bo_benchmark", "hyp0_pfn_bench_nhp", "nhp",
+    _u("N11. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), NHP", "bo_benchmark", "hyp_a_nhp", "nhp",
        ("tabpfn_v2_5", "tabicl"), ("gp_mll",), group="nhp", env=BENCH_ENV,
        note="bench env; the 2026-09-24 NHP PFN-bench numbers were offline-scaled and are superseded"),
-    _u("N12. PFNs4BO (native policy), NHP", "bo_benchmark", "hyp0_pfn_bench_nhp", "nhp", ("pfns4bo",), (),
+    _u("N12. PFNs4BO (native policy), NHP", "bo_benchmark", "hyp_a_nhp", "nhp", ("pfns4bo",), (),
        group="nhp", lanes=2, note="main env; re-run of the 2026-09-24 cells under the canonical scaling"),
     # ---- audit: what the canonical scaling changed, and the invariance claim it rests on (2026-09-30) ----
     # Trimmed after the 2026-09-30 flip: the minmax arm IS the N-group now, and the GP-diagnostics recompute
@@ -364,7 +354,7 @@ SPLIT_PLAN: tuple[Placement, ...] = (
     # ---- bulk: Narval GPU overflow (latest env built and measured there; its one-cell checks live there) ----
     Placement("E9", "gpu", "narval", ("tabpfn_v3_5", "causilo"), "bulk", 2.0, 4, "20G", gpu_type="a100_2g.10gb"),
     Placement("E9", "gpu", "narval", ("tabpfn_v3_5", "causilo"), "bulk", 2.0, 4, "20G", gpu_type="a100_2g.10gb",
-              config="configs/experiment/hyp0_pfn_bench_5d_rat.yaml"),
+              config="configs/experiment/hyp_a_5d_rat.yaml"),
     # ---- synthetic: only after the cross-cluster twin check (A3 Step 15) ----
     # Both halves of every synthetic unit run on Narval: twins are refitted in each process and are not in the cell key,
     # and the cross-cluster check failed -- all 35 NHP/5d_rat twins built on a Narval node differ bit-for-bit from a

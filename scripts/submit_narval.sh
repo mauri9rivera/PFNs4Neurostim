@@ -19,8 +19,8 @@ case "$wave" in
     bash scripts/narval.sh do sbatch cpu --conda-env pfns4neurostim --cpus 17 --mem 26G --time 00:15:00 --job-name S2b-cpu -- scripts/run_cpu.sh stress_sweep configs/experiment/stress_k2_global_5d_rat.yaml "models=[gp_naive]"
     bash scripts/narval.sh do sbatch cpu --conda-env pfns4neurostim --cpus 17 --mem 26G --time 02:45:00 --job-name S3b-cpu -- scripts/run_cpu.sh stress_sweep configs/experiment/stress_k5_5d_rat.yaml "models=[gp_mll,gp_naive]"
     bash scripts/narval.sh do sbatch cpu --conda-env pfns4neurostim --cpus 17 --mem 26G --time 02:15:00 --job-name S4b-cpu -- scripts/run_cpu.sh stress_sweep configs/experiment/stress_k6_failure_5d_rat.yaml "models=[gp_mll,gp_naive]"
-    bash scripts/narval.sh do sbatch gpu --lanes 4 --conda-env pfns4neurostim-latest --gpu-type a100_2g.10gb --cpus 4 --mem 20G --time 02:30:00 --job-name E9-gpu -- scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml "models=[tabpfn_v3_5,causilo]"
-    bash scripts/narval.sh do sbatch gpu --lanes 4 --conda-env pfns4neurostim-latest --gpu-type a100_2g.10gb --cpus 4 --mem 20G --time 02:30:00 --job-name E9-gpu-rat -- scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_5d_rat.yaml "models=[tabpfn_v3_5,causilo]"
+    bash scripts/narval.sh do sbatch gpu --lanes 4 --conda-env pfns4neurostim-latest --gpu-type a100_2g.10gb --cpus 4 --mem 20G --time 02:30:00 --job-name E9-gpu -- scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml "models=[tabpfn_v3_5,causilo]"
+    bash scripts/narval.sh do sbatch gpu --lanes 4 --conda-env pfns4neurostim-latest --gpu-type a100_2g.10gb --cpus 4 --mem 20G --time 02:30:00 --job-name E9-gpu-rat -- scripts/run_bo_benchmark.sh configs/experiment/hyp_a_5d_rat.yaml "models=[tabpfn_v3_5,causilo]"
     ;;
   synthetic)
     bash scripts/narval.sh do sbatch gpu --lanes 4 --conda-env pfns4neurostim --gpu-type a100_2g.10gb --cpus 4 --mem 8G --time 04:30:00 --job-name N6-gpu-p0 -- scripts/run_stress_sweep.sh configs/experiment/stress_k2_channel_synthetic_nhp.yaml "models=[tabpfn_v2_5]" "dataset.subjects=[0]"

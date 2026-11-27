@@ -5,9 +5,8 @@ holds its parameters (unknown keys raise, as everywhere else)::
 
     python -m pfns4neurostim mechanism --config configs/experiment/mechanism_bayes_update_nhp.yaml
     python -m pfns4neurostim mechanism --config configs/experiment/mechanism_placement_nhp.yaml
-    python -m pfns4neurostim mechanism --config configs/experiment/mechanism_cka_nhp.yaml
-    python -m pfns4neurostim mechanism --config configs/experiment/mechanism_cka_nhp.yaml --replot
-    python -m pfns4neurostim mechanism --config configs/experiment/mechanism_cka_nhp.yaml --only-cached
+    python -m pfns4neurostim mechanism --config configs/experiment/mechanism_bayes_update_nhp.yaml --only-cached
+    python -m pfns4neurostim mechanism --config configs/experiment/mechanism_bayes_update_nhp.yaml --replot
     python -m pfns4neurostim mechanism --config configs/experiment/mechanism_representation_nhp.yaml
 
 Outputs go to ``{output_root}/mechanism/{analysis}/{dataset}/{tag}/`` with the resolved
@@ -70,6 +69,7 @@ from ..config import DatasetConfig, apply_overrides, compose, dataset_config_fro
 from ..analysis.context import context_for, context_sites, grid_id
 from ..data.channels import ChannelData, iter_channels, parse_shard
 from ..evaluation.cache import CellStore
+from ..models.predictive import DEFAULT_TAIL_MEASURE
 from ..seeding import rng_for, set_seed
 
 __all__ = [
@@ -432,7 +432,7 @@ BAYES_UPDATE_DEFAULTS: dict[str, Any] = {
     # t - max_distinct further trials, so t can exceed the grid's site count while the unobserved anchor pool survives.
     "revisits": {"fraction": 0.0, "row_order": "sorted", "max_distinct": None},
     # method: gauss_hermite | truncated | rqmc (analysis/bayes_update.QUADRATURE_METHODS) | strata (deterministic equal-mass
-    # strata, nodes supplied by each predictive; K strata; user 2026-10-28, config ``mechanism_bayes_update_nhp_amended.yaml``);
+    # strata, nodes supplied by each predictive; K strata; user 2026-10-28, config ``mechanism_bayes_update_nhp.yaml``);
     # central_mass for truncated; n_scrambles for rqmc (K is then the points per scramble); u_min / central_mass /
     # n_scrambles are unused by ``strata``.
     "quadrature": {"method": "gauss_hermite", "K": 20, "u_min": 1e-12, "central_mass": 1.0, "n_scrambles": 1},
@@ -528,7 +528,7 @@ TABPFN_QUANTILE_DTYPE: str = "float64"
 #: not import the analysis module).
 B_QUADRATURE_METHODS: tuple[str, ...] = ("gauss_hermite", "truncated", "rqmc", "strata")
 
-#: Tail conventions of TabPFN's bar-distribution predictive (mirrors ``analysis.bayes_update.TAIL_MEASURES``).
+#: Tail conventions of TabPFN's bar-distribution predictive (mirrors ``models.predictive.TAIL_MEASURES``).
 B_TAIL_MEASURES: tuple[str, ...] = ("halfnormal", "uniform", "central")
 
 #: Pre-declared headline metrics (OMEGA §3.6): Part A per-anchor, Part A per-cell, Part B (TabPFN vs each reference).
@@ -712,7 +712,7 @@ def _make_engine(name: str, p: dict[str, Any], device: str, draw: int = 0) -> An
         tp = {**p["tabpfn"], **TABPFN_ENGINES[name]}
         return B.PFNRefitEngine(device=device, random_state=int(tp["inference_seed"]) + int(draw),
                                 softmax_temperature=float(tp["softmax_temperature"]), name=name,
-                                tail_measure=str(tp.get("tail_measure", B.DEFAULT_TAIL_MEASURE)),
+                                tail_measure=str(tp.get("tail_measure", DEFAULT_TAIL_MEASURE)),
                                 n_estimators=int(tp.get("n_estimators", 1)))
     if name == "gp_bayes":
         g = p["gp_bayes"]
@@ -2164,7 +2164,9 @@ def run_cka(cfg: MechanismConfig, opts: RunOptions) -> str:
 REPRESENTATION_READOUTS: tuple[str, ...] = ("label", "feature_mean", "lens")
 
 #: Statistic set a ``cell`` payload carries; in the identity, so a change supersedes old cells without deleting them.
-REPRESENTATION_STATS_VERSION: int = 1
+#: 2 (2026-11-25): plain linear CKA replaces the debiased CKA (raw, deconfounded, surrogate floor, permutation null);
+#: also in the β1b (``posterior_cov``) identity, whose CKA statistics changed with it.
+REPRESENTATION_STATS_VERSION: int = 2
 
 #: GP engines whose predictive given D can be a belief (BETA D3e: GP-MLL refit and GP-fixed; GP-Bayes optional).
 REPRESENTATION_GP_ENGINES: tuple[str, ...] = ("gp_mll_refit", "gp_fixed", "gp_bayes")
@@ -2184,7 +2186,7 @@ REPRESENTATION_DEFAULTS: dict[str, Any] = {
     "n_quantiles": 32,
     "site_sets": ["all"],                              # all | unobserved (demoted pitfall; never at t = 80)
     # The seed rule of every Hyp C analysis: the inference seed of a cell is inference_seed + its context draw.
-    # tail_measure: the outer-bucket convention of the refit engine of beta1b (analysis/bayes_update.TAIL_MEASURES); halfnormal = every run before 2026-10-28.
+    # tail_measure: the outer-bucket convention of the refit engine of beta1b (models/predictive.TAIL_MEASURES); halfnormal = every run before 2026-10-28.
     "tabpfn": {"inference_seed": 0, "softmax_temperature": 0.9, "precision": "fp32", "max_batch_tokens": 400000,
                "tail_measure": "halfnormal"},
     "gp_params": {"n_opt_steps": 50, "lr": 1.0, "optimizer": "lbfgs", "dtype": "float64", "noise_floor": 1.0e-3,
@@ -2595,7 +2597,7 @@ def _posterior_cov_cell(
 ) -> dict[str, Any]:
     """β1b at one (channel, level, t, draw): C_PFN with every site as an anchor against each reference's covariance.
 
-    Statistics per reference: debiased CKA and NBS / shape distance of the double-centred matrices (shape), the
+    Statistics per reference: plain CKA and NBS / shape distance of the double-centred matrices (shape), the
     deconfounded CKA (geometry, plus GP-fixed's covariance for any other reference, D3d), the Bures distance of the
     uncentred matrices (= W2 between the zero-mean Gaussian posteriors on the grid) and its ratio to
     ``sqrt(tr Sigma_ref)``, and the trace ratio ``tr C_PFN / tr Sigma_ref`` (overall latent uncertainty). Also OMEGA's
@@ -2782,7 +2784,7 @@ def run_representation(cfg: MechanismConfig, opts: RunOptions) -> str:
             cov = pc["coverage"]
             if pc["enabled"] and ch.label in allowed and any(np.isclose(level, lv) for lv in cov["levels"])                     and int(t) in {int(v) for v in cov["context_ts"]} and draw in {int(v) for v in cov["draws"]}:
                 pident = {**cells.channel(ch), "knob": knob.name, "level": float(level), "t": int(t),
-                          "draw": draw, "engine": pc["engine"],
+                          "draw": draw, "engine": pc["engine"], "stats_version": REPRESENTATION_STATS_VERSION,
                           "engine_params": _engine_params(pc["engine"], p, draw),
                           "references": pc["references"], "gp": gp_ident,
                           "layout_confound": p["layout_confound"], "deconfound": p["deconfound"],

@@ -42,7 +42,7 @@ module load anaconda/3 && conda run -n pfns4neurostim-bench python -c "from pfns
 #    the latest env must report tabpfn_v3_5 and causilo True - tabpfn_v3_5 is False if tabpfn 6.3.2 (not >= 9) is installed
 module load anaconda/3 && conda run -n pfns4neurostim-latest python -c "from pfns4neurostim.models.pfn.external import availability; print(availability())"
 # 4. calibrate TabFM (unmeasured, GPU only): 2 reps of one channel
-CONDA_ENV=pfns4neurostim-bench sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml "models=[tabfm]" dataset.subjects=[1] dataset.emgs=[0] n_reps=2
+CONDA_ENV=pfns4neurostim-bench sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml "models=[tabfm]" dataset.subjects=[1] dataset.emgs=[0] n_reps=2
 # 5. submit every deliverable but spinal (core), then the externals when you choose (TabICL, TabFM, PFNs4BO)
 bash scripts/submit_portfolio.sh
 bash scripts/submit_externals.sh
@@ -127,7 +127,7 @@ LANES=4 sbatch scripts/run_stress_sweep.sh configs/experiment/stress_k2_channel_
 sbatch scripts/run_cpu.sh bo_benchmark configs/experiment/hyp_a_5d_rat.yaml "models=[gp_mll,gp_naive,random]"
 sbatch scripts/run_cpu.sh stress_sweep configs/experiment/stress_k2_channel_draws_nhp.yaml "models=[gp_mll,gp_naive]"
 # bench env (TabICL / TabFlex): select it with CONDA_ENV
-CONDA_ENV=pfns4neurostim-bench LANES=4 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml "models=[tabpfn_v2_5,tabicl,tabflex]"
+CONDA_ENV=pfns4neurostim-bench LANES=4 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml "models=[tabpfn_v2_5,tabicl,tabflex]"
 ```
 
 Lane logs are `logs/lane<i>_<jobid>.out` (`bash scripts/mila.sh logs <jobid>` reads them together with the job log). All jobs and lanes of an

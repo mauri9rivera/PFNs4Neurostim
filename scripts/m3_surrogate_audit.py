@@ -11,7 +11,7 @@ placement measures smoothness, not neurostim content.
 Self-contained: it reuses the runner's helpers read-only and writes only under ``--out``. Resumable: one CSV per
 (grid, t, draw) is written as soon as it is done and skipped on a re-run.
 
-    python scripts/m3_surrogate_audit.py --config configs/experiment/mechanism_cka_nhp.yaml
+    python scripts/m3_surrogate_audit.py --config output/archive/cleanup_2026-11-22/configs/mechanism_cka_nhp.yaml
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from pfns4neurostim.analysis import placement as P
 from pfns4neurostim.analysis.cka import cka_debiased, linear_gram, smooth_field_surrogate
 from pfns4neurostim.analysis.context import context_sites, grid_id
 from pfns4neurostim.analysis.embeddings import readout_embeddings
+from pfns4neurostim.analysis.representation import channel_summary
 from pfns4neurostim.experiments.mechanism import (
     CKA_DEFAULTS, CKA_PLACEMENT_READOUT, RunOptions, _Cells, _channels, _check_keys, _grid_banks,
     load_mechanism_config,
@@ -125,6 +126,63 @@ def _figure(sur: pd.DataFrame, chan: pd.DataFrame, out: str) -> list[str]:
     return style.save_figure(fig, out, "m3_surrogate_audit")
 
 
+def _band_figures(sur: pd.DataFrame, chan: pd.DataFrame, out: str, *, n_boot: int, ci: float, seed: int,
+                  band: float) -> list[str]:
+    """Option (c) of the M3 review (user, 2026-10-24): the channels against the smooth-field band, and their excess.
+
+    ``cka_placement_with_surrogate.svg`` (main-text candidate): per context size, the channels' median p_rank vs layer
+    with its within-subject channel-bootstrap interval, over the smooth fields' median and central ``band`` range (all
+    lengthscales pooled). ``cka_placement_excess.svg`` (supplement): each channel's p_rank minus the smooth-field median
+    at the same (t, layer), summarised the same way; below 0 = more prior-like than an arbitrary smooth map.
+
+    Args:
+        sur: Surrogate placement rows (``surrogate_placement.csv``).
+        chan: Channel placement rows (``cka_placement.csv``).
+        out: Output directory.
+        n_boot: Channel-bootstrap replicates.
+        ci: Central mass of the channel interval.
+        seed: Bootstrap seed.
+        band: Central mass of the smooth-field band.
+
+    Returns:
+        Written paths.
+    """
+    lo_q, hi_q = (1.0 - band) / 2.0, 1.0 - (1.0 - band) / 2.0
+    surr = sur.groupby(["context_t", "layer"])["p_rank"].agg(
+        median="median", lo=lambda v: v.quantile(lo_q), hi=lambda v: v.quantile(hi_q)).reset_index()
+    ts = sorted(set(sur["context_t"]) & set(chan["context_t"]))
+    ch_band = channel_summary(chan, ["p_rank"], ["context_t", "layer"], n_boot=n_boot, ci=ci, seed=seed)
+    exc = chan.merge(surr[["context_t", "layer", "median"]].rename(columns={"median": "surrogate_median"}),
+                     on=["context_t", "layer"])
+    exc["excess"] = exc["p_rank"] - exc["surrogate_median"]
+    ex_band = channel_summary(exc, ["excess"], ["context_t", "layer"], n_boot=n_boot, ci=ci, seed=seed)
+    written: list[str] = []
+    for name, rows, ylabel, zero in (("cka_placement_with_surrogate", ch_band, "p_rank", None),
+                                     ("cka_placement_excess", ex_band, "p_rank_excess", 0.0)):
+        fig, axes = style.figure("double", nrows=1, ncols=len(ts), squeeze=False, sharey=True,
+                                 layout=style.LAYOUT_ENGINE)
+        for ax, t in zip(axes[0], ts):
+            c = rows[rows["context_t"] == t].sort_values("layer")
+            if zero is None:
+                s = surr[surr["context_t"] == t].sort_values("layer")
+                ax.fill_between(s["layer"], s["lo"], s["hi"], color=style.NEUTRAL_GREY, alpha=style.BAND_ALPHA, lw=0,
+                                label=f"Smooth fields ({band:.0%} range)")
+                ax.plot(s["layer"], s["median"], color=style.NEUTRAL_GREY, ls="--", lw=style.LINE_WIDTH,
+                        label="Smooth fields (median)")
+            else:
+                ax.axhline(zero, color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH / 2, ls=":")
+            ax.fill_between(c["layer"], c["ci_low"], c["ci_high"], color=style.ANCHOR_PFN, alpha=style.BAND_ALPHA, lw=0)
+            ax.plot(c["layer"], c["median"], color=style.ANCHOR_PFN, lw=style.LINE_WIDTH, marker="o",
+                    label="Neurostim channels")
+            ax.set_title(f"t = {int(t)}", fontsize=style.FONT_SIZES["legend"])
+            ax.set_xlabel(style.axis_label("layer"))
+        axes[0][0].set_ylabel(style.axis_label(ylabel))
+        axes[0][0].legend(loc="best", fontsize=style.FONT_SIZES["legend"] - 1)
+        style.panel_letters(list(axes[0]))
+        written += style.save_figure(fig, out, name)
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -133,10 +191,23 @@ def main(argv: list[str] | None = None) -> int:
                     help="Surrogate RBF lengthscales (the M2 surrogate's, BETA D3d).")
     ap.add_argument("--n-fields", type=int, default=10, help="Surrogate fields per lengthscale and cell.")
     ap.add_argument("--jitter", type=float, default=1.0e-8, help="Cholesky jitter of the surrogate sampler.")
-    ap.add_argument("--channel-placement", default="output/mechanism/cka/nhp/nhp/cka_placement.csv",
+    ap.add_argument("--channel-placement", default="output/archive/cleanup_2026-11-22/mechanism/cka/nhp/baseline/cka_placement.csv",
                     help="The channels' placement rows to compare with.")
     ap.add_argument("--out", default="output/diagnostics/m3_surrogate_audit", help="Output directory.")
+    ap.add_argument("--figures-only", action="store_true",
+                    help="Rebuild the figures from surrogate_placement.csv and the channels' rows; compute nothing.")
+    ap.add_argument("--n-boot", type=int, default=2000, help="Channel-bootstrap replicates of the band figures.")
+    ap.add_argument("--ci", type=float, default=0.95, help="Central mass of the channel interval.")
+    ap.add_argument("--band", type=float, default=0.95, help="Central mass of the smooth-field band.")
+    ap.add_argument("--boot-seed", type=int, default=0, help="Seed of the channel bootstrap.")
     args = ap.parse_args(argv)
+    if args.figures_only:
+        sur = pd.read_csv(os.path.join(args.out, "surrogate_placement.csv"))
+        chan = pd.read_csv(args.channel_placement).dropna(subset=["p_rank"])
+        for path in _figure(sur, chan, args.out) + _band_figures(sur, chan, args.out, n_boot=args.n_boot, ci=args.ci,
+                                                                   seed=args.boot_seed, band=args.band):
+            print(f"[m3-audit] wrote {path}", flush=True)
+        return 0
 
     cfg = load_mechanism_config(args.config)
     p = _check_keys(cfg.params, CKA_DEFAULTS, "cka")
@@ -166,7 +237,8 @@ def main(argv: list[str] | None = None) -> int:
            .add_prefix("surrogate_l"),
     ], axis=1).reset_index()
     summary.to_csv(os.path.join(args.out, "summary.csv"), index=False)
-    for path in _figure(sur, chan, args.out):
+    for path in _figure(sur, chan, args.out) + _band_figures(sur, chan, args.out, n_boot=args.n_boot, ci=args.ci,
+                                                               seed=args.boot_seed, band=args.band):
         print(f"[m3-audit] wrote {path}", flush=True)
     return 0
 

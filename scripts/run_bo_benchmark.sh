@@ -3,7 +3,7 @@
 #
 # Usage (from a Mila login node, repo root; the USER runs sbatch):
 #   sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml n_reps=5 dataset.emgs=[0,1,2]
-#   CONDA_ENV=pfns4neurostim-bench sbatch --export=ALL scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml
+#   CONDA_ENV=pfns4neurostim-bench sbatch --export=ALL scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml
 #
 # The external PFNs (TabICL v2, TabFM, TabFlex) run in the Python 3.11 bench env, selected
 # with CONDA_ENV. Finished cells are cached in output/cells, so a requeued job resumes.

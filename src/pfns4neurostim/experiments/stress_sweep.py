@@ -118,12 +118,13 @@ def _compute_cell(
         The tidy-row payload (with the achieved extras) and the trajectory.
     """
     t0 = time.time()
+    acq = cfg.acquisition_for(model)
     result = run_channel_bo(
         model,
         stressed,
-        acq_fn=cfg.acquisition.type,
-        acq_params=cfg.acquisition.params,
-        acq_schedules=cfg.acquisition.schedules,
+        acq_fn=acq.type,
+        acq_params=acq.params,
+        acq_schedules=acq.schedules,
         budget=budget,
         n_init=cfg.n_init,
         seed=seed,
@@ -137,8 +138,8 @@ def _compute_cell(
         run_tag=run_tag,
         experiment="stress_sweep",
         model=model,
-        acq_type=cfg.acquisition.type,
-        acq_label=cfg.acquisition.name,
+        acq_type=acq.type,
+        acq_label=acq.name,
         rep=rep,
         knob=knob_name,
         level=float(level),
@@ -249,7 +250,7 @@ def build_tidy_rows(
                     seed = seed_for(channel.label, knob.seed_key, level, model, rep, base_seed=cfg.seed)
                     label = f"{channel.label} {knob.name}={level:g} {model} rep{rep}"
                     identity = cell_identity(
-                        cfg, stressed, model, cfg.acquisition, experiment="stress_sweep",
+                        cfg, stressed, model, cfg.acquisition_for(model), experiment="stress_sweep",
                         rep=rep, seed=seed, budget=budget, knob=knob.name,
                         level=float(level),
                         target_db=float(target_db) if np.isfinite(target_db) else None,
@@ -329,7 +330,7 @@ def run_stress_sweep(
         replot: Skip execution and rebuild every figure and table from the
             existing ``tidy.csv`` in the run directory.
         run_dir: Explicit run directory; defaults to
-            ``{output_root}/stress/{knob}/{dataset}/{family}-{tag}``.
+            ``{output_root}/stress/{knob}/{dataset}/{tag}``.
         use_cache: ``False`` (``--no-cache``) neither reads nor writes the cell cache.
         only_cached: ``True`` (``--only-cached``) assembles outputs from cached cells
             without computing any.
@@ -352,7 +353,7 @@ def run_stress_sweep(
     compute_only = compute_only or shard is not None
     started = time.time()
     target = run_dir or os.path.join(
-        cfg.output_root, "stress", cfg.knob.type, cfg.dataset.name, f"{cfg.family}-{cfg.tag}"
+        cfg.output_root, "stress", cfg.knob.type, cfg.dataset.name, cfg.tag
     )
     os.makedirs(target, exist_ok=True)
     tidy_path = os.path.join(target, "tidy.csv")
@@ -385,11 +386,21 @@ def run_stress_sweep(
             return target
         if not rows:
             return target
-        df = _results.rows_to_dataframe(rows, acquisition=cfg.acquisition.as_block())
+        # One acquisition block per row (acquisition_overrides may give models different ones): flatten per
+        # acquisition, keeping each row's achieved extras aligned with it.
+        frames: list[pd.DataFrame] = []
+        frame_extras: list[dict[str, Any]] = []
+        for acq in cfg.all_acquisitions:
+            idx = [i for i, r in enumerate(rows) if r.acq_label == acq.name]
+            if not idx:
+                continue
+            frames.append(_results.rows_to_dataframe([rows[i] for i in idx], acquisition=acq.as_block()))
+            frame_extras.extend(extras[i] for i in idx)
+        df = pd.concat(frames, ignore_index=True, sort=False)
         # Achieved metrics that are not part of the fixed schema (future knobs
         # may report e.g. amplitude ratio) ride along as extra columns.
-        for key in sorted({k for e in extras for k in e} - set(df.columns)):
-            df[key] = [e.get(key, np.nan) for e in extras]
+        for key in sorted({k for e in frame_extras for k in e} - set(df.columns)):
+            df[key] = [e.get(key, np.nan) for e in frame_extras]
         df.to_csv(tidy_path, index=False)
         _results.write_trajectories(target, trajectories)
         _results.write_config(target, {**resolved_dict(cfg), "shards": _shards.shard_registry(target)})

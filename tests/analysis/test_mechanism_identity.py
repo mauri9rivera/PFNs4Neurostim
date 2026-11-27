@@ -1,10 +1,11 @@
-"""Cell identities that must not move: OMEGA's grid (running on Narval at ``bb0bba5``) and the CKA (b) placement.
+"""Cell identities that must not move: the single update-analysis run (``bayes_update/nhp/baseline``).
 
-The digests below were computed at ``bb0bba5`` (HEAD before BETA's Phase 0-2, 2026-10-21) from the configs on disk,
-by requesting every cell of the run with a recording cell store (nothing computed). A change to anything that enters
-a ``bayes_update`` cell's identity would make the pulled Narval cells unreadable by ``--only-cached``; a change to a
-CKA (b) identity would orphan the cells re-run for the subject-2 backfill. Needs the NHP data on disk (skipped
-otherwise): the identities hold the real channel labels and the data cohort stamp.
+Since 2026-11-22 one config produces it (``mechanism_bayes_update_nhp.yaml``: t 30-160, 10 draws, K2 level 1, 22 NHP
+channels, plus the t = 40 exemplar). Its cells were computed on Narval for OMEGA Phase 1 (refinement and long-t
+extension), and the run is assembled from them with ``--only-cached``. A change to anything that enters a cell's
+identity would orphan them. The digests are computed by requesting every cell with a recording cell store (nothing
+computed). Needs the NHP data on disk (skipped otherwise): the identities hold the real channel labels and the data
+cohort stamp.
 """
 from __future__ import annotations
 
@@ -18,19 +19,13 @@ import pytest
 from pfns4neurostim.evaluation import cache
 from pfns4neurostim.experiments import mechanism
 
-#: ``(config, kind) -> (n cells, md5 of the sorted cell keys)``. The three OMEGA kinds moved on 2026-10-28, deliberately: every GP-MLL
-#: engine now carries ``restart_rule: train_mode_nlml`` in its identity (``GPSurrogate`` ranked its restarts by an evaluation-mode
-#: loss, not the marginal likelihood, until then), so no cell fitted under the old rule is served. Their digests at ``bb0bba5``
-#: (the pulled Narval grid, now pre-amendment and readable by ``--replot`` only) were cell d3aa586c13ae267cddb5a81d2dca2d91,
-#: exemplar 372d58030c2074d08a56334c940c54d9, c1_exemplar f6935322936ea5a676133f0bbc35fb63. CKA (b) did not move.
-#: The grid cell moved again on 2026-11-05, deliberately and before any amended grid cell existed: its identity now carries
-#: ``cdf_readouts`` (the G8 Kolmogorov / grid-TV readouts of Part A), so a cell cached without them is recomputed. Its digest
-#: from 2026-10-28 to 2026-11-05 was b56a5328a7806b81b49d5930d70841a0; the exemplar kinds did not move.
+#: ``(config, kind) -> (n cells, md5 of the sorted cell keys)``, pinned 2026-11-22 when the Phase 1 runs were folded into
+#: one (1,982 cells, all served from the cache). The pre-amendment grid's pins (config archived the same day) are in git
+#: history; they moved deliberately on 2026-10-28 (GP restart rule) and 2026-11-05 (CDF readouts).
 EXPECTED: dict[tuple[str, str], tuple[int, str]] = {
-    ("mechanism_bayes_update_nhp", "cell"): (528, "295953a9a691d4813921ca40dfcc278c"),
-    ("mechanism_bayes_update_nhp", "exemplar"): (4, "ffcc24f0427da1b412f3e3b9d7106db7"),
-    ("mechanism_bayes_update_nhp", "c1_exemplar"): (4, "ade0634f295a105a770a778d0920c131"),
-    ("mechanism_cka_nhp", "b"): (40, "993820e1717e207380d0d6fe61556dd5"),
+    ("mechanism_bayes_update_nhp", "cell"): (1980, "119152767d34b1413ce41d6f575994b1"),
+    ("mechanism_bayes_update_nhp", "exemplar"): (1, "2596b872ed57c78119db17deb25902e2"),
+    ("mechanism_bayes_update_nhp", "c1_exemplar"): (1, "2960436ef778079aa100c6ba64700fd4"),
 }
 
 _NHP_DATA = os.path.join("data", "monkeys")
@@ -49,7 +44,6 @@ def _requested(config: str, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> d
 
     monkeypatch.setattr(cache.CellStore, "run", record)
     monkeypatch.setattr(figs, "render_bayes_update", lambda out: [])
-    monkeypatch.setattr(figs, "render_cka", lambda out: [])
     mechanism.run_mechanism(f"configs/experiment/{config}.yaml", [f"output_root={tmp_path.as_posix()}"])
     return keys
 

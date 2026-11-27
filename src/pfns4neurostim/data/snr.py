@@ -17,7 +17,63 @@ import numpy as np
 
 from .channels import ChannelData
 
-__all__ = ["achieved_snr_db", "per_site_snr_db", "noise_power", "signal_power"]
+__all__ = ["achieved_snr_db", "bias_corrected_snr", "per_site_snr_db", "noise_power", "signal_power"]
+
+
+def bias_corrected_snr(Y_trials: np.ndarray, min_repeated_fraction: float) -> dict[str, float | str]:
+    """Bias-corrected SNR of a trial bank, for the BED screening table (stated, not gated).
+
+    :func:`signal_power` takes the variance of the site means, which also carries the
+    noise of the mean itself (``noise / R``) and so inflates the SNR when sites have few
+    repetitions. This estimator removes that term (BED plan, research log 2026-11-24)::
+
+        signal = Var_s[ybar(s)] - mean_s[ s2(s) / R(s) ]
+        noise  = mean_s[ s2(s) ]
+
+    over the sites with at least two valid trials. :func:`achieved_snr_db` is left
+    unchanged: it defines the K2 axis of the stress figures and their cached cells.
+
+    Args:
+        Y_trials: Trial bank, NaN at missing trials. Shape [N, R].
+        min_repeated_fraction: Smallest fraction of sites with >= 2 trials for which the
+            SNR is computed; below it the result is "not applicable".
+
+    Returns:
+        Dict with ``snr_db`` (NaN unless ``status == 'ok'``), ``signal``, ``noise``,
+        ``repeated_fraction`` and ``status`` (``'ok'``, ``'not_applicable'`` or
+        ``'signal_below_noise'``). NaN is returned only together with a status that names
+        why, never silently.
+
+    Raises:
+        ValueError: If ``Y_trials`` is not 2-D or the fraction is outside (0, 1].
+    """
+    Y = np.asarray(Y_trials, dtype=np.float64)              # [N, R]
+    if Y.ndim != 2:
+        raise ValueError(f"bias_corrected_snr: Y_trials must be [N, R], got shape {Y.shape}.")
+    if not 0.0 < min_repeated_fraction <= 1.0:
+        raise ValueError(f"bias_corrected_snr: min_repeated_fraction must be in (0, 1], got {min_repeated_fraction}.")
+    n_valid = np.sum(~np.isnan(Y), axis=1)                  # [N]
+    observed = n_valid >= 1
+    repeated = n_valid >= 2
+    frac = float(repeated.sum() / max(int(observed.sum()), 1))
+    out: dict[str, float | str] = {"snr_db": float("nan"), "signal": float("nan"), "noise": float("nan"),
+                                   "repeated_fraction": frac, "status": "ok"}
+    if frac < min_repeated_fraction or repeated.sum() < 2:
+        out["status"] = "not_applicable"
+        return out
+    Yr = Y[repeated]                                        # [N_rep, R]
+    means = np.nanmean(Yr, axis=1)                          # [N_rep]
+    s2 = np.nanvar(Yr, axis=1, ddof=1)                      # [N_rep]
+    noise = float(np.mean(s2))
+    signal = float(np.var(means) - np.mean(s2 / n_valid[repeated]))
+    if not (np.isfinite(noise) and np.isfinite(signal)):
+        raise RuntimeError(f"bias_corrected_snr: non-finite powers (signal={signal}, noise={noise}).")
+    out["signal"], out["noise"] = signal, noise
+    if signal <= 0.0 or noise <= 0.0:
+        out["status"] = "signal_below_noise"
+        return out
+    out["snr_db"] = 10.0 * float(np.log10(signal / noise))
+    return out
 
 
 def signal_power(channel: ChannelData) -> float:

@@ -6,6 +6,8 @@ Figures are named by title, never by number (user, 2026-11-04):
 * ``nhp_stress_regimes``          -- *NHP stress regimes (in vivo)*
 * ``is_the_update_gp_like``       -- *Is the update GP-like?*
 * ``is_the_update_coherent``      -- *Is the update coherent?*
+* ``how_tabpfn_updates``          -- *How TabPFN updates*: the two update items as one double-column figure
+* ``bo_on_one_nhp_channel``       -- *BO on one NHP channel*: ground truth vs each model's mean map after t queries
 
 Everything is read from run directories named in a YAML config (``configs/workshop/*.yaml``), so the figures rebuild
 unchanged when OMEGA Phase 1, the BETA re-run and the GP-MLL recomputes land. Two rules keep stale numbers out:
@@ -29,7 +31,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yaml
+from matplotlib import patheffects
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
 from ..models.registry import MODEL_REGISTRY
 from . import mechanism as M
@@ -39,10 +43,14 @@ from . import style as S
 __all__ = [
     "current_models",
     "benchmark_table",
+    "param_cells",
     "render_benchmark_table",
     "render_stress_regimes",
     "render_gp_like",
     "render_coherence",
+    "render_update",
+    "render_task",
+    "compute_task_maps",
     "render_beta_supplement",
     "render_all",
 ]
@@ -53,6 +61,8 @@ FIGURE_NAMES: dict[str, str] = {
     "stress": "nhp_stress_regimes",
     "gp_like": "is_the_update_gp_like",
     "coherence": "is_the_update_coherent",
+    "update": "how_tabpfn_updates",
+    "task": "bo_on_one_nhp_channel",
     "beta_supplement": "what_the_representation_encodes_supplement",
 }
 #: Columns that identify one mechanism row across run directories (host and wall time are provenance, not identity).
@@ -61,6 +71,8 @@ _PROVENANCE_COLUMNS: tuple[str, ...] = ("host", "seconds")
 _TABLE_LABEL_WIDTH: float = 1.25
 _TABLE_ROW_HEIGHT: float = 0.19
 _TABLE_HEADER_HEIGHT: float = 0.42
+#: Width of the parameter column of the rendered table, in inches.
+_TABLE_PARAMS_WIDTH: float = 0.55
 
 
 # ---------------------------------------------------------------------------
@@ -147,25 +159,34 @@ def benchmark_table(
     tidy_by_dataset: dict[str, pd.DataFrame],
     models: Sequence[str],
     metrics: Sequence[str],
+    summaries: dict[str, str],
+    floors: dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """Final R^2 and exploration score per model and dataset, reduced as ``comparison_table.csv`` reduces them.
+    """Final R^2 and exploration score per model and dataset, summarised over channels.
 
-    Repetitions are reduced within a channel first (median for heavy-tailed R^2, mean otherwise); then R^2 is the
-    median over channels with its interquartile range, a bounded metric the mean over channels with a 95% CI.
+    Repetitions are reduced within a channel first (median for heavy-tailed R^2, mean otherwise), the per-channel
+    value is floored where ``floors`` says so, and the channels are then summarised as ``summaries`` says:
+    ``mean_se`` (mean +- standard error), ``mean_ci95`` (mean +- 1.96 SE) or ``median_iqr`` (median and quartiles).
 
     Args:
         tidy_by_dataset: Dataset -> tidy rows of every model (several runs already pooled).
         models: Rows of the table, in order.
         metrics: Metric columns, in order.
+        summaries: Metric -> summary over channels (a key of :data:`style.TABLE_SUMMARY_TEXT`).
+        floors: Metric -> lower bound applied to each channel's value before the summary (user, 2026-11-11: R^2
+            at -1, because flat spinal channels reach -1000 for every model).
 
     Returns:
-        One row per (dataset, model, metric): ``centre``, ``lower``, ``upper``, ``n_channels``, ``n_reps``,
-        ``current`` (G2 gate), ``acq_type``.
+        One row per (dataset, model, metric): ``centre``, ``lower``, ``upper``, ``summary``, ``floor``,
+        ``n_floored`` (channels raised to the floor), ``n_channels``, ``n_reps``, ``current`` (G2 gate), ``acq_type``.
 
     Raises:
-        ValueError: If a model appears with two different summaries in one dataset (two runs disagree on the
-            same cells), or with several acquisitions.
+        ValueError: If a model appears with several acquisitions, a metric is non-finite, or a summary is unknown.
     """
+    floors = dict(floors or {})
+    unknown = {m: s for m, s in summaries.items() if s not in S.TABLE_SUMMARY_TEXT}
+    if unknown:
+        raise ValueError(f"benchmark_table: unknown summaries {unknown}; expected {list(S.TABLE_SUMMARY_TEXT)}.")
     records: list[dict[str, Any]] = []
     for dataset, tidy in tidy_by_dataset.items():
         gate = current_models(tidy)
@@ -179,27 +200,71 @@ def benchmark_table(
             for metric in metrics:
                 heavy = metric in ST.HEAVY_TAILED_METRICS
                 per_channel = rows.groupby(["subject", "emg"])[metric].agg("median" if heavy else "mean")  # [C]
-                vals = per_channel.to_numpy(dtype=float)
+                vals = per_channel.to_numpy(dtype=float)                                                   # [C]
                 if not np.isfinite(vals).all():
                     raise ValueError(f"benchmark_table: non-finite {metric} for {model} on {dataset}.")
-                if heavy:
+                floor = floors.get(metric)
+                n_floored = int((vals < floor).sum()) if floor is not None else 0
+                if floor is not None:
+                    vals = np.maximum(vals, float(floor))                                                  # [C]
+                summary = str(summaries[metric])
+                se = vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else 0.0
+                if summary == "median_iqr":
                     centre, lower, upper = np.median(vals), np.percentile(vals, 25), np.percentile(vals, 75)
                 else:
-                    half = 1.96 * vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else 0.0
+                    half = se if summary == "mean_se" else 1.96 * se
                     centre, lower, upper = vals.mean(), vals.mean() - half, vals.mean() + half
                 records.append({"dataset": dataset, "model": model, "metric": metric, "centre": float(centre),
-                                "lower": float(lower), "upper": float(upper), "n_channels": int(len(vals)),
-                                "n_reps": int(rows["rep"].nunique()), "current": gate[model],
-                                "acq_type": acqs[0]})
+                                "lower": float(lower), "upper": float(upper), "summary": summary,
+                                "floor": np.nan if floor is None else float(floor), "n_floored": n_floored,
+                                "n_channels": int(len(vals)), "n_reps": int(rows["rep"].nunique()),
+                                "current": gate[model], "acq_type": acqs[0]})
     return pd.DataFrame.from_records(records)
+
+
+def _read_tidy_runs(spec: str | Sequence[str | dict[str, Any]]) -> pd.DataFrame:
+    """Pool the tidy rows of one or several run directories, each optionally restricted to some models.
+
+    Lets a figure take each model from the run that holds the acquisition it is reported with, e.g. the PFNs from a
+    ``ts_marginal`` run and the GPs from a ``ts_joint`` run, where the first run also holds ``ts_marginal`` GP rows.
+
+    Args:
+        spec: A run directory, or a list whose entries are either a run directory (every model it holds) or a mapping
+            ``{run: <dir>, models: [<model>, ...]}`` (only those models).
+
+    Returns:
+        The concatenated tidy rows.
+
+    Raises:
+        ValueError: If a restricted entry names a model its run does not hold, or a model restricted to one entry also
+            comes from another entry.
+    """
+    entries = [spec] if isinstance(spec, str) else list(spec)
+    frames: list[pd.DataFrame] = []
+    restricted: set[str] = set()
+    for entry in entries:
+        run_dir, models = (entry, None) if isinstance(entry, str) else (str(entry["run"]), entry.get("models"))
+        tidy = pd.read_csv(os.path.join(run_dir, "tidy.csv"), low_memory=False)
+        if models is not None:
+            absent = sorted(set(models) - set(tidy["model"].unique()))
+            if absent:
+                raise ValueError(f"{run_dir} holds no rows of {absent}.")
+            tidy = tidy[tidy["model"].isin(list(models))]
+            restricted |= set(models)
+        frames.append(tidy)
+    if len(frames) > 1 and restricted:
+        for model in restricted:
+            n_sources = sum(int(model in set(f["model"].unique())) for f in frames)
+            if n_sources > 1:
+                raise ValueError(f"{model} is restricted to one run but comes from {n_sources} runs: {entries}.")
+    return pd.concat(frames, ignore_index=True)
 
 
 def _load_benchmark(cfg: dict[str, Any]) -> dict[str, pd.DataFrame]:
     """Pool the tidy rows of every benchmark run per dataset; a model taken from two runs must agree row for row."""
     out: dict[str, pd.DataFrame] = {}
     for dataset in cfg["datasets"]:
-        frames = [pd.read_csv(os.path.join(d, "tidy.csv"), low_memory=False) for d in cfg["runs"][dataset]]
-        tidy = pd.concat(frames, ignore_index=True)
+        tidy = _read_tidy_runs(cfg["runs"][dataset])
         keys = ["model", "subject", "emg", "rep", "acq_type"]
         dup = tidy[tidy.duplicated(subset=keys, keep=False)]
         for key, grp in dup.groupby(keys):
@@ -209,19 +274,142 @@ def _load_benchmark(cfg: dict[str, Any]) -> dict[str, pd.DataFrame]:
     return out
 
 
-def _cell_text(row: pd.Series | None, metric: str, latex: bool) -> str:
-    """One table cell: ``0.81 (0.70-0.84)`` for R^2, ``0.88 +- 0.05`` for a bounded metric, or pending."""
-    if row is None:
-        return "--" if latex else "–"
-    if not row["current"]:
-        return r"\textit{pending}" if latex else S.PENDING_RECOMPUTE_LABEL
-    def num(v: float) -> str:
-        return f"{v:.2f}".replace("-", "$-$" if latex else "−")
+def _num(v: float, latex: bool) -> str:
+    """A table number at two decimals, with a typographic minus."""
+    return f"{v:.2f}".replace("-", "$-$" if latex else "−")
 
-    if metric in ST.HEAVY_TAILED_METRICS:
-        return f"{num(row['centre'])} [{num(row['lower'])}, {num(row['upper'])}]"
+
+def _best_centres(table: pd.DataFrame) -> dict[tuple[str, str], float]:
+    """Highest *printed* centre per (dataset, metric) among current rows, so rows that tie as printed are all bold."""
+    cur = table[table["current"].astype(bool)]
+    return {(str(d), str(m)): float(g["centre"].round(2).max()) for (d, m), g in cur.groupby(["dataset", "metric"])}
+
+
+def _cell_parts(row: pd.Series | None, latex: bool) -> tuple[str, str]:
+    """One table cell as (centre, spread): ``('0.81', ' ± 0.02')`` or ``('0.81', ' [0.70, 0.84]')``, or pending."""
+    if row is None:
+        return ("--" if latex else "–"), ""
+    if not row["current"]:
+        return (r"\textit{pending}" if latex else S.PENDING_RECOMPUTE_LABEL), ""
+    centre = _num(row["centre"], latex)
+    if row["summary"] == "median_iqr":
+        return centre, f" [{_num(row['lower'], latex)}, {_num(row['upper'], latex)}]"
     pm = r"$\pm$" if latex else "±"
-    return f"{num(row['centre'])} {pm} {row['upper'] - row['centre']:.2f}"
+    return centre, f" {pm} {row['upper'] - row['centre']:.2f}"
+
+
+def _is_best(row: pd.Series | None, best: dict[tuple[str, str], float]) -> bool:
+    """Whether a cell's printed centre is the best of its (dataset, metric) column."""
+    if row is None or not row["current"]:
+        return False
+    return round(float(row["centre"]), 2) == best.get((str(row["dataset"]), str(row["metric"])))
+
+
+def _format_count(n: int) -> str:
+    """A parameter count to three significant digits with a K / M / B suffix (``10196761`` -> ``10.2M``)."""
+    for div, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= div:
+            return f"{float(f'{n / div:.3g}'):g}{suffix}"
+    return str(int(n))
+
+
+def param_cells(path: str, models: Sequence[str], latex: bool) -> dict[str, str]:
+    """Parameter-column text per model, read from ``scripts/count_model_params.py``'s CSV.
+
+    A pretrained model prints its checkpoint size (``10.2M``). A GP prints its hyperparameter count as a function of
+    the input dimension D (``D + 3``) when that offset is the same on every dataset, else the per-dataset counts.
+
+    Args:
+        path: The counts CSV (``benchmark.param_counts.file``).
+        models: Table rows.
+        latex: LaTeX (math) or plain text.
+
+    Returns:
+        Model -> cell text; ``--`` / ``–`` for a model the CSV lacks (or when the CSV is missing).
+    """
+    missing = "--" if latex else "–"
+    if not os.path.exists(path):
+        return {m: missing for m in models}
+    counts = pd.read_csv(path)
+    out: dict[str, str] = {}
+    for model in models:
+        rows = counts[counts["model"] == model]
+        if rows.empty:
+            out[model] = missing
+        elif (rows["kind"] == "pretrained").all():
+            out[model] = _format_count(int(rows["n_params"].iloc[0]))
+        else:
+            offsets = set((rows["n_params"] - rows["n_dims"]).astype(int))
+            if len(offsets) == 1:
+                k = offsets.pop()
+                out[model] = rf"$D{{+}}{k}$" if latex else f"D + {k}"
+            else:
+                out[model] = " / ".join(str(int(v)) for v in rows["n_params"])
+    return out
+
+
+def _family_breaks(models: Sequence[str]) -> set[int]:
+    """Row indices that start a new model family (``MODEL_REGISTRY[m].family``): a rule is drawn above each."""
+    fam = [MODEL_REGISTRY[m].family if m in MODEL_REGISTRY else "" for m in models]
+    return {i for i in range(1, len(models)) if fam[i] != fam[i - 1]}
+
+
+def _caption(table: pd.DataFrame, models: Sequence[str], metrics: Sequence[str], titles: dict[str, str],
+             dims: dict[str, int] | None) -> str:
+    """Caption text of the benchmark table (LaTeX), naming summaries, floors, bold, parameters and adaptations (G3).
+
+    Args:
+        table: Output of :func:`benchmark_table`.
+        models: Table rows.
+        metrics: Metric columns.
+        titles: Dataset -> column-group title.
+        dims: Dataset -> input dimension D (from the parameter counts), or ``None`` without a parameter column.
+
+    Returns:
+        The caption body (after the title).
+    """
+    parts = []
+    for m in metrics:
+        sub = table[table["metric"] == m]
+        text = f"{S.TABLE_METRIC_LABELS[m]}: {S.TABLE_SUMMARY_TEXT[str(sub['summary'].iloc[0])]}"
+        inner = "median" if m in ST.HEAVY_TAILED_METRICS else "mean"
+        text += f" of the per-channel {inner} over repetitions"
+        floor = sub["floor"].dropna()
+        if not floor.empty:
+            raised = sub.groupby("dataset").agg(n=("n_floored", "max"), c=("n_channels", "max"))
+            raised = raised[raised["n"] > 0]
+            text += f", each channel floored at {_num(float(floor.iloc[0]), True).replace('.00', '')} first"
+            if not raised.empty:
+                text += " (at most " + ", ".join(f"{int(r.n)} of {int(r.c)} {titles[str(d)]}"
+                                                 for d, r in raised.iterrows()) + " channels per model)"
+        parts.append(text)
+    caption = "; ".join(parts) + ". Bold: best per column."
+    acq = table.drop_duplicates("model").set_index("model")["acq_type"]
+    by_acq: dict[str, list[str]] = {}
+    for m in models:
+        if m in acq.index and str(acq[m]) in S.TABLE_ACQUISITION_TEXT:
+            by_acq.setdefault(str(acq[m]), []).append(S.model_label(m))
+    if len(by_acq) > 1 or (by_acq and S.TABLE_HEADLINE_ACQUISITION not in by_acq):
+        caption += " Acquisition: " + "; ".join(f"{S.TABLE_ACQUISITION_TEXT[a]} for {', '.join(ms)}"
+                                               for a, ms in by_acq.items()) + "."
+    if dims is not None:
+        by_d: dict[int, list[str]] = {}
+        for d, n in dims.items():
+            by_d.setdefault(int(n), []).append(titles[d])
+        d_text = "; ".join(f"{n} for {' and '.join(ts)}" for n, ts in sorted(by_d.items()))
+        caption += (f" {S.TABLE_PARAMS_HEADER}: " + "; ".join(S.TABLE_PARAMS_TEXT.values())
+                    + f"; $D$ is the input dimension ({d_text}).")
+    notes = "; ".join(f"{S.model_label(m)}: {S.ADAPTATION_NOTES[m]}" for m in models if m in S.ADAPTATION_NOTES)
+    if notes:
+        caption += f" Adaptations: {notes}."
+    return caption
+
+
+def _dims(path: str) -> dict[str, int]:
+    """Dataset -> input dimension D, as recorded with the GP rows of the parameter counts."""
+    counts = pd.read_csv(path)
+    gp = counts.dropna(subset=["n_dims"])
+    return {str(d): int(n) for d, n in zip(gp["dataset"], gp["n_dims"])}
 
 
 def _latex_text(text: str) -> str:
@@ -230,14 +418,16 @@ def _latex_text(text: str) -> str:
 
 
 def _write_latex(table: pd.DataFrame, models: Sequence[str], metrics: Sequence[str], datasets: Sequence[str],
-                 titles: dict[str, str], path: str) -> None:
+                 titles: dict[str, str], params: dict[str, str] | None, bold: bool, path: str,
+                 counts_path: str | None = None, standalone_preamble: Sequence[str] | None = None) -> None:
     """Write the table as LaTeX source for the AAAI-27 kit, ready to paste into the paper.
 
     Follows the kit's table rules (``AnonymousSubmission2027.tex``, *Tables* and *Table Captions*): 9 pt type
     (``\\small`` in the 10 pt class; 10 pt is the default and 9 pt the permitted minimum), no ``\\resizebox`` or other
     whole-table scaling, ``table*`` across both columns when the table is wider than one, the caption *under* the table
-    in the kit's own caption style, and booktabs rules (recommended by the kit). The caption names every model
-    adaptation in the table (guardrail G3, :data:`style.ADAPTATION_NOTES`).
+    in the kit's own caption style, and booktabs rules (recommended by the kit). A ``\\midrule`` separates the model
+    families (PFNs, then GPs). The caption names every model adaptation in the table (guardrail G3,
+    :data:`style.ADAPTATION_NOTES`).
 
     Args:
         table: Output of :func:`benchmark_table`.
@@ -245,39 +435,63 @@ def _write_latex(table: pd.DataFrame, models: Sequence[str], metrics: Sequence[s
         metrics: Metric columns, in order.
         datasets: Dataset column groups, in order.
         titles: Dataset -> column-group title.
+        params: Model -> parameter-column text, or ``None`` for no parameter column.
+        bold: Bold the best printed centre of each column.
+        counts_path: The parameter-counts CSV, whose GP rows give D for the caption.
         path: Destination file (``.txt``: LaTeX source, the paper needs ``\\usepackage{booktabs}``).
+        standalone_preamble: Preamble lines of a self-contained document. When given, the same table is also written
+            as ``<path stem>.tex``, wrapped in that preamble and a ``document``, which compiles as is (e.g. on Overleaf).
     """
+    lead = 2 if params is not None else 1                                              # label (+ params) columns
     ncol = len(datasets) * len(metrics)
     head = " & ".join(rf"\multicolumn{{{len(metrics)}}}{{c}}{{{titles[d]}}}" for d in datasets)
-    rules = " ".join(rf"\cmidrule(lr){{{2 + i * len(metrics)}-{1 + (i + 1) * len(metrics)}}}"
+    rules = " ".join(rf"\cmidrule(lr){{{lead + 1 + i * len(metrics)}-{lead + (i + 1) * len(metrics)}}}"
                      for i in range(len(datasets)))
     sub = " & ".join(S.TABLE_METRIC_LABELS[m] for _ in datasets for m in metrics)
+    lead_head = "Model & " + (f"{S.TABLE_PARAMS_HEADER} & " if params is not None else "")
+    lead_sub = " & " * (lead - 1)
     lines = [r"% AAAI-27 kit table: 9 pt (\small), no resizing, caption under the table; needs \usepackage{booktabs}.",
-             r"\begin{table*}[t]", r"\centering", r"\small", rf"\begin{{tabular}}{{l{'c' * ncol}}}", r"\toprule",
-             f"Model & {head} \\\\", rules, f" & {sub} \\\\", r"\midrule"]
-    for model in models:
-        label = S.model_label(model)
+             r"\begin{table*}[t]", r"\centering", r"\small",
+             rf"\begin{{tabular}}{{l{'r' if params is not None else ''}{'c' * ncol}}}", r"\toprule",
+             f"{lead_head}{head} \\\\", rules, f"{lead_sub} & {sub} \\\\", r"\midrule"]
+    best = _best_centres(table) if bold else {}
+    breaks = _family_breaks(models)
+    for i, model in enumerate(models):
+        if i in breaks:
+            lines.append(r"\midrule")
         cells = []
         for d in datasets:
             for m in metrics:
                 hit = table[(table["dataset"] == d) & (table["model"] == model) & (table["metric"] == m)]
-                cells.append(_cell_text(hit.iloc[0] if len(hit) else None, m, latex=True))
+                row = hit.iloc[0] if len(hit) else None
+                centre, spread = _cell_parts(row, latex=True)
+                cells.append((rf"\textbf{{{centre}}}" if _is_best(row, best) else centre) + spread)
+        label = S.model_label(model) + (f" & {params[model]}" if params is not None else "")
         lines.append(f"{label} & " + " & ".join(cells) + r" \\")
-    summaries = "; ".join(f"{S.TABLE_METRIC_LABELS[m]}: {S.TABLE_METRIC_SUMMARIES[m]}" for m in metrics)
-    notes = "; ".join(f"{S.model_label(m)}: {S.ADAPTATION_NOTES[m]}" for m in models if m in S.ADAPTATION_NOTES)
-    notes = f" Adaptations: {_latex_text(notes)}." if notes else ""
-    lines += [r"\bottomrule", r"\end{tabular}",
-              rf"\caption{{Multi-PFN benchmark table. {_latex_text(summaries)}.{notes}}}",
+    dims = _dims(counts_path) if params is not None and counts_path and os.path.exists(counts_path) else None
+    caption = _latex_text(_caption(table, models, metrics, titles, dims))
+    lines += [r"\bottomrule", r"\end{tabular}", rf"\caption{{Multi-PFN benchmark table. {caption}}}",
               r"\label{tab:multi-pfn-benchmark}", r"\end{table*}"]
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+    if standalone_preamble:
+        doc = [r"% Self-contained: compiles as is with pdfLaTeX (e.g. Overleaf). For the paper, copy the table* block",
+               r"% into it and add \usepackage{booktabs} to its preamble. Generated by visualization/workshop.py:",
+               r"% change the workshop config and re-render rather than editing this file.",
+               *[str(line) for line in standalone_preamble], r"\begin{document}", *lines, r"\end{document}"]
+        with open(os.path.splitext(path)[0] + ".tex", "w", encoding="utf-8") as fh:
+            fh.write("\n".join(doc) + "\n")
 
 
 def render_benchmark_table(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
-    """*Multi-PFN benchmark table*: rendered at double-column width, plus ``.txt`` (AAAI-27 LaTeX source) and ``.csv``.
+    """*Multi-PFN benchmark table*: rendered at double-column width, plus ``.txt`` (AAAI-27 LaTeX source), ``.tex``
+    (the same table as a self-contained document, when the block sets ``standalone_preamble``) and ``.csv``.
 
     Args:
-        cfg: The ``benchmark`` block of the workshop config (``dataset_titles`` names the column groups).
+        cfg: The ``benchmark`` block of the workshop config (``dataset_titles`` names the column groups, ``summaries``
+            and ``floors`` the over-channel summary, ``param_counts.file`` the parameter column, ``bold_best`` the
+            boldin,
+            ``name_suffix`` appended to every output basename, e.g. ``_ei``).
         out_dir: Destination directory.
         formats: Figure formats.
 
@@ -286,72 +500,222 @@ def render_benchmark_table(cfg: dict[str, Any], out_dir: str, formats: Sequence[
     """
     models, metrics, datasets = list(cfg["models"]), list(cfg["metrics"]), list(cfg["datasets"])
     titles = {d: str(cfg["dataset_titles"][d]) for d in datasets}
-    table = benchmark_table(_load_benchmark(cfg), models, metrics)
-    name = FIGURE_NAMES["benchmark"]
+    table = benchmark_table(_load_benchmark(cfg), models, metrics, dict(cfg["summaries"]), cfg.get("floors"))
+    counts_path = (cfg.get("param_counts") or {}).get("file")
+    bold = bool(cfg.get("bold_best", False))
+    name = FIGURE_NAMES["benchmark"] + str(cfg.get("name_suffix", ""))   # e.g. "_ei" for the EI variant
     os.makedirs(out_dir, exist_ok=True)
     csv_path, txt_path = os.path.join(out_dir, f"{name}.csv"), os.path.join(out_dir, f"{name}.txt")
     table.to_csv(csv_path, index=False)
-    _write_latex(table, models, metrics, datasets, titles, txt_path)
+    _write_latex(table, models, metrics, datasets, titles,
+                 param_cells(str(counts_path), models, latex=True) if counts_path else None, bold, txt_path,
+                 str(counts_path) if counts_path else None, cfg.get("standalone_preamble"))
 
+    params = param_cells(str(counts_path), models, latex=False) if counts_path else None
+    best = _best_centres(table) if bold else {}
+    breaks = _family_breaks(models)
     ncol = len(datasets) * len(metrics)
     width = S.FIG_WIDTHS["double"]
-    height = _TABLE_HEADER_HEIGHT + _TABLE_ROW_HEIGHT * (len(models) + 2.5)         # rows + rules + the metric line
+    label_w = _TABLE_LABEL_WIDTH + (_TABLE_PARAMS_WIDTH if params is not None else 0.0)
+    height = _TABLE_HEADER_HEIGHT + _TABLE_ROW_HEIGHT * (len(models) + 1.6 + 0.4 * len(breaks))
     S.apply_style()
     fig = plt.figure(figsize=(width, height))
     ax = fig.add_axes((0.0, 0.0, 1.0, 1.0))
     ax.set_axis_off()
     ax.set_xlim(0.0, width)
     ax.set_ylim(height, 0.0)                                                       # inches, top-down
-    col_w = (width - _TABLE_LABEL_WIDTH) / ncol
+    col_w = (width - label_w) / ncol
     fs = S.FONT_SIZES["annotation"]
     rule = {"color": "black", "lw": S.LINE_WIDTH}
+    thin = {"color": "black", "lw": 0.5}
     y = _TABLE_ROW_HEIGHT * 0.5
     ax.plot([0, width], [y, y], **rule)
     y += _TABLE_ROW_HEIGHT * 0.75
     for i, d in enumerate(datasets):
-        x0 = _TABLE_LABEL_WIDTH + i * len(metrics) * col_w
-        ax.text(x0 + len(metrics) * col_w / 2, y, titles[d], ha="center", va="center",
-                fontsize=fs, fontweight="bold")
-        ax.plot([x0 + 0.05, x0 + len(metrics) * col_w - 0.05], [y + 0.11, y + 0.11], color="black", lw=0.5)
+        x0 = label_w + i * len(metrics) * col_w
+        ax.text(x0 + len(metrics) * col_w / 2, y, titles[d], ha="center", va="center", fontsize=fs, fontweight="bold")
+        ax.plot([x0 + 0.05, x0 + len(metrics) * col_w - 0.05], [y + 0.11, y + 0.11], **thin)
     ax.text(0.02, y + _TABLE_ROW_HEIGHT * 0.5, "Model", ha="left", va="center", fontsize=fs, fontweight="bold")
+    if params is not None:
+        ax.text(label_w - 0.08, y + _TABLE_ROW_HEIGHT * 0.5, S.TABLE_PARAMS_HEADER, ha="right", va="center",
+                fontsize=fs, fontweight="bold")
     y += _TABLE_ROW_HEIGHT * 1.0
     for j in range(ncol):
-        metric = metrics[j % len(metrics)]
-        ax.text(_TABLE_LABEL_WIDTH + (j + 0.5) * col_w, y, S.TABLE_METRIC_LABELS[metric], ha="center", va="center",
-                fontsize=fs)
+        ax.text(label_w + (j + 0.5) * col_w, y, S.TABLE_METRIC_LABELS[metrics[j % len(metrics)]], ha="center",
+                va="center", fontsize=fs)
     y += _TABLE_ROW_HEIGHT * 0.6
-    ax.plot([0, width], [y, y], color="black", lw=0.5)
-    for model in models:
+    ax.plot([0, width], [y, y], **thin)
+    for r, model in enumerate(models):
+        if r in breaks:                                                            # the family rule (PFNs | GPs)
+            y += _TABLE_ROW_HEIGHT * 0.4
+            ax.plot([0, width], [y + _TABLE_ROW_HEIGHT * 0.1, y + _TABLE_ROW_HEIGHT * 0.1], **thin)
         y += _TABLE_ROW_HEIGHT
         ax.text(0.02, y, S.model_label(model), ha="left", va="center", fontsize=fs)
+        if params is not None:
+            ax.text(label_w - 0.08, y, params[model], ha="right", va="center", fontsize=fs)
         for i, d in enumerate(datasets):
             for k, m in enumerate(metrics):
                 hit = table[(table["dataset"] == d) & (table["model"] == model) & (table["metric"] == m)]
                 row = hit.iloc[0] if len(hit) else None
-                ax.text(_TABLE_LABEL_WIDTH + (i * len(metrics) + k + 0.5) * col_w, y, _cell_text(row, m, False),
-                        ha="center", va="center", fontsize=fs,
+                centre, spread = _cell_parts(row, latex=False)
+                weight = "bold" if _is_best(row, best) else "normal"
+                ax.text(label_w + (i * len(metrics) + k + 0.5) * col_w, y, centre + spread, ha="center",
+                        va="center", fontsize=fs, fontweight=weight,
                         style="italic" if row is not None and not row["current"] else "normal")
     y += _TABLE_ROW_HEIGHT * 0.6
     ax.plot([0, width], [y, y], **rule)
-    summaries = "; ".join(f"{S.TABLE_METRIC_LABELS[m]}: {S.TABLE_METRIC_SUMMARIES[m]}" for m in metrics)
-    y += _TABLE_ROW_HEIGHT
-    ax.text(0.02, y, summaries + ".", ha="left", va="center", fontsize=fs - 0.5)
     return [csv_path, txt_path, *S.save_figure(fig, out_dir, name, formats=formats)]
+
+
+# ---------------------------------------------------------------------------
+# BO on one NHP channel (the task)
+# ---------------------------------------------------------------------------
+def _panel_letters(cfg: dict[str, Any], axes: Sequence[Any], **kwargs: Any) -> None:
+    """:func:`style.panel_letters`, unless the config's ``panel_letters`` switch is off (user, 2026-11-11: the letters
+    are added by hand in Inkscape). A block's ``letter_template`` / ``letter_uppercase`` set the letter style."""
+    if cfg.get("panel_letters", True):
+        S.panel_letters(axes, template=str(cfg.get("letter_template", "({})")),
+                        uppercase=bool(cfg.get("letter_uppercase", False)), **kwargs)
+
+
+def _benchmark_settings(run_dir: str) -> dict[str, Any]:
+    """The BO settings a benchmark run recorded in its resolved ``config.yaml`` (never retyped in the workshop config)."""
+    with open(os.path.join(run_dir, "config.yaml"), encoding="utf-8") as fh:
+        rc = yaml.safe_load(fh)
+    return {"acq": rc["acquisition"], "n_init": int(rc["n_init"]), "seed": int(rc["seed"]),
+            "device": rc["device"], "model_params": rc.get("model_params") or {},
+            "online_y_scaler": str(rc["online_y_scaler"]), "dataset": rc["dataset"]}
+
+
+def compute_task_maps(cfg: dict[str, Any]) -> str:
+    """Run the BO of one benchmark repetition up to ``t`` queries per model and cache its maps as an ``.npz``.
+
+    Each model runs its own repetition exactly as the benchmark did (same acquisition, initial-design size, causal y
+    scaler, model parameters and per-cell seed ``seed_for(channel, acquisition, model, rep)``), but stops at ``t``
+    total queries, so the first ``t`` queries are the benchmark's own (no schedule or K6 knob depends on the budget).
+
+    Args:
+        cfg: The ``task`` block of the workshop config (``benchmark_run``, ``subject``, ``emg``, ``rep``, ``t``,
+            ``models``, ``cache``).
+
+    Returns:
+        The cache path. Holds the ground truth ``y_gt`` [N], grid ``ch2xy`` [N, 2], and per model ``mean_<m>`` [N],
+        ``queried_<m>`` [t], ``r2_<m>``, ``version_<m>``; plus ``host``.
+    """
+    import platform  # noqa: PLC0415
+
+    from ..data.channels import load_channel  # noqa: PLC0415
+    from ..evaluation.bo_runner import run_channel_bo  # noqa: PLC0415
+    from ..models.registry import model_version  # noqa: PLC0415
+    from ..seeding import seed_for  # noqa: PLC0415
+
+    bench = _benchmark_settings(str(cfg["benchmark_run"]))
+    ds = bench["dataset"]
+    channel = load_channel(str(ds["name"]), int(cfg["subject"]), int(cfg["emg"]), data_root=str(ds["data_root"]),
+                           normalization=str(ds["normalization"]))
+    acq = bench["acq"]
+    out: dict[str, Any] = {"y_gt": channel.y_gt, "ch2xy": channel.ch2xy, "channel": channel.label,
+                           "t": int(cfg["t"]), "host": platform.node()}
+    for model in cfg["models"]:
+        seed = seed_for(channel.label, acq["type"], model, int(cfg["rep"]), base_seed=bench["seed"])
+        res = run_channel_bo(model, channel, acq_fn=acq["type"], acq_params=acq.get("params"),
+                             acq_schedules=acq.get("schedules"), budget=int(cfg["t"]), n_init=bench["n_init"],
+                             seed=seed, device=bench["device"], model_params=bench["model_params"].get(model, {}),
+                             online_y_scaler=bench["online_y_scaler"], with_calibration=False)
+        traj = res.trajectory
+        out[f"mean_{model}"] = np.asarray(traj["y_pred"], dtype=float)                                # [N]
+        out[f"queried_{model}"] = np.asarray(traj["observed_indices"], dtype=int)                     # [t]
+        out[f"r2_{model}"] = float(res.row["r2"])
+        out[f"version_{model}"] = model_version(model)
+    path = str(cfg["cache"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    np.savez(path, **out)
+    return path
+
+
+def _grid(values: np.ndarray, xy: np.ndarray) -> np.ndarray:
+    """Values on the electrode grid (NaN where there is no electrode), transposed for ``imshow(origin='lower')``."""
+    grid = np.full(tuple(xy.max(axis=0) + 1), np.nan)                                              # [X, Y]
+    grid[xy[:, 0], xy[:, 1]] = values
+    return grid.T
+
+
+def render_task(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
+    """*BO on one NHP channel*: the ground-truth response map and each model's posterior mean after ``t`` BO queries.
+
+    One shared sequential colour scale (the maps compare in z-units); each model's map marks its recommendation (the
+    argmax of its mean, a cross; the queries are not drawn, user 2026-11-11, but stay in the cache); the ground-truth
+    map marks the best electrode (a ring). The BO is run once by :func:`compute_task_maps` and cached; delete the cache to
+    re-run it.
+
+    Args:
+        cfg: The ``task`` block of the workshop config.
+        out_dir: Destination directory.
+        formats: Figure formats.
+
+    Returns:
+        Written paths.
+    """
+    if not os.path.exists(str(cfg["cache"])):
+        compute_task_maps(cfg)
+    ex = np.load(str(cfg["cache"]))
+    models = list(cfg["models"])
+    stale = [m for m in models if str(ex[f"version_{m}"]) != MODEL_REGISTRY[m].version]
+    if stale:
+        raise ValueError(f"render_task: cached maps of {stale} predate the registry's model_version (G2); "
+                         f"delete {cfg['cache']} to recompute.")
+    xy, gt = ex["ch2xy"].astype(int), ex["y_gt"]
+    panels = [(str(cfg["gt_title"]), gt, True)] + [
+        (str(cfg["model_title"]).format(label=S.model_label(m), r2=float(ex[f"r2_{m}"])), ex[f"mean_{m}"], False)
+        for m in models]
+    vmin = min(float(np.nanmin(v)) for _, v, _ in panels)
+    vmax = max(float(np.nanmax(v)) for _, v, _ in panels)
+    fig, axes = S.figure(cfg["width"], nrows=1, ncols=len(panels), squeeze=False,
+                         panel_aspect=float(cfg["panel_aspect"]), layout=S.LAYOUT_ENGINE)
+    im = None
+    # white markers with a dark outline: an edge electrode's marker reaches past the array onto the white page
+    outline = [patheffects.withStroke(linewidth=S.LINE_WIDTH * 3.0, foreground=S.OUTLINE_COLOR)]
+    for ax, (title, values, is_gt) in zip(axes[0], panels):
+        im = ax.imshow(_grid(values, xy), origin="lower", cmap=S.SEQUENTIAL_CMAP, vmin=vmin, vmax=vmax)
+        best = int(np.argmax(values))                     # ground truth: best electrode; model: its recommendation
+        if is_gt:
+            ax.scatter([xy[best, 0]], [xy[best, 1]], s=S.MARKER_SIZE * 12, facecolors="none", edgecolors="white",
+                       lw=S.LINE_WIDTH * 1.4, clip_on=False, path_effects=outline)
+        else:
+            ax.scatter([xy[best, 0]], [xy[best, 1]], s=S.MARKER_SIZE * 12, color="white", marker="x",
+                       lw=S.LINE_WIDTH * 1.4, clip_on=False, path_effects=outline)
+        ax.set_title(title, fontsize=S.FONT_SIZES["legend"])
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_frame_on(False)
+    fig.colorbar(im, ax=list(axes[0]), shrink=float(cfg["colorbar_shrink"]), label=S.axis_label("y_gt_z"))
+    _panel_letters(cfg, axes[0], x=float(cfg["letter_x"]), y=float(cfg["letter_y"]))
+    marks = dict(cfg["legend"])
+    handles = [Line2D([], [], ls="", marker="o", markerfacecolor="none", markeredgecolor=S.NEUTRAL_GREY,
+                      markersize=np.sqrt(S.MARKER_SIZE * 12), label=marks["best"]),
+               Line2D([], [], ls="", marker="x", color=S.NEUTRAL_GREY, markersize=np.sqrt(S.MARKER_SIZE * 12),
+                      label=marks["recommended"])]
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False,
+               fontsize=S.FONT_SIZES["legend"], **{k: float(v) for k, v in cfg["legend_spacing"].items()})
+    return S.save_figure(fig, out_dir, FIGURE_NAMES["task"], formats=formats)
 
 
 # ---------------------------------------------------------------------------
 # NHP stress regimes (in vivo)
 # ---------------------------------------------------------------------------
 def render_stress_regimes(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
-    """*NHP stress regimes (in vivo)*: one row per metric, one column per knob, degradation vs the knob's x-axis.
+    """*NHP stress regimes (in vivo)*: degradation vs each knob's x-axis, one panel per (knob, metric).
 
-    Rows share their y-axis and columns their x-axis; the knob title sits on the top row only and the y label on the
-    first column only. No breakdown point is marked unless ``cfg['breakdown']`` names one: the breakdown metric is
-    left open until the recomputed results are read (user, 2026-11-05).
+    ``layout: metrics_as_rows`` (one row per metric, one column per knob; the knob title on the top row) suits the
+    double-column width. ``layout: knobs_as_rows`` (one row per knob, titled above the row, one column per metric) is
+    the one-column layout (user, 2026-11-11): three different x-units with two-line labels do not fit side by side in
+    3.27 in. A metric's panels share their y-axis either way. No breakdown point is marked unless
+    ``cfg['breakdown']`` names one (user, 2026-11-09: none).
 
     Args:
-        cfg: The ``stress`` block of the workshop config (``knob_titles`` names the columns, ``default_marker_knobs``
-            the knobs whose panels mark the default regime, ``annotate_clip`` the "axis clipped" note).
+        cfg: The ``stress`` block of the workshop config (``knob_titles`` names the knobs, ``default_marker_knobs``
+            the knobs whose panels mark the default regime, ``annotate_clip`` the "axis clipped" note, ``name_suffix``
+            appended to the output basename, e.g. ``_ei``).
         out_dir: Destination directory.
         formats: Figure formats.
 
@@ -359,11 +723,25 @@ def render_stress_regimes(cfg: dict[str, Any], out_dir: str, formats: Sequence[s
         Written paths.
     """
     knobs, metrics = dict(cfg["knobs"]), list(cfg["metrics"])
-    fig, axes = S.figure(cfg["width"], nrows=len(metrics), ncols=len(knobs), squeeze=False, sharex="col",
-                         sharey="row", panel_aspect=float(cfg["panel_aspect"]), layout=S.LAYOUT_ENGINE)
+    by_knob = str(cfg.get("layout", "metrics_as_rows")) == "knobs_as_rows"
+    S.apply_style()
+    width = S.FIG_WIDTHS[cfg["width"]]
+    nrows, ncols = (len(knobs), len(metrics)) if by_knob else (len(metrics), len(knobs))
+    height = nrows * (width / ncols * float(cfg["panel_aspect"]) + float(cfg["row_extra_height"])) \
+        + S.DECORATION_HEIGHT
+    fig = plt.figure(figsize=(width, height), layout=S.LAYOUT_ENGINE)
+    if by_knob:
+        rows = np.atleast_1d(fig.subfigures(nrows, 1))
+        grid = np.array([np.atleast_1d(r.subplots(1, ncols)) for r in rows])                      # [knob, metric]
+    else:
+        grid = np.atleast_2d(fig.subplots(nrows, ncols, sharex="col", sharey="row")).T            # [knob, metric]
+    if by_knob:                                                                                  # one y-axis per metric
+        for k in range(1, len(knobs)):
+            for m in range(len(metrics)):
+                grid[k][m].sharey(grid[0][m])
     pending: list[str] = []
-    for c, (knob, run_dir) in enumerate(knobs.items()):
-        raw = pd.read_csv(os.path.join(run_dir, "tidy.csv"), low_memory=False)
+    for k, (knob, runs) in enumerate(knobs.items()):
+        raw = _read_tidy_runs(runs)
         gate = current_models(raw)
         shown = [m for m in cfg["models"] if gate.get(m, False)]
         pending += [m for m in cfg["models"] if m in gate and not gate[m] and m not in pending]
@@ -375,20 +753,29 @@ def render_stress_regimes(cfg: dict[str, Any], out_dir: str, formats: Sequence[s
                                                  reference=str(cfg["breakdown"]["reference"]))
             breakdowns = {str(m): float(x) for m, x in zip(table["model"], table["breakdown_x"]) if np.isfinite(x)}
         marked = knob in cfg["default_marker_knobs"]
-        for r, metric in enumerate(metrics):
-            ax = axes[r][c]
+        for m, metric in enumerate(metrics):
+            ax = grid[k][m]
             ST.degradation_panel(ax, df, knob=knob, metric=metric, models=shown, breakdowns=breakdowns,
-                                 show_channels=bool(cfg["show_channels"]), label_nominal=marked and r == 0,
+                                 show_channels=bool(cfg["show_channels"]), label_nominal=marked and m == 0,
                                  mark_default=marked, annotate_clip=bool(cfg["annotate_clip"]))
             # one-line labels; the summary (median / IQR, mean / 95% CI) goes in the caption
-            ax.set_ylabel(S.axis_label(metric) if c == 0 else "")
-            if r < len(metrics) - 1:
+            ylabel = S.axis_label(metric + str(cfg.get("label_suffix", "")))
+            ax.set_ylabel(ylabel if (by_knob or k == 0) else "")
+            if not by_knob and m < len(metrics) - 1:
                 ax.set_xlabel("")                                                     # the column's x label sits below
-        axes[0][c].set_title(str(cfg["knob_titles"][knob]), fontsize=S.FONT_SIZES["legend"])
-    for idx, ax in enumerate(axes.ravel()):                                           # reading order, row-major
-        S.panel_letters([ax], start=idx, x=-0.30 if idx % len(knobs) == 0 else -0.08, y=1.06)
-    _shared_legend(fig, axes.ravel(), extra=[_pending_proxy(m) for m in pending], ncol=3)
-    return S.save_figure(fig, out_dir, FIGURE_NAMES["stress"], formats=formats)
+        title = str(cfg["knob_titles"][knob])
+        if by_knob:
+            rows[k].suptitle(title, fontsize=S.FONT_SIZES["title"])
+        else:
+            grid[k][0].set_title(title, fontsize=S.FONT_SIZES["legend"])
+    reading = [grid[k][m] for k in range(len(knobs)) for m in range(len(metrics))] if by_knob else \
+        [grid[k][m] for m in range(len(metrics)) for k in range(len(knobs))]
+    letter_x = [float(v) for v in cfg["letter_x"]]                                    # first column, other columns
+    for idx, ax in enumerate(reading):
+        first = idx % ncols == 0
+        _panel_letters(cfg, [ax], start=idx, x=letter_x[0] if first else letter_x[1], y=float(cfg["letter_y"]))
+    _shared_legend(fig, reading, extra=[_pending_proxy(m) for m in pending], ncol=int(cfg["legend_ncol"]))
+    return S.save_figure(fig, out_dir, FIGURE_NAMES["stress"] + str(cfg.get("name_suffix", "")), formats=formats)
 
 
 # ---------------------------------------------------------------------------
@@ -416,15 +803,88 @@ def _map_legend_handles(labels: dict[str, str]) -> list[Line2D]:
     """Legend proxies of the exemplar-map markers drawn by :func:`mechanism.exemplar_map`.
 
     Args:
-        labels: ``observed`` (context-site dots) and ``anchor`` (the ringed anchor) legend texts.
+        labels: ``observed`` (context-site dots) and ``anchor`` (the ringed anchor) legend texts, and optionally
+            ``negative`` (the sign hatch of :func:`mechanism.exemplar_map`, when the maps draw it).
 
     Returns:
-        Two handles, in that order, sized like the scatter markers.
+        The handles in that order, sized like the scatter markers.
     """
-    return [Line2D([], [], ls="", marker=".", color=S.NEUTRAL_GREY, markersize=np.sqrt(S.MARKER_SIZE),
-                   label=labels["observed"]),
-            Line2D([], [], ls="", marker="o", markerfacecolor="none", markeredgecolor=S.NEUTRAL_GREY,
-                   markeredgewidth=S.LINE_WIDTH, markersize=np.sqrt(S.MARKER_SIZE * 4), label=labels["anchor"])]
+    handles: list[Any] = [
+        Line2D([], [], ls="", marker=".", color=S.NEUTRAL_GREY, markersize=np.sqrt(S.MARKER_SIZE),
+               label=labels["observed"]),
+        Line2D([], [], ls="", marker="o", markerfacecolor="none", markeredgecolor=S.NEUTRAL_GREY,
+               markeredgewidth=S.LINE_WIDTH, markersize=np.sqrt(S.MARKER_SIZE * 4), label=labels["anchor"])]
+    if "negative" in labels:
+        handles.append(Patch(fill=False, hatch=S.SIGN_HATCH, edgecolor=S.SIGN_HATCH_COLOR, lw=0,
+                             label=labels["negative"]))
+    return handles
+
+
+def _draw_gp_like_maps(container: Any, cfg: dict[str, Any]) -> list[Any]:
+    """Panel (a) of *Is the update GP-like?*: the exemplar change-of-mean maps, colour bar in a column between them.
+
+    Args:
+        container: Figure or sub-figure that holds the maps row.
+        cfg: The ``gp_like`` block (``map_engines``, ``t``, ``middle_width_ratio``, ``colorbar_box``, ``label_suffix``).
+
+    Returns:
+        The map axes, in order.
+    """
+    runs, t, map_engines = list(cfg["runs"]), int(cfg["t"]), list(cfg["map_engines"])
+    ratios = [1.0, float(cfg["middle_width_ratio"]), *([1.0] * (len(map_engines) - 1))]
+    row_axes = np.atleast_1d(container.subplots(1, len(map_engines) + 1, width_ratios=ratios))
+    middle_ax, map_axes = row_axes[1], [row_axes[0], *row_axes[2:]]
+    middle_ax.set_axis_off()
+    hit = _exemplar(runs, t)
+    if hit is None:
+        for ax in map_axes:
+            _placeholder(ax, f"awaiting the C1 exemplar at t = {t}")
+        return map_axes
+    ex, t_ex = hit
+    names = [str(e) for e in ex["engines"]]
+    ti = list(ex["context_ts"]).index(t_ex)
+    xy, a = ex["ch2xy"].astype(int), int(ex["anchor"])
+    dmu = {e: ex["dmu"][ti, names.index(e)] for e in map_engines if e in names}                      # [M] each
+    vmax = max(float(np.abs(v).max()) for v in dmu.values()) or 1.0              # one scale: magnitudes compare
+    im = None
+    for ax, engine in zip(map_axes, map_engines):
+        if engine not in dmu:
+            _placeholder(ax, f"{M.arm_style(engine).label} not in the exemplar")
+            continue
+        hatch = cfg.get("negative_hatch_min_frac")                                 # None: no sign hatch
+        im = M.exemplar_map(ax, dmu[engine], xy, ex["observed"][ti], a, vmax,
+                            negative_hatch_min_frac=None if hatch is None else float(hatch))
+        ax.set_title(f"{M.arm_style(engine).label}, $t$ = {t_ex}", fontsize=S.FONT_SIZES["legend"])
+    if im is not None:
+        container.colorbar(im, cax=middle_ax.inset_axes(tuple(float(v) for v in cfg["colorbar_box"])),
+                           label=S.axis_label("dmu_exemplar" + str(cfg["label_suffix"])))
+    if t_ex != t:
+        _stamp(map_axes[0], f"t = {t_ex} stand-in for t = {t}")
+    return map_axes
+
+
+def _draw_gp_like_readouts(ax_b: Any, ax_c: Any, cfg: dict[str, Any]) -> None:
+    """Panels (b) surprise response and (c) update vs distance of *Is the update GP-like?*, at the exemplar's t."""
+    runs, engines, t = list(cfg["runs"]), list(cfg["engines"]), int(cfg["t"])
+    sur, prof = (_read_runs(runs, f) for f in ("surprise.csv", "transfer_profile.csv"))
+    # (x, y) axis-label keys of each panel; label_suffix picks a style variant (e.g. "_compact" at one column), and
+    # axis_labels (base key -> style.AXIS_LABELS key) replaces single labels outright
+    names = dict(cfg.get("axis_labels") or {})
+    panels = ((ax_b, sur, M.surprise_panel, ("ladder_c", "update_anchor_sd")),
+              (ax_c, prof, M.distance_panel, ("distance_pitch", "abs_transfer")))
+    for ax, frame, draw, (xkey, ykey) in panels:
+        if frame.empty:
+            _placeholder(ax, "awaiting OMEGA Phase 1")
+            continue
+        t_avail = _nearest(sorted(frame["context_t"].unique()), t)
+        draw(ax, frame, t_avail, engines)
+        ax.set_xlabel(S.axis_label(names.get(xkey, xkey + str(cfg["label_suffix"]))))
+        ax.set_ylabel(S.axis_label(names.get(ykey, ykey + str(cfg["label_suffix"]))))
+        if not cfg.get("readout_titles", True):
+            ax.set_title("")
+        n = _n_channels(frame[frame["context_t"] == t_avail])
+        if t_avail != t or n < int(cfg["expected_channels"]):
+            _stamp(ax, f"{n} channel(s), t = {t_avail}")
 
 
 def render_gp_like(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
@@ -445,71 +905,60 @@ def render_gp_like(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) ->
     Returns:
         Written paths.
     """
-    runs, engines, t = list(cfg["runs"]), list(cfg["engines"]), int(cfg["t"])
-    map_engines = list(cfg["map_engines"])  # panel (a)'s maps; (b) and (c) draw every engine of cfg["engines"]
-    expected = int(cfg["expected_channels"])
     S.apply_style()
     width = S.FIG_WIDTHS[cfg["width"]]
     fig = plt.figure(figsize=(width, width * float(cfg["height_ratio"])), layout=S.LAYOUT_ENGINE)
     top, bottom = fig.subfigures(2, 1, height_ratios=list(cfg["row_heights"]))
-    # the colour bar sits in a narrow column between the first two maps
-    ratios = [1.0, float(cfg["middle_width_ratio"]), *([1.0] * (len(map_engines) - 1))]
-    row_axes = np.atleast_1d(top.subplots(1, len(map_engines) + 1, width_ratios=ratios))
-    middle_ax, map_axes = row_axes[1], np.array([row_axes[0], *row_axes[2:]])
-    middle_ax.set_axis_off()
-
-    hit = _exemplar(runs, t)
-    if hit is None:
-        for ax in map_axes:
-            _placeholder(ax, f"awaiting the C1 exemplar at t = {t}")
-    else:
-        ex, t_ex = hit
-        names = [str(e) for e in ex["engines"]]
-        ti = list(ex["context_ts"]).index(t_ex)
-        xy, a = ex["ch2xy"].astype(int), int(ex["anchor"])
-        dmu = {e: ex["dmu"][ti, names.index(e)] for e in map_engines if e in names}                  # [M] each
-        vmax = max(float(np.abs(v).max()) for v in dmu.values()) or 1.0          # one scale: magnitudes compare
-        im = None
-        for ax, engine in zip(map_axes, map_engines):
-            if engine not in dmu:
-                _placeholder(ax, f"{M.arm_style(engine).label} not in the exemplar")
-                continue
-            im = M.exemplar_map(ax, dmu[engine], xy, ex["observed"][ti], a, vmax)
-            ax.set_title(f"{M.arm_style(engine).label}, $t$ = {t_ex}", fontsize=S.FONT_SIZES["legend"])
-        if im is not None:
-            fig.colorbar(im, cax=middle_ax.inset_axes(tuple(float(v) for v in cfg["colorbar_box"])),
-                         label=S.axis_label("dmu_exemplar" + str(cfg["label_suffix"])))
-        if t_ex != t:
-            _stamp(map_axes[0], f"t = {t_ex} stand-in for t = {t}")
-    S.panel_letters(map_axes[:1], x=float(cfg["map_letter_x"]))
-
+    map_axes = _draw_gp_like_maps(top, cfg)
+    _panel_letters(cfg, map_axes[:1], x=float(cfg["map_letter_x"]))
     ax_b, ax_c = bottom.subplots(1, 2)
-    sur, prof = (_read_runs(runs, f) for f in ("surprise.csv", "transfer_profile.csv"))
-    # (x, y) axis-label keys of each panel; label_suffix picks a style variant (e.g. "_compact" at one column)
-    panels = ((ax_b, sur, M.surprise_panel, ("ladder_c", "update_anchor_sd")),
-              (ax_c, prof, M.distance_panel, ("distance_pitch", "abs_transfer")))
-    for ax, frame, draw, (xkey, ykey) in panels:
-        if frame.empty:
-            _placeholder(ax, "awaiting OMEGA Phase 1")
-            continue
-        t_avail = _nearest(sorted(frame["context_t"].unique()), t)
-        draw(ax, frame, t_avail, engines)
-        ax.set_xlabel(S.axis_label(xkey + str(cfg["label_suffix"])))
-        ax.set_ylabel(S.axis_label(ykey + str(cfg["label_suffix"])))
-        n = _n_channels(frame[frame["context_t"] == t_avail])
-        if t_avail != t or n < expected:
-            _stamp(ax, f"{n} channel(s), t = {t_avail}")
-    S.panel_letters([ax_b, ax_c], start=1, x=float(cfg["readout_letter_xy"][0]), y=float(cfg["readout_letter_xy"][1]))
-    markers = _map_legend_handles(dict(cfg["map_legend"]))
-    _shared_legend(fig, [ax_b, ax_c], extra=markers, ncol=int(cfg["legend_ncol"]))
+    _draw_gp_like_readouts(ax_b, ax_c, cfg)
+    _panel_letters(cfg, [ax_b, ax_c], start=1, x=float(cfg["readout_letter_xy"][0]),
+                   y=float(cfg["readout_letter_xy"][1]))
+    _shared_legend(fig, [ax_b, ax_c], extra=_map_legend_handles(dict(cfg["map_legend"])), ncol=int(cfg["legend_ncol"]))
     return S.save_figure(fig, out_dir, FIGURE_NAMES["gp_like"], formats=formats)
 
 
 # ---------------------------------------------------------------------------
 # Is the update coherent?
 # ---------------------------------------------------------------------------
+def _coherence_cells(cfg: dict[str, Any]) -> pd.DataFrame:
+    """Pooled-anchor Part A rows at the nominal level, from every run of the ``coherence`` block."""
+    cell = _read_runs(list(cfg["runs"]), "coherence_cell.csv")
+    if not cell.empty:
+        cell = cell[(cell["pool"] == M.POOLED_ANCHORS) & np.isclose(cell["level"], cell["level"].min())]
+    return cell
+
+
+def _draw_coherence(axes: Sequence[Any], cell: pd.DataFrame, variant: dict[str, Any], cfg: dict[str, Any]) -> None:
+    """One coherence panel per metric of ``variant``: median band per engine vs t, against the Bayes value.
+
+    The variant's optional ``xlabel`` (a style.AXIS_LABELS key) replaces the x label and ``ylabels`` (metric ->
+    AXIS_LABELS key) the y labels.
+    """
+    engines = [str(e) for e in cfg["engines"]]
+    ylabels = dict(variant.get("ylabels") or {})
+    for ax, metric in zip(axes, list(variant["metrics"])):
+        ylabel = S.axis_label(str(ylabels.get(metric, metric)))
+        if cell.empty or metric not in cell or cell[metric].isna().all():
+            _placeholder(ax, "awaiting OMEGA Phase 1")
+            ax.set_ylabel(ylabel)
+            continue
+        M.coherence_panel(ax, cell, metric, engines=engines, yscale=str(variant["yscale"]))
+        ax.set_ylabel(ylabel)
+        if variant.get("xlabel"):
+            ax.set_xlabel(S.axis_label(str(variant["xlabel"])))
+        if metric in (variant.get("ylim") or {}):
+            ax.set_ylim(*map(float, variant["ylim"][metric]))
+        if cfg.get("xticks") is not None:
+            ax.set_xticks([float(t) for t in cfg["xticks"]], [str(t) for t in cfg["xticks"]])
+        n = _n_channels(cell)
+        if n < int(cfg["expected_channels"]) or cell["context_t"].nunique() < 2:
+            _stamp(ax, f"{n} channel(s), t = {sorted(cell['context_t'].unique())}")
+
+
 def render_coherence(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
-    """*Is the update coherent?*: Part A coherence readouts vs context size, one row of panels per figure variant.
+    """*Is the update coherent?*: Part A coherence readouts vs context size, one figure per variant.
 
     Each variant of ``cfg["variants"]`` is one figure, written as the item's name plus the variant's ``suffix``:
     the moment readouts (mean drift, total-variance ratio, implied-covariance asymmetry; second moments under the run's
@@ -518,7 +967,9 @@ def render_coherence(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) 
     channels with its channel-bootstrap interval per engine, against the value every coherent Bayesian model scores
     (drawn by :func:`mechanism.coherence_panel`, as in the legacy ``coherence.svg``). Pooled anchors at the nominal
     level. A variant's optional ``ylim`` (metric -> ``[low, high]``) fixes that panel's y range; the block's optional
-    ``xticks`` replaces the one-tick-per-context-size default, whose labels collide once t spans 30-160.
+    ``xticks`` replaces the one-tick-per-context-size default, whose labels collide once t spans 30-160. A variant's
+    ``nrows`` / ``ncols`` lay its panels out (default one row), ``xlabel`` overrides the x label key (a compact
+    variant at one column) and ``legend_in_empty`` puts the legend in an unused grid slot.
 
     Args:
         cfg: The ``coherence`` block of the workshop config.
@@ -528,32 +979,80 @@ def render_coherence(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) 
     Returns:
         Written paths.
     """
-    engines = [str(e) for e in cfg["engines"]]
-    cell = _read_runs(list(cfg["runs"]), "coherence_cell.csv")
-    if not cell.empty:
-        cell = cell[(cell["pool"] == M.POOLED_ANCHORS) & np.isclose(cell["level"], cell["level"].min())]
+    cell = _coherence_cells(cfg)
     written: list[str] = []
     for variant in cfg["variants"]:
-        metrics = list(variant["metrics"])
-        fig, axes = S.figure(variant["width"], nrows=1, ncols=len(metrics), squeeze=False,
+        n = len(variant["metrics"])
+        nrows = int(variant.get("nrows", 1))
+        ncols = int(variant.get("ncols", int(np.ceil(n / nrows))))
+        fig, axes = S.figure(variant["width"], nrows=nrows, ncols=ncols, squeeze=False,
                              panel_aspect=float(variant["panel_aspect"]), layout=S.LAYOUT_ENGINE)
-        for ax, metric in zip(axes[0], metrics):
-            if cell.empty or metric not in cell or cell[metric].isna().all():
-                _placeholder(ax, "awaiting OMEGA Phase 1")
-                ax.set_ylabel(S.axis_label(metric))
-                continue
-            M.coherence_panel(ax, cell, metric, engines=engines, yscale=str(variant["yscale"]))
-            if metric in (variant.get("ylim") or {}):
-                ax.set_ylim(*map(float, variant["ylim"][metric]))
-            if cfg.get("xticks") is not None:
-                ax.set_xticks([float(t) for t in cfg["xticks"]], [str(t) for t in cfg["xticks"]])
-            n = _n_channels(cell)
-            if n < int(cfg["expected_channels"]) or cell["context_t"].nunique() < 2:
-                _stamp(ax, f"{n} channel(s), t = {sorted(cell['context_t'].unique())}")
-        S.panel_letters(axes[0], x=float(variant["letter_x"]))
-        _shared_legend(fig, axes[0], ncol=len(engines))
+        flat = list(axes.ravel())
+        for extra in flat[n:]:
+            extra.set_axis_off()
+        _draw_coherence(flat[:n], cell, variant, cfg)
+        _panel_letters(cfg, flat[:n], x=float(variant["letter_x"]), y=float(variant.get("letter_y", 1.04)))
+        if variant.get("legend_in_empty") and len(flat) > n:            # a 2 x 2 of three panels: the legend fills slot 4
+            handles: dict[str, Any] = {}
+            for ax in flat[:n]:
+                for h, lab in zip(*ax.get_legend_handles_labels()):
+                    handles.setdefault(lab, h)
+            flat[n].legend(list(handles.values()), list(handles), loc="center", frameon=False,
+                           fontsize=S.FONT_SIZES["legend"])
+        else:
+            _shared_legend(fig, flat[:n], ncol=int(variant.get("legend_ncol", len(cfg["engines"]))))
         written += S.save_figure(fig, out_dir, FIGURE_NAMES["coherence"] + str(variant["suffix"]), formats=formats)
     return written
+
+
+# ---------------------------------------------------------------------------
+# How TabPFN updates (GP-like + coherent, one double-column figure)
+# ---------------------------------------------------------------------------
+def render_update(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
+    """*How TabPFN updates*: *Is the update GP-like?* and *Is the update coherent?* as one double-column figure.
+
+    Row 1: the change-of-mean maps (a) in the left ``map_fraction`` of the width, the surprise response (b) and update
+    vs distance (c) in the rest. Row 2: one coherence variant's panels (d)-(f). Both rows draw the same engines, so
+    one legend below serves the figure (user, 2026-11-11: merged to save page area; the single-item figures are still
+    rendered). Data, panel drawers and their settings come from the ``gp_like`` and ``coherence`` blocks.
+
+    Args:
+        cfg: The ``update`` block (``width``, ``height_ratio``, ``row_heights``, ``map_fraction``,
+            ``coherence_variant`` (a ``suffix`` of ``coherence.variants``), letter positions (``map_letter_xy``,
+            ``letter_xy`` for (b)-(c), ``coherence_letter_xy`` for the second row), ``legend_ncol``,
+            ``gp_like_overrides`` / ``coherence_overrides`` (keys replacing the gp_like block's / the variant's),
+            ``coherence_block_overrides`` (keys replacing the coherence block's, e.g. ``runs`` / ``engines``, so row 2
+            can draw an engine the single-item coherence figure does not)) with
+            the ``gp_like`` and ``coherence`` blocks attached by :func:`render_all`.
+        out_dir: Destination directory.
+        formats: Figure formats.
+
+    Returns:
+        Written paths.
+    """
+    g, c = dict(cfg["gp_like"]), dict(cfg["coherence"])
+    g.update(cfg.get("gp_like_overrides") or {})
+    c.update(cfg.get("coherence_block_overrides") or {})        # e.g. runs / engines of row 2 only
+    variant = next(v for v in c["variants"] if str(v["suffix"]) == str(cfg["coherence_variant"]))
+    variant = {**variant, **(cfg.get("coherence_overrides") or {})}
+    S.apply_style()
+    width = S.FIG_WIDTHS[cfg["width"]]
+    fig = plt.figure(figsize=(width, width * float(cfg["height_ratio"])), layout=S.LAYOUT_ENGINE)
+    top, bottom = fig.subfigures(2, 1, height_ratios=list(cfg["row_heights"]))
+    frac = float(cfg["map_fraction"])
+    left, right = top.subfigures(1, 2, width_ratios=[frac, 1.0 - frac])
+    map_axes = _draw_gp_like_maps(left, g)
+    ax_b, ax_c = right.subplots(1, 2)
+    _draw_gp_like_readouts(ax_b, ax_c, g)
+    coh_axes = list(np.atleast_1d(bottom.subplots(1, len(variant["metrics"]))))
+    _draw_coherence(coh_axes, _coherence_cells(c), variant, c)
+    _panel_letters(cfg, map_axes[:1], x=float(cfg["map_letter_xy"][0]), y=float(cfg["map_letter_xy"][1]))
+    _panel_letters(cfg, [ax_b, ax_c], start=1, x=float(cfg["letter_xy"][0]), y=float(cfg["letter_xy"][1]))
+    _panel_letters(cfg, coh_axes, start=3, x=float(cfg["coherence_letter_xy"][0]),
+                   y=float(cfg["coherence_letter_xy"][1]))
+    _shared_legend(fig, [ax_b, ax_c, *coh_axes], extra=_map_legend_handles(dict(g["map_legend"])),
+                   ncol=int(cfg["legend_ncol"]))
+    return S.save_figure(fig, out_dir, FIGURE_NAMES["update"], formats=formats)
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +1126,7 @@ def _beta1b_panel(ax: Any, run: str, cfg: dict[str, Any]) -> None:
                               label_fmt="vs {label}")
     ts = sorted(pc["context_t"].unique())
     ax.set_xticks([float(t) for t in ts], [str(int(t)) for t in ts])
-    ax.axhline(0.0, color=S.NEUTRAL_GREY, lw=S.LINE_WIDTH / 2, zorder=0)
+    ax.axhline(0.0, color=S.NEUTRAL_GREY, lw=S.REFERENCE_LINE_WIDTH, zorder=0)
     ax.set_xlabel(S.axis_label("context_t"))
     ax.set_ylabel(S.axis_label(str(cfg["ylabel"])))
     ax.legend(loc="best", fontsize=S.FONT_SIZES["legend"])
@@ -686,23 +1185,91 @@ def render_beta_supplement(cfg: dict[str, Any], out_dir: str, formats: Sequence[
     _beta1a_panel(axes[0][1], run, cfg["beta1a"])
     _beta1b_panel(axes[1][0], run, cfg["beta1b"])
     _lens_panel(axes[1][1], cfg["lens"])
-    S.panel_letters([ax for row in axes for ax in row], x=float(cfg["letter_x"]))
+    _panel_letters(cfg, [ax for row in axes for ax in row], x=float(cfg["letter_x"]))
     return S.save_figure(fig, out_dir, FIGURE_NAMES["beta_supplement"], formats=formats)
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-RENDERERS = {"benchmark": render_benchmark_table, "stress": render_stress_regimes, "gp_like": render_gp_like,
-             "coherence": render_coherence, "beta_supplement": render_beta_supplement}
+def _font_scaled(render: Any) -> Any:
+    """Wrap a renderer so that its block's optional ``font_scale`` scales every font size and its optional
+    ``font_sizes`` (``style.FONT_SIZES`` key -> pt) then sets single sizes (:func:`style.scaled_fonts`)."""
+    def wrapped(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
+        with S.scaled_fonts(float(cfg.get("font_scale", 1.0)), overrides=cfg.get("font_sizes")):
+            return render(cfg, out_dir, formats)
+    wrapped.__doc__ = render.__doc__
+    return wrapped
 
 
-def render_all(config_path: str, only: Sequence[str] | None = None) -> list[str]:
+RENDERERS = {k: _font_scaled(f) for k, f in {
+    "task": render_task, "benchmark": render_benchmark_table, "stress": render_stress_regimes,
+    "gp_like": render_gp_like, "coherence": render_coherence, "update": render_update,
+    "beta_supplement": render_beta_supplement}.items()}
+#: Items whose renderer also reads other blocks of the config (attached under their own keys by :func:`render_all`).
+_ATTACHED_BLOCKS: dict[str, tuple[str, ...]] = {"update": ("gp_like", "coherence")}
+
+
+def _block(cfg: dict[str, Any], key: str) -> dict[str, Any]:
+    """One item's config block, with any other block it reads attached (:data:`_ATTACHED_BLOCKS`) and the top-level
+    ``panel_letters`` switch (default ``True``) copied in; a block's own ``panel_letters`` key takes precedence."""
+    return {**cfg[key], **{k: cfg[k] for k in _ATTACHED_BLOCKS.get(key, ())},
+            "panel_letters": bool(cfg[key].get("panel_letters", cfg.get("panel_letters", True)))}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """``override`` laid over ``base``: nested dicts merge key by key, every other value (lists included) replaces."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_workshop_config(config_path: str) -> dict[str, Any]:
+    """Read a workshop YAML, resolving an optional ``extends:`` chain.
+
+    A config with ``extends: <path>`` (relative to its own directory) holds only the keys it changes; they are deep-merged
+    over the base config (:func:`_deep_merge`), so a variant (e.g. new copies of some figures in another ``out_dir``)
+    never duplicates the base's run directories.
+
+    Args:
+        config_path: Workshop YAML (``configs/workshop/*.yaml``).
+
+    Returns:
+        The resolved config, without the ``extends`` key.
+
+    Raises:
+        ValueError: If the ``extends`` chain loops.
+    """
+    seen: set[str] = set()
+    layers: list[dict[str, Any]] = []
+    path = os.path.abspath(config_path)
+    while path is not None:
+        if path in seen:
+            raise ValueError(f"Workshop config 'extends' loops back to {path}")
+        seen.add(path)
+        with open(path, encoding="utf-8") as fh:
+            layer = yaml.safe_load(fh) or {}
+        layers.append(layer)
+        parent = layer.pop("extends", None)
+        path = None if parent is None else os.path.abspath(os.path.join(os.path.dirname(path), str(parent)))
+    cfg: dict[str, Any] = {}
+    for layer in reversed(layers):                                                  # base first, variant last
+        cfg = _deep_merge(cfg, layer)
+    return cfg
+
+
+def render_all(config_path: str, only: Sequence[str] | None = None, out_dir: str | None = None) -> list[str]:
     """Render every workshop item named in the config (or ``only`` those).
 
     Args:
         config_path: Workshop YAML (``configs/workshop/*.yaml``).
         only: Item keys of :data:`FIGURE_NAMES` to render (``None`` = every item the config has).
+        out_dir: Directory to write into instead of the config's ``out_dir`` (e.g. a cross-dataset table rendered
+            next to the benchmark runs rather than into the paper folder).
 
     Returns:
         Written paths.
@@ -710,13 +1277,12 @@ def render_all(config_path: str, only: Sequence[str] | None = None) -> list[str]
     Raises:
         KeyError: If ``only`` names an unknown item.
     """
-    with open(config_path, encoding="utf-8") as fh:
-        cfg = yaml.safe_load(fh)
+    cfg = load_workshop_config(config_path)
     items = list(only) if only else [k for k in RENDERERS if k in cfg]
     unknown = [k for k in items if k not in RENDERERS]
     if unknown:
         raise KeyError(f"Unknown workshop item(s) {unknown}; expected {list(RENDERERS)}.")
     written: list[str] = []
     for key in items:
-        written += RENDERERS[key](cfg[key], cfg["out_dir"], tuple(cfg["formats"]))
+        written += RENDERERS[key](_block(cfg, key), out_dir or cfg["out_dir"], tuple(cfg["formats"]))
     return written

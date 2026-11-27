@@ -1,4 +1,4 @@
-"""Debiased CKA, target kernels, deconfounding, the smooth-field surrogate and the permutation null."""
+"""Plain (and debiased) CKA, target kernels, deconfounding, the smooth-field surrogate and the permutation null."""
 from __future__ import annotations
 
 import numpy as np
@@ -13,7 +13,39 @@ def _grid(side: int = 8) -> np.ndarray:
     return np.stack(np.meshgrid(ax, ax, indexing="ij"), -1).reshape(-1, 2)
 
 
+class TestPlainCKA:
+    """The estimator of the representation analysis since 2026-11-25 (research_design §4)."""
+
+    def test_self_similarity_is_one(self, rng: np.random.Generator) -> None:
+        K = C.linear_gram(rng.normal(size=(50, 20)))
+        assert C.cka_plain(K, K) == pytest.approx(1.0)
+
+    def test_invariant_to_orthogonal_transform_and_isotropic_scaling(self, rng: np.random.Generator) -> None:
+        Z, W = rng.normal(size=(60, 10)), rng.normal(size=(60, 7))
+        Q, _ = np.linalg.qr(rng.normal(size=(10, 10)))
+        a = C.cka_plain(C.linear_gram(Z), C.linear_gram(W))
+        b = C.cka_plain(C.linear_gram(3.7 * Z @ Q), C.linear_gram(W))
+        assert a == pytest.approx(b, abs=1e-10)
+
+    def test_equals_the_feature_space_linear_cka(self, rng: np.random.Generator) -> None:
+        """Kornblith et al. 2019: ||Y'X||_F^2 / (||X'X||_F ||Y'Y||_F) on column-centred representations."""
+        X, Y = rng.normal(size=(40, 12)), rng.normal(size=(40, 5)) + 0.5
+        Xc, Yc = X - X.mean(0), Y - Y.mean(0)
+        ref = np.linalg.norm(Yc.T @ Xc) ** 2 / (np.linalg.norm(Xc.T @ Xc) * np.linalg.norm(Yc.T @ Yc))
+        assert C.cka_plain(C.linear_gram(X), C.linear_gram(Y)) == pytest.approx(ref, rel=1e-10)
+        assert C.biased_linear_cka(torch.tensor(X), torch.tensor(Y)) == pytest.approx(ref, rel=1e-6)
+
+    def test_constant_representation_raises_and_or_none_flags_it(self, rng: np.random.Generator) -> None:
+        const = C.linear_gram(np.ones((30, 4)))
+        L = C.linear_gram(rng.normal(size=(30, 3)))
+        with pytest.raises(RuntimeError, match="constant"):
+            C.cka_plain(const, L)
+        assert C.cka_or_none(const, L) is None
+
+
 class TestDebiasedCKA:
+    """Kept for the retired CKA (b) placement analysis (M3) and for comparison."""
+
     def test_self_similarity_is_one(self, rng: np.random.Generator) -> None:
         Z = rng.normal(size=(50, 20))
         K = C.linear_gram(Z)
@@ -122,12 +154,11 @@ def test_feature_mean_embeddings_shape_and_determinism() -> None:
 # B1 (2026-10-06): the batched null (descriptive since BETA D4)
 # ---------------------------------------------------------------------------
 def _loop_null(K: np.ndarray, L: np.ndarray, n_perm: int, rng: np.random.Generator) -> np.ndarray:
-    """The pre-2026-10-06 null: one gather and one HSIC per permutation."""
-    kk, ll = C.hsic_unbiased(K, K), C.hsic_unbiased(L, L)
+    """The reference null: one gather and one plain CKA per permutation."""
     out = []
     for _ in range(n_perm):
         p = rng.permutation(len(L))
-        out.append(C.hsic_unbiased(K, L[np.ix_(p, p)]) / np.sqrt(kk * ll))
+        out.append(C.cka_plain(K, L[np.ix_(p, p)]))
     return np.asarray(out)
 
 
@@ -140,7 +171,7 @@ def test_batched_null_equals_the_permutation_loop() -> None:
     obs, null = C.cka_null_draws(Ks, L, 300, np.random.default_rng(7))
     for i, K in enumerate(Ks):
         np.testing.assert_allclose(null[i], _loop_null(K, L, 300, np.random.default_rng(7)), atol=1e-12)
-        assert obs[i] == pytest.approx(C.cka_debiased(K, L))
+        assert obs[i] == pytest.approx(C.cka_plain(K, L))
     # Asymmetric target (a GP posterior covariance can be numerically asymmetric) uses the transposed gather.
     A = L + 1e-3 * rng.normal(size=L.shape)
     np.testing.assert_allclose(C.cka_null_draws(Ks[:1], A, 50, np.random.default_rng(1))[1][0],
@@ -221,7 +252,7 @@ def test_smooth_field_surrogate_deconfounds_to_near_zero(rng: np.random.Generato
     for _ in range(20):
         K = C.linear_gram(C.smooth_field_surrogate(X, 0.15, 192, rng, jitter=1e-8))
         L = C.centered_linear_gram(C.smooth_field_surrogate(X, 0.15, 1, rng, jitter=1e-8)[:, 0])
-        raw.append(C.cka_debiased(K, L))
+        raw.append(C.cka_plain(K, L))
         dc.append(C.cka_deconfounded(K, L, dec)["value"])
     assert np.median(raw) > 0.1                                      # the floor a site permutation would hide
     assert abs(np.median(dc)) < 0.05 and np.median(dc) < 0.5 * np.median(raw)
@@ -276,6 +307,19 @@ def test_deconfound_function_matches_the_class_and_zeroes_the_diagonal(rng: np.r
     R = C.deconfound(K, confs)
     np.testing.assert_allclose(R, C.Deconfounder(confs).residual(K), atol=1e-12)
     assert np.all(np.diag(R) == 0.0)
+
+
+def test_deconfounded_cka_is_the_cosine_of_the_off_diagonal_residuals(rng: np.random.Generator) -> None:
+    """The plain deconfounded statistic (2026-11-25): Frobenius cosine of the two residuals, diagonal excluded."""
+    X = _nhp_grid()
+    dec = C.Deconfounder(C.geometry_confounds(X, _MULTIPLIERS))
+    K = C.linear_gram(rng.normal(size=(len(X), 9)))
+    L = C.centered_linear_gram(C.smooth_field_surrogate(X, 0.2, 1, rng, jitter=1e-8)[:, 0])
+    rk, rl = dec.residual(K), dec.residual(L)
+    ref = float(np.sum(rk * rl) / (np.linalg.norm(rk) * np.linalg.norm(rl)))
+    assert C.cka_deconfounded(K, L, dec)["value"] == pytest.approx(ref, rel=1e-12)
+    # it stays close to the debiased form of the same residuals (the validated equivalence on 96 sites)
+    assert C.cka_deconfounded(K, L, dec)["value"] == pytest.approx(C.cka_debiased(rk, rl), abs=0.02)
 
 
 def test_cka_or_none_flags_a_constant_representation(rng: np.random.Generator) -> None:

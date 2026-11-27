@@ -1,24 +1,27 @@
-"""Debiased centred kernel alignment, geometry deconfounding and the smooth-field surrogate (task #5, P0.5; BETA).
+"""Plain centred kernel alignment, geometry deconfounding and the smooth-field surrogate (task #5, P0.5; BETA).
 
 CKA compares two *pictures of the same sites*: rows correspond (site i in one matrix is
-site i in the other). The estimator is the **debiased** CKA built on the unbiased HSIC
-estimator (Song et al. 2012, Eq. 5)::
+site i in the other). The estimator is the **plain** linear CKA (Kornblith et al. 2019) since 2026-11-25
+(research_design §4, 2026-11-25)::
 
-    HSIC_1(K, L) = [tr(K~ L~) + (1'K~1)(1'L~1) / ((n-1)(n-2)) - 2/(n-2) 1'K~L~1] / (n(n-3))
-    CKA(K, L)    = HSIC_1(K, L) / sqrt(HSIC_1(K, K) HSIC_1(L, L))
+    CKA(K, L) = <HKH, HLH>_F / (||HKH||_F ||HLH||_F),    H = I - 11'/n
 
-with ``K~`` = ``K`` with its diagonal set to 0. The biased estimator is inflated when the
-number of sites (32-96) is far below the embedding dimension (192); the debiased one is not
-(Kornblith et al. 2019; Murphy et al. 2024). ``biased_linear_cka`` is the pre-restructure
-estimator, kept only for comparison.
+It replaced the debiased CKA built on the unbiased HSIC (Song et al. 2012, Eq. 5; :func:`hsic_unbiased`,
+:func:`cka_debiased`), which removes the inflation the plain estimator shows for *unrelated* representations when the
+number of sites is far below the embedding dimension. On the NHP representation grid (1,100 cells, 96 sites) the two agree
+to Spearman 0.9998 and their smooth-field floors to two decimals (``scripts/plain_cka_validation.py``), and the headline
+is read against a floor computed with the same estimator, so plain CKA is used. :func:`cka_debiased` stays for the
+retired analyses that computed it (CKA (b) placement, M3) and for comparison; ``biased_linear_cka`` is the
+pre-restructure torch version.
 
 **Geometry deconfounding (BETA D3d, 2026-10-19; Cui et al. 2022).** Every kernel over the electrode grid inherits the
-grid's geometry, so unrelated smooth fields reach a debiased CKA of 0.2-0.9 with one another. :class:`Deconfounder`
+grid's geometry, so unrelated smooth fields reach a CKA of 0.2-0.9 with one another. :class:`Deconfounder`
 regresses the off-diagonal entries of a double-centred Gram on those of a set of confound Grams -- RBF kernels on the
 coordinates at several bandwidths (:func:`geometry_confounds`), plus GP-fixed's posterior covariance for covariance
 targets -- in ONE joint least-squares fit, and keeps the residual. The same confound set is applied to the
-representation and to the target, and the deconfounded CKA is the debiased CKA of the two residuals
-(:func:`cka_deconfounded`). Only the off-diagonal entries enter: the unbiased HSIC zeroes the diagonals anyway.
+representation and to the target, and the deconfounded CKA is the plain Frobenius cosine of the two off-diagonal
+residuals (:func:`cka_deconfounded`). The diagonal is excluded from the fit and the cosine, so the size term the
+debiased estimator corrects never enters.
 
 **Chance level (BETA D3d).** :func:`smooth_field_surrogate` draws a representation of independent GP fields on the
 same sites; run through the identical pipeline it gives the CKA unrelated smooth fields reach. The site-permutation
@@ -41,6 +44,7 @@ __all__ = [
     "double_center",
     "hsic_unbiased",
     "cka_debiased",
+    "cka_plain",
     "cka_or_none",
     "rbf_gram",
     "median_distance",
@@ -170,8 +174,52 @@ def cka_debiased(K: np.ndarray, L: np.ndarray) -> float:
     return float(hsic_unbiased(K, L) / np.sqrt(kk * ll))
 
 
+def _frobenius_cosine(A: np.ndarray, B: np.ndarray) -> float | None:
+    """``<A, B>_F / (||A||_F ||B||_F)``, or ``None`` when either matrix is zero.
+
+    Args:
+        A: Matrix, shape [N, N].
+        B: Matrix, shape [N, N].
+
+    Returns:
+        The cosine, or ``None``.
+
+    Raises:
+        RuntimeError: On a non-finite value from finite, non-zero norms.
+    """
+    na, nb = float(np.linalg.norm(A)), float(np.linalg.norm(B))
+    if na <= 0.0 or nb <= 0.0:
+        return None
+    value = float(np.sum(A * B) / (na * nb))
+    if not np.isfinite(value):
+        raise RuntimeError(f"_frobenius_cosine: non-finite value ({value}) from norms ({na:.3g}, {nb:.3g}).")
+    return value
+
+
+def cka_plain(K: np.ndarray, L: np.ndarray) -> float:
+    """Plain linear CKA between two Gram matrices over the same sites (Kornblith et al. 2019).
+
+    ``<HKH, HLH>_F / (||HKH||_F ||HLH||_F)``; for linear Grams ``K = Z Z'`` this is the usual linear CKA of the
+    column-centred representations.
+
+    Args:
+        K: Gram matrix, shape [N, N] (e.g. ``linear_gram(Z)``).
+        L: Gram matrix, shape [N, N].
+
+    Returns:
+        CKA in [-1, 1] (in [0, 1] for positive semi-definite Grams); exactly 1 for ``K`` proportional to ``L``.
+
+    Raises:
+        RuntimeError: If either double-centred Gram is zero (a representation constant across sites).
+    """
+    value = cka_or_none(K, L)
+    if value is None:
+        raise RuntimeError("cka_plain: a double-centred Gram is zero (constant representation).")
+    return value
+
+
 def cka_or_none(K: np.ndarray, L: np.ndarray) -> float | None:
-    """Debiased CKA, or ``None`` when either side is degenerate (non-positive self-HSIC).
+    """Plain linear CKA, or ``None`` when either side is degenerate (zero double-centred Gram).
 
     The explicit ``None`` (an empty CSV cell, flagged by the caller) replaces the exception for readouts that are
     degenerate *by construction* -- the block-0 label token is constant across sites (BETA §2.5, pitfall 3) -- so a
@@ -184,13 +232,7 @@ def cka_or_none(K: np.ndarray, L: np.ndarray) -> float | None:
     Returns:
         The CKA, or ``None``.
     """
-    kk, ll = hsic_unbiased(K, K), hsic_unbiased(L, L)
-    if kk <= 0 or ll <= 0:
-        return None
-    value = float(hsic_unbiased(K, L) / np.sqrt(kk * ll))
-    if not np.isfinite(value):
-        raise RuntimeError(f"cka_or_none: non-finite CKA ({value}) from finite self-HSICs ({kk:.3g}, {ll:.3g}).")
-    return value
+    return _frobenius_cosine(double_center(K), double_center(L))
 
 
 def median_distance(V: np.ndarray) -> float:
@@ -368,7 +410,11 @@ def cka_deconfounded(
     *,
     min_residual_frac: float = MIN_RESIDUAL_FRAC,
 ) -> dict[str, Any]:
-    """Debiased CKA of two Grams after removing the same confounds from both (BETA D3d; Cui et al. 2022).
+    """Plain CKA of two Grams after removing the same confounds from both (BETA D3d; Cui et al. 2022).
+
+    The value is the Frobenius cosine of the two off-diagonal residuals (:meth:`Deconfounder.residual`, zero diagonal;
+    the residuals are already centred by the fit's intercept). Validated 2026-11-25 against the debiased form of the
+    same residuals: Spearman 1.000 over 56,100 NHP pairs (``scripts/plain_cka_validation.py``).
 
     Args:
         K: Representation Gram, shape [N, N].
@@ -379,13 +425,13 @@ def cka_deconfounded(
 
     Returns:
         ``{'value', 'residual_frac_rep', 'residual_frac_target', 'degenerate'}``; ``value`` is ``None`` only when a
-        residual is non-degenerate by the energy test but has a non-positive self-HSIC (reported, never silent).
+        residual is non-degenerate by the energy test but exactly zero (reported, never silent).
     """
     fk, fl = deconfounder.residual_fraction(K), deconfounder.residual_fraction(L)
     out: dict[str, Any] = {"residual_frac_rep": fk, "residual_frac_target": fl, "degenerate": False}
     if fk < float(min_residual_frac) or fl < float(min_residual_frac):
         return {**out, "value": 0.0, "degenerate": True}
-    return {**out, "value": cka_or_none(deconfounder.residual(K), deconfounder.residual(L))}
+    return {**out, "value": _frobenius_cosine(deconfounder.residual(K), deconfounder.residual(L))}
 
 
 def smooth_field_surrogate(
@@ -447,21 +493,17 @@ def cka_null_draws(
     n_perm: int,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Observed debiased CKA of every ``K`` against ``L``, and its site-permutation null draws.
+    """Observed plain CKA of every ``K`` against ``L``, and its site-permutation null draws.
 
     A *descriptive* chance level since BETA D4 / D3d: it destroys the spatial smoothness every grid kernel has, so it
     reports ~0 where unrelated smooth fields reach 0.2-0.9 (the smooth-field surrogate is the chance level).
 
     The null permutes the rows *and* columns of ``L`` jointly. Its permutations depend on the target
     alone, so ONE set of ``n_perm`` permutations is drawn and shared by every ``K`` -- every layer and
-    readout of a cell. That is what makes the null cheap: the permuted
-    ``L~`` stack is gathered once per chunk and each ``K`` costs one contraction over it.
-    Sharing permutations across layers correlates their p-values;
+    readout of a cell. Double centring commutes with a joint permutation (``P H P' = H``), so the centred
+    target is permuted once per chunk and each ``K`` costs one contraction over the stack; the norms are
+    permutation-invariant. Sharing permutations across layers correlates their p-values;
     Bonferroni over layers stays valid under any dependence.
-
-    The unbiased HSIC (Song et al. 2012, Eq. 5) of ``K`` with a permuted ``L`` needs only three terms:
-    ``tr(K~ L~_p) = sum(K~ * (L~')_p)``, the invariant ``(1'K~1)(1'L~1)`` and
-    ``1'K~ L~_p 1 = colsum(K~) . rowsum(L~)[p]``, so no matrix product is formed per permutation.
 
     Args:
         Ks: Gram matrices, each [N, N] (need not be symmetric).
@@ -475,45 +517,33 @@ def cka_null_draws(
 
     Raises:
         ValueError: For fewer than 4 sites.
-        RuntimeError: If a self-HSIC is non-positive (degenerate representation).
+        RuntimeError: If a double-centred Gram is zero (degenerate representation or target).
     """
     L = np.asarray(L, dtype=np.float64)
     n = L.shape[0]
     if n < 4:
         raise ValueError(f"cka_null_draws needs n >= 4 sites, got {n}.")
-    ll = hsic_unbiased(L, L)
+    Lc = double_center(L)                                              # [N, N]
+    ll = float(np.linalg.norm(Lc))
     if ll <= 0:
-        raise RuntimeError(f"cka_null_draws: non-positive target self-HSIC ({ll:.3g}).")
-    Lt_T = L.T.copy()
-    np.fill_diagonal(Lt_T, 0.0)                                        # (L~)'  [N, N]
-    l_row = Lt_T.sum(axis=0)                                           # rowsum(L~) = colsum((L~)')  [N]
-    l_tot = float(l_row.sum())
-    Kts, k_col, kk, obs = [], [], [], []
+        raise RuntimeError("cka_null_draws: the target's double-centred Gram is zero.")
+    Kcs, kk = [], []
     for K in Ks:
-        K = np.asarray(K, dtype=np.float64)
-        Kt = K.copy()
-        np.fill_diagonal(Kt, 0.0)
-        k_self = hsic_unbiased(K, K)
-        if k_self <= 0:
-            raise RuntimeError(f"cka_null_draws: non-positive self-HSIC ({k_self:.3g}).")
-        Kts.append(Kt)
-        k_col.append(Kt.sum(axis=0))                                   # colsum(K~)  [N]
-        kk.append(k_self)
-        obs.append(hsic_unbiased(K, L) / np.sqrt(k_self * ll))
-    Kt_stack = np.stack(Kts)                                           # [k, N, N]
-    k_col_m = np.stack(k_col)                                          # [k, N]
-    k_tot = Kt_stack.sum(axis=(1, 2))                                  # [k]
-    denom = np.sqrt(np.asarray(kk) * ll)                               # [k]
-    term2 = k_tot * l_tot / ((n - 1) * (n - 2))                        # [k]
+        Kc = double_center(K)                                          # [N, N]
+        k_norm = float(np.linalg.norm(Kc))
+        if k_norm <= 0:
+            raise RuntimeError("cka_null_draws: a representation's double-centred Gram is zero.")
+        Kcs.append(Kc)
+        kk.append(k_norm)
+    Kc_stack = np.stack(Kcs)                                           # [k, N, N]
+    denom = np.asarray(kk) * ll                                        # [k]
+    obs = np.einsum("kij,ij->k", Kc_stack, Lc) / denom                 # [k]
     perms = np.stack([rng.permutation(n) for _ in range(int(n_perm))]) # [P, N]
     null = np.empty((len(Ks), int(n_perm)))
     for start in range(0, int(n_perm), PERM_CHUNK):
         P = perms[start:start + PERM_CHUNK]                            # [c, N]
-        Lp = Lt_T[P[:, :, None], P[:, None, :]]                        # [c, N, N]  ((L~')_p)
-        term1 = np.einsum("kij,cij->kc", Kt_stack, Lp)                 # [k, c]
-        term3 = 2.0 / (n - 2) * (k_col_m @ l_row[P].T)                 # [k, c]
-        hsic = (term1 + term2[:, None] - term3) / (n * (n - 3))        # [k, c]
-        null[:, start:start + PERM_CHUNK] = hsic / denom[:, None]
+        Lp = Lc[P[:, :, None], P[:, None, :]]                          # [c, N, N]  (H L H)_p
+        null[:, start:start + PERM_CHUNK] = np.einsum("kij,cij->kc", Kc_stack, Lp) / denom[:, None]
     return np.asarray(obs, dtype=np.float64), null
 
 

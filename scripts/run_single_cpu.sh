@@ -9,7 +9,7 @@
 #
 # Usage (the USER runs sbatch, from a login node at the repo root):
 #   sbatch scripts/run_single_cpu.sh mechanism configs/experiment/mechanism_placement_nhp.yaml
-#   sbatch scripts/run_single_cpu.sh mechanism configs/experiment/mechanism_placement_5d_rat.yaml tag=5d-ctx
+#   sbatch scripts/run_single_cpu.sh mechanism configs/experiment/mechanism_placement_nhp.yaml tag=ctx-test
 #
 # Everything after the config path is forwarded to `--set`. Since 2026-10-06 (B3) every mechanism cell is cached
 # under output/cells/<dataset>/mechanism_<analysis>/ the moment it finishes, so a job that hits its limit is resumed by

@@ -9,6 +9,7 @@ pytest.importorskip("tabpfn")
 from tabpfn.architectures.base.bar_distribution import FullSupportBarDistribution  # noqa: E402
 
 from pfns4neurostim.analysis import bayes_update as B  # noqa: E402
+from pfns4neurostim.models import predictive as P  # noqa: E402
 from pfns4neurostim.analysis.context import draw_context  # noqa: E402
 from pfns4neurostim.data.synthetic_neurostim import gp_channel  # noqa: E402
 
@@ -41,25 +42,25 @@ def _wmean_var(y: np.ndarray, w: np.ndarray) -> tuple[float, float]:
 class TestGaussStrata:
     def test_mean_is_exact_and_variance_approaches_one(self) -> None:
         for K, floor in ((16, 0.97), (64, 0.995)):
-            y, w = B.gauss_strata_nodes(2.0, 3.0, K)
+            y, w = P.gauss_strata_nodes(2.0, 3.0, K)
             m, v = _wmean_var(y, w)
             assert m == pytest.approx(2.0, abs=1e-12)
             assert floor < v / 9.0 < 1.0                                             # within-stratum variance is the missing part
 
     def test_one_stratum_is_the_mean(self) -> None:
-        y, w = B.gauss_strata_nodes(1.5, 2.0, 1)
+        y, w = P.gauss_strata_nodes(1.5, 2.0, 1)
         assert y == pytest.approx([1.5]) and w == pytest.approx([1.0])
 
 
 class TestTailMeasures:
     def test_halfnormal_moments_are_the_criterions_own(self) -> None:
         crit, lg = _criterion(), _logits()
-        mean, var = B.bar_moments(crit, lg, "halfnormal")
+        mean, var = P.bar_moments(crit, lg, "halfnormal")
         assert mean[0] == pytest.approx(float(crit.mean(lg)), rel=1e-5, abs=1e-6)
         assert var[0] == pytest.approx(float(crit.variance(lg)), rel=1e-4)
 
     def test_measures_are_ordered_and_central_drops_the_edges(self) -> None:
-        v = {m: B.bar_moments(_criterion(), _logits(), m)[1][0] for m in B.TAIL_MEASURES}
+        v = {m: P.bar_moments(_criterion(), _logits(), m)[1][0] for m in P.TAIL_MEASURES}
         assert v["central"] < v["uniform"] < v["halfnormal"]
         p = torch.softmax(_logits()[0].double(), -1)
         b = _criterion().borders.double()
@@ -79,7 +80,7 @@ class TestTailMeasures:
 
 
 class TestStrataNodes:
-    @pytest.mark.parametrize("measure", B.TAIL_MEASURES)
+    @pytest.mark.parametrize("measure", P.TAIL_MEASURES)
     def test_nodes_reproduce_the_measure_mean_and_nearly_its_variance(self, measure: str) -> None:
         pred = _predictive(measure)
         y, w = pred.strata_nodes(0, 64)

@@ -51,7 +51,7 @@ submit_unit "N6. synthetic K2-channel, NHP twins" stress_sweep scripts/run_stres
 submit_unit "N8. Hyp A (TabPFN vs GP), NHP" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml pfns4neurostim "tabpfn_v2_5" "gp_mll,gp_naive,random" 4 "-" "-"
 submit_unit "N9. Acquisition core (ts/ei/ucb), NHP" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp0_acq_core_nhp.yaml pfns4neurostim "tabpfn_v2_5" "gp_mll,gp_naive,random" 4 "-" "-"
 submit_unit "N10. UCB kappa grid, NHP" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp0_ucb_kappa_nhp.yaml pfns4neurostim "tabpfn_v2_5" "-" 4 "-" "-"
-submit_unit "N11. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), NHP" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml pfns4neurostim-bench "tabpfn_v2_5,tabicl" "gp_mll" 4 "8G" "-"
-submit_unit "N12. PFNs4BO (native policy), NHP" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml pfns4neurostim "pfns4bo" "-" 2 "-" "-"
+submit_unit "N11. PFN bench base (TabPFN-2.5, TabICL / GP-MLL), NHP" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml pfns4neurostim-bench "tabpfn_v2_5,tabicl" "gp_mll" 4 "8G" "-"
+submit_unit "N12. PFNs4BO (native policy), NHP" bo_benchmark scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml pfns4neurostim "pfns4bo" "-" 2 "-" "-"
 
 echo "Done. Check with: squeue --me"

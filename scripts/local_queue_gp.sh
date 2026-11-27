@@ -31,10 +31,10 @@ phase() {
 
 mkdir -p output/logs
 if [ "${GROUP}" = "bo" ]; then
-  phase pfn-bench-nhp   bo_benchmark configs/experiment/hyp0_pfn_bench_nhp.yaml       gp_mll
+  phase pfn-bench-nhp   bo_benchmark configs/experiment/hyp_a_nhp.yaml       gp_mll
   phase hyp-a-nhp       bo_benchmark configs/experiment/hyp_a_nhp.yaml                gp_mll,gp_naive,random
   phase hyp-a-5d        bo_benchmark configs/experiment/hyp_a_5d_rat.yaml             gp_mll,gp_naive,random
-  phase pfn-bench-5d    bo_benchmark configs/experiment/hyp0_pfn_bench_5d_rat.yaml    gp_mll
+  phase pfn-bench-5d    bo_benchmark configs/experiment/hyp_a_5d_rat.yaml    gp_mll
   phase acq-core-5d     bo_benchmark configs/experiment/hyp0_acq_core_5d_rat.yaml     gp_mll,gp_naive,random
 else
   LANES="${GPU_LANES}"

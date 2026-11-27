@@ -15,6 +15,7 @@ from typing import Any, Sequence
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.patches import Rectangle
 
 from ..analysis.bayes_update import POOLED_ANCHORS
 from ..analysis.representation import BELIEF_CODES, SITE_POOL_ALL, channel_summary
@@ -114,7 +115,7 @@ def _reference_bands(ax, orientation: str, *, label_it: bool, lines_only: bool =
         half = REFERENCE_BAND_HALF_WIDTH
         span(value - half, value + half, color=color, alpha=style.REFERENCE_BAND_ALPHA, lw=0,
              label=label, zorder=0)
-        line(value, color=color, lw=style.LINE_WIDTH / 2, ls=linestyle, zorder=0)
+        line(value, color=color, lw=style.REFERENCE_LINE_WIDTH, ls=linestyle, zorder=0)
 
 
 #: The engines of the update analysis that are tabpfn_v2_5 run differently, as shades of the TabPFN colour.
@@ -246,7 +247,7 @@ def _median_band(ax: Any, df: pd.DataFrame, col: str, st: style.ModelStyle, x: s
 def _bayes_value(ax: Any, value: float) -> None:
     """The value every coherent Bayesian model scores, as a thin neutral line."""
     if np.isfinite(value):
-        ax.axhline(value, color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH / 2, ls=":", zorder=0)
+        ax.axhline(value, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":", zorder=0)
 
 
 def _context_axis(ax: Any, ts: Sequence[int]) -> None:
@@ -365,63 +366,6 @@ def _omega_coherence(cell: pd.DataFrame, run_dir: str) -> list[str]:
     return written
 
 
-#: Legend of the implied-noise scatter: below the axes (axes coordinates), markers enlarged to be readable.
-_IMPLIED_NOISE_LEGEND_ANCHOR: tuple[float, float] = (0.5, -0.22)
-_SCATTER_LEGEND_MARKER_SCALE: float = 3.0
-
-
-def _omega_implied_noise(cell: pd.DataFrame, coh: pd.DataFrame, run_dir: str) -> list[str]:
-    """Omega-2: how much of the predictive variance at x' a model treats as noise, and whether that noise is real.
-
-    (a) Latent share C(x', x') / s^2(x') vs t, over every anchor: the part of the predictive variance at x' that an
-    observation there can remove (1 - share = what the model calls observation noise). (b) Implied noise
-    s^2(x') - C(x', x') against the empirical variance of the repeated trials at x', one point per anchor, on log
-    axes (the values span four decades); a model that has learned the site's noise sits on the diagonal. Implied noise
-    <= 0 (C(x', x') >= s^2(x'), impossible for a coherent model) cannot be drawn on a log axis, so its share is in the
-    legend next to the median Spearman rho over cells.
-
-    Args:
-        cell: ``coherence_cell.csv`` rows.
-        coh: ``coherence.csv`` rows (one per anchor).
-        run_dir: Output directory.
-
-    Returns:
-        Written paths.
-    """
-    cell, coh = _shown(_nominal(cell)), _shown(_nominal(coh))
-    pooled = cell[cell["pool"] == POOLED_ANCHORS]
-    fig, axes = style.figure("double", ncols=2, squeeze=False, panel_aspect=_OMEGA_PANEL_ASPECT,
-                             layout=style.LAYOUT_ENGINE)
-    ax = axes[0][0]
-    for engine in pooled["engine"].unique():
-        _median_band(ax, pooled[pooled["engine"] == engine], "latent_frac", arm_style(engine))
-    _context_axis(ax, sorted(cell["context_t"].unique()))
-    ax.set_ylabel(style.axis_label("latent_frac"))
-    ax.legend(loc="best", fontsize=style.FONT_SIZES["legend"] - 1)
-    ax = axes[0][1]
-    positive = coh[(coh["trial_var"] > 0) & (coh["implied_noise"] > 0)]
-    for engine in coh["engine"].unique():
-        st = arm_style(engine)
-        sub = coh[coh["engine"] == engine]
-        rho = pooled[pooled["engine"] == engine]["sigma_recovery_rho"].median()
-        neg = float((sub["implied_noise"] <= 0).mean())
-        pts = positive[positive["engine"] == engine]
-        ax.scatter(pts["trial_var"], pts["implied_noise"], s=style.MARKER_SIZE, color=st.color, marker=st.marker,
-                   alpha=style.FAINT_ALPHA * 3, lw=0,
-                   label=style.IMPLIED_NOISE_LEGEND.format(model=st.label, rho=rho, neg=100 * neg))
-    vals = positive[["trial_var", "implied_noise"]].to_numpy()
-    lim = [float(np.nanmin(vals)), float(np.nanmax(vals))]
-    ax.plot(lim, lim, color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH / 2, ls=":")
-    ax.set_xscale("log")
-    ax.set_yscale("log")
-    ax.set_xlabel(style.axis_label("trial_var"))
-    ax.set_ylabel(style.axis_label("implied_noise"))
-    ax.legend(loc="upper center", bbox_to_anchor=_IMPLIED_NOISE_LEGEND_ANCHOR, fontsize=style.FONT_SIZES["legend"] - 1,
-              frameon=False, markerscale=_SCATTER_LEGEND_MARKER_SCALE)
-    style.panel_letters(axes.ravel())
-    return style.save_figure(fig, run_dir, "implied_noise")
-
-
 def _omega_headtohead(h2h: pd.DataFrame, run_dir: str) -> list[str]:
     """Omega-3: site-matched contrasts with each reference vs t (unobserved anchors, trial source).
 
@@ -478,7 +422,7 @@ def surprise_panel(ax: Any, surprise: pd.DataFrame, t: int, engines: Sequence[st
     order = list(engines) if engines is not None else list(per_cell["engine"].unique())
     for engine in [e for e in order if e in set(per_cell["engine"])]:
         _median_band(ax, per_cell[per_cell["engine"] == engine], "update_anchor_sd", arm_style(engine), x="c")
-    ax.axhline(0.0, color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH / 2, ls=":", zorder=0)
+    ax.axhline(0.0, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":", zorder=0)
     ax.set_xlabel(style.axis_label("ladder_c"))
     ax.set_ylabel(style.axis_label("update_anchor_sd"))
     ax.set_title(f"$t$ = {int(t)}", fontsize=style.FONT_SIZES["legend"])
@@ -531,7 +475,15 @@ def _omega_surprise(surprise: pd.DataFrame, panel_ts: Sequence[int], run_dir: st
     return style.save_figure(fig, run_dir, name)
 
 
-def exemplar_map(ax: Any, values: np.ndarray, xy: np.ndarray, observed: np.ndarray, anchor: int, vmax: float) -> Any:
+def exemplar_map(
+    ax: Any,
+    values: np.ndarray,
+    xy: np.ndarray,
+    observed: np.ndarray,
+    anchor: int,
+    vmax: float,
+    negative_hatch_min_frac: float | None = None,
+) -> Any:
     """One map on the electrode grid: ``values`` on a diverging scale, context sites dotted, the anchor ringed.
 
     Args:
@@ -541,14 +493,26 @@ def exemplar_map(ax: Any, values: np.ndarray, xy: np.ndarray, observed: np.ndarr
         observed: Context-site mask, shape [M].
         anchor: Anchor site.
         vmax: Symmetric colour limit.
+        negative_hatch_min_frac: If set, hatch (:data:`style.SIGN_HATCH`) every site whose value is below
+            ``-negative_hatch_min_frac * vmax``, so the sign survives a grayscale print (both ends of a diverging map
+            print dark). ``None`` (default) draws no hatch.
 
     Returns:
         The image, for a colour bar.
+
+    Raises:
+        ValueError: If ``negative_hatch_min_frac`` is outside [0, 1).
     """
     shape = tuple(xy.max(axis=0) + 1)
     grid = np.full(shape, np.nan)                                                  # [X, Y]
     grid[xy[:, 0], xy[:, 1]] = values
     im = ax.imshow(grid.T, origin="lower", cmap=style.DIVERGING_CMAP, vmin=-vmax, vmax=vmax)
+    if negative_hatch_min_frac is not None:
+        if not 0.0 <= negative_hatch_min_frac < 1.0:
+            raise ValueError(f"exemplar_map: negative_hatch_min_frac must be in [0, 1), got {negative_hatch_min_frac}")
+        for x, y in xy[np.asarray(values) < -negative_hatch_min_frac * vmax]:      # [K, 2] negative cells
+            ax.add_patch(Rectangle((x - 0.5, y - 0.5), 1.0, 1.0, fill=False, hatch=style.SIGN_HATCH,
+                                   edgecolor=style.SIGN_HATCH_COLOR, lw=0, zorder=1))
     obs = np.asarray(observed, dtype=bool)
     ax.scatter(xy[obs, 0], xy[obs, 1], s=style.MARKER_SIZE, color=style.NEUTRAL_GREY, marker=".", lw=0)
     ax.scatter([xy[anchor, 0]], [xy[anchor, 1]], s=style.MARKER_SIZE * 4, facecolors="none",
@@ -855,8 +819,6 @@ def render_bayes_update(run_dir: str) -> list[str]:
             cell = cell.merge(derived, on=[k for k in (*_OMEGA_CELL_KEYS, "pool") if k in cell and k in derived],
                               how="left")
         written += _omega_coherence(cell, run_dir)
-        if anchors is not None:
-            written += _omega_implied_noise(cell, anchors, run_dir)
     if _has_rows(paths["headtohead"]):
         written += _omega_headtohead(pd.read_csv(paths["headtohead"]), run_dir)
     cfg_path = os.path.join(run_dir, "config.yaml")
@@ -996,7 +958,7 @@ def _placement_vs_layer(
         # The rank's 0 and 1 mean "below / above every reference map", not "at the prior / noise median", so the
         # ratio's reference bands would misread it. The one meaningful landmark is 0.5 = between the two clouds.
         mid, label = style.RANK_PLACEMENT_TICKS[1][0], style.RANK_PLACEMENT_MIDLINE_LABEL
-        ax.axhline(mid, color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH / 2,
+        ax.axhline(mid, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH,
                    ls=style.REFERENCE_CEILING_LINESTYLE, label=label, zorder=0)
     else:
         _reference_bands(ax, "h", label_it=True)
@@ -1181,7 +1143,7 @@ def _t_color(i: int, n: int) -> str:
 
 #: The β2 figure without geometry regression: (value rows, floor rows, y-axis key, figure-name suffix). It sits
 #: beside the headline (deconfounded) figure so the share that geometry explains is visible (user, 2026-10-22).
-_RAW_ALIGNMENT: tuple[str, str, str, str] = ("cka", "surrogate_q_cka", "cka_debiased", "_raw")
+_RAW_ALIGNMENT: tuple[str, str, str, str] = ("cka", "surrogate_q_cka", "cka_plain", "_raw")
 
 
 def _alignment_panel(ax: Any, sub: pd.DataFrame, readouts: Sequence[str], ts: Sequence[int], *, value: str,
@@ -1211,11 +1173,11 @@ def _alignment_panel(ax: Any, sub: pd.DataFrame, readouts: Sequence[str], ts: Se
             color = _t_color(i, len(ts))
             label = f"$t$ = {int(t)}" if (legend and readout == readouts[0]) else None
             ax.plot(part["layer"], part["median"], color=color, ls=style.READOUT_LINESTYLES.get(readout, "-"),
-                    lw=style.LINE_WIDTH if readout == readouts[0] else style.LINE_WIDTH / 2, label=label)
+                    lw=style.LINE_WIDTH if readout == readouts[0] else style.REFERENCE_LINE_WIDTH, label=label)
             if readout == readouts[0]:
                 ax.fill_between(part["layer"], part["ci_low"], part["ci_high"], color=color, alpha=style.BAND_ALPHA,
                                 lw=0)
-    ax.axhline(0.0, color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH / 2, zorder=0)
+    ax.axhline(0.0, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, zorder=0)
     style.set_integer_xaxis(ax)
 
 
@@ -1255,7 +1217,7 @@ def _representation_vs_layer(summary: pd.DataFrame, statistic: str, headline_rea
                              run_dir: str) -> list[str]:
     """β2: the primary 2 x 2 grid (location / spread x own / GP-MLL refit) and the secondary targets.
 
-    Each is drawn twice: the headline statistic (geometry regressed out) and raw debiased CKA (``*_raw``), whose
+    Each is drawn twice: the headline statistic (geometry regressed out) and plain CKA without deconfounding (``*_raw``), whose
     chance band is the raw surrogate quantile.
 
     Args:
@@ -1444,7 +1406,7 @@ def _posterior_cov_figure(pc: pd.DataFrame, run_dir: str) -> list[str]:
                                 label_fmt="{label}" if c == 0 else None)
         _bayes_value(ax, POSTERIOR_COV_STATS[stat])
         _context_axis(ax, ts)
-        ax.set_ylabel(style.axis_label(stat if stat != "cka" else "cka_debiased"))
+        ax.set_ylabel(style.axis_label(stat if stat != "cka" else "cka_plain"))
     axes[0][0].legend(loc="best", fontsize=style.FONT_SIZES["legend"])
     style.panel_letters(list(axes[0]))
     return style.save_figure(fig, run_dir, "posterior_cov")

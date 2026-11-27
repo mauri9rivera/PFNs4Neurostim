@@ -189,7 +189,7 @@ def run_bo_benchmark(
         overrides: ``key=value`` overrides.
         replot: Rebuild tables from the existing ``tidy.csv`` without re-running.
         run_dir: Explicit run directory; defaults to
-            ``{output_root}/benchmark/{dataset}/{family}-{tag}``.
+            ``{output_root}/benchmark/{dataset}/{tag}``.
         use_cache: ``False`` (``--no-cache``) neither reads nor writes the cell cache.
         only_cached: ``True`` (``--only-cached``) assembles outputs from cached cells
             without computing any.
@@ -212,7 +212,7 @@ def run_bo_benchmark(
     cfg = load_experiment_config(config_path, overrides)
     compute_only = compute_only or shard is not None
     started = time.time()
-    target = run_dir or os.path.join(cfg.output_root, "benchmark", cfg.dataset.name, f"{cfg.family}-{cfg.tag}")
+    target = run_dir or os.path.join(cfg.output_root, "benchmark", cfg.dataset.name, cfg.tag)
     os.makedirs(target, exist_ok=True)
     tidy_path = os.path.join(target, "tidy.csv")
 
@@ -228,7 +228,7 @@ def run_bo_benchmark(
         if not only_cached:
             require_models(cfg.models)
         run_tag = f"{cfg.dataset.name}-benchmark-{cfg.tag}"
-        acquisitions = cfg.acquisitions
+        acquisitions = cfg.all_acquisitions
         rows: list[TidyRow] = []
         payloads: list[dict[str, Any]] = []
         trajectories: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -248,7 +248,7 @@ def run_bo_benchmark(
         ):
             instances = gt_instances(cfg, base_channel)
             for model in cfg.models:
-                for acq in acquisitions:
+                for acq in cfg.acquisitions_for(model):
                     if not _supported(model, acq.type):
                         note = f"{model} x {acq.type}"
                         if note not in skipped:
@@ -382,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     planned = (
         count_channels(cfg, args.shard)
         * cfg.n_reps
-        * sum(_supported(m, a.type) for m in cfg.models for a in cfg.acquisitions)
+        * sum(_supported(m, a.type) for m in cfg.models for a in cfg.acquisitions_for(m))
         if diag_on and not args.replot
         else 0
     )

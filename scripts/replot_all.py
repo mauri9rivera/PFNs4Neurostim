@@ -1,9 +1,8 @@
 """Rebuild every figure and table under ``output/`` from the results already on disk (no compute).
 
 Each run directory records its resolved config (``config.yaml``: ``experiment``, ``family``, dataset, knob,
-``gt_mode``). This script matches it to the experiment YAML with the same family and dataset and calls the
-runner's ``--replot`` on that exact directory (``--run-dir``), so runs with overridden tags
-replot in place. Mechanism analyses (``output/mechanism/<analysis>/<dataset>``) are replotted
+``gt_mode``). This script matches it to the experiment YAML with the same family, dataset and tag (else family and dataset) and calls
+the runner's ``--replot`` on that exact directory (``--run-dir``), so runs with overridden tags replot in place. Mechanism analyses (``output/mechanism/<analysis>/<dataset>``) are replotted
 through their own runner. Use it after any change to ``visualization/``.
 
     python scripts/replot_all.py            # print the commands
@@ -27,17 +26,16 @@ def _yaml(path: str) -> dict:
         return yaml.safe_load(fh) or {}
 
 
-def _config_index() -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
-    """Map each run to the experiment YAML that produces it, two ways.
+def _config_index() -> tuple[dict[tuple[str, str, str], str], dict[tuple[str, str], str]]:
+    """Map each run to the experiment YAML that produces it.
 
     Returns:
-        ``(by_family, by_run_name)``: ``(family, dataset) -> yaml`` and ``(dataset, "<family>-<tag>") -> yaml``. The second
-        is the fallback for a run whose recorded family was later renamed while its directory stayed the same: the
-        2026-10-05 rename (``8ef8955``) turned family ``stress-k2-channel`` + tag ``draws-nhp`` into family
-        ``stress-k2-channel-draws`` + tag ``nhp``, which writes the SAME ``stress-k2-channel-draws-nhp`` directory.
+        ``(by_tag, by_family)``: ``(family, dataset, tag) -> yaml``, the exact producer (since 2026-11-19 a run
+        directory is named by its tag alone, ``benchmark/<ds>/<tag>`` / ``stress/<knob>/<ds>/<tag>``), and the fallback
+        ``(family, dataset) -> yaml`` for a run whose tag no current YAML carries.
     """
+    by_tag: dict[tuple[str, str, str], str] = {}
     by_family: dict[tuple[str, str], str] = {}
-    by_run_name: dict[tuple[str, str], str] = {}
     for path in sorted(glob.glob(os.path.join(EXPERIMENT_DIR, "*.yaml"))):
         raw = _yaml(path)
         family, defaults = raw.get("family"), raw.get("defaults") or {}
@@ -45,8 +43,8 @@ def _config_index() -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], s
         if family and dataset:
             by_family.setdefault((family, dataset), path)
             if raw.get("tag"):
-                by_run_name.setdefault((dataset, f"{family}-{raw['tag']}"), path)
-    return by_family, by_run_name
+                by_tag.setdefault((family, dataset, str(raw["tag"])), path)
+    return by_tag, by_family
 
 
 def mechanism_run_dir(path: str, output: str) -> str:
@@ -76,7 +74,7 @@ def commands(output: str) -> list[list[str]]:
     Run directories that no current experiment YAML can produce (a retired family such as ``stress-k2-channel-demo1``)
     are skipped and listed on stderr instead of aborting every other replot.
     """
-    index, by_run_name = _config_index()
+    by_tag, by_family = _config_index()
     cmds: list[list[str]] = []
     runs = glob.glob(os.path.join(output, "benchmark", "*", "*", "tidy.csv"))
     runs += glob.glob(os.path.join(output, "stress", "*", "*", "*", "tidy.csv"))
@@ -85,7 +83,7 @@ def commands(output: str) -> list[list[str]]:
         run = os.path.dirname(tidy)
         cfg = _yaml(os.path.join(run, "config.yaml"))
         dataset = (cfg.get("dataset") or {}).get("name")
-        yaml_path = index.get((cfg.get("family"), dataset)) or by_run_name.get((dataset, os.path.basename(run)))
+        yaml_path = by_tag.get((cfg.get("family"), dataset, str(cfg.get("tag")))) or by_family.get((cfg.get("family"), dataset))
         if yaml_path is None:
             missing.append(f"{run} (family={cfg.get('family')}, dataset={dataset})")
             continue

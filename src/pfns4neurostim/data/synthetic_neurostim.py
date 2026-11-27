@@ -357,7 +357,7 @@ def synthetic_channels(
 
     The synthetic channel keeps the real channel's subject/EMG indices and electrode
     geometry and is labelled ``synthetic_<source dataset>``, so it pairs one-to-one
-    with its in-vivo counterpart (the S10 bridge) and never collides in the cell cache.
+    with its in-vivo counterpart and never collides in the cell cache.
 
     Args:
         real_channels: In-vivo channels to anchor on.

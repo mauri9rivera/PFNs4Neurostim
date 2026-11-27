@@ -350,10 +350,13 @@ def test_the_pre_registered_config_validates() -> None:
     assert p["belief_engines"] == ["gp_mll_refit", "gp_fixed"] and "gp_bayes" not in p["belief_engines"]
     assert p["deconfound"]["bandwidth_multipliers"] == [0.25, 0.5, 1.0, 2.0]
     assert p["surrogate"]["lengthscales"] == [0.10, 0.15, 0.30]
-    # amendment 2026-11-07: OMEGA Phase 1's refinement ladder, 10 draws for every cell kind, level 1, β1a yardstick
-    assert p["posterior_cov"]["coverage"]["context_ts"] == [30, 40, 50, 60, 80]
-    assert p["posterior_cov"]["coverage"]["draws"] == list(range(10)) and p["n_context_draws"] == 10
-    assert p["stress"]["levels"] == [1.0] and p["site_match"]["pairs"] == [["gp_fixed", "gp_mll_refit"]]
+    # amendment 2026-11-07: OMEGA Phase 1's refinement ladder, 10 draws, level 1
+    assert cfg.context_sizes == (30, 40, 50, 60, 80)
+    assert p["n_context_draws"] == 10 and p["stress"]["levels"] == [1.0]
+    # amendment 2026-11-25: the supplement's three targets, plain CKA; β1a, β1b and the belief ceiling retired
+    assert p["targets"] == ["mean_own", "sd_own", "mean_mll"] and p["target_relations"] == []
+    assert p["site_match"] == {"references": [], "pairs": []} and not p["posterior_cov"]["enabled"]
+    assert cfg.tag == "plain_cka" and mechanism.REPRESENTATION_STATS_VERSION == 2
 
 
 @pytest.mark.slow
@@ -528,8 +531,21 @@ def test_shuffle_arm_validation() -> None:
         v([], "tabpfn_v2_5")
 
 
-def test_the_shuffle_config_validates() -> None:
-    cfg = mechanism.load_mechanism_config("configs/experiment/mechanism_representation_shuffle_nhp.yaml")
+def test_shuffle_arms_in_a_config_validate(tmp_path) -> None:
+    """The four row-order arms of the archived shuffling-history run (2026-10-24) still parse on the live config."""
+    import yaml
+    with open("configs/experiment/mechanism_representation_nhp.yaml", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    raw["tag"] = "shuffling-history"
+    raw["representation"].setdefault("posterior_cov", {})["shuffle_arms"] = [
+        {"name": "sorted", "mode": "none", "n_permutations": 1},
+        {"name": "history", "mode": "history", "n_permutations": 1},
+        {"name": "shuffled", "mode": "all", "n_permutations": 1},
+        {"name": "avg4", "mode": "all", "n_permutations": 4},
+    ]
+    path = tmp_path / "shuffle.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    cfg = mechanism.load_mechanism_config(str(path))
     p = mechanism._validate_representation(cfg.params, cfg.context_sizes)
     assert cfg.run_dir.replace("\\", "/").endswith("mechanism/representation/nhp/shuffling-history")
     assert [a["name"] for a in p["posterior_cov"]["shuffle_arms"]] == ["sorted", "history", "shuffled", "avg4"]

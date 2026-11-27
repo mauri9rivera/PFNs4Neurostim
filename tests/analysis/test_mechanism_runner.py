@@ -147,11 +147,12 @@ def test_shared_ladder_is_required_and_validated(tmp_path, tiny) -> None:
     bogus.write_text("defaults:\n  dataset: nhp\ncontext: {sizes: [10], bogus: 1}\nanalysis: cka\n")
     with pytest.raises(ValueError, match="Unknown context key"):
         mechanism.load_mechanism_config(str(bogus))
-    assert mechanism.load_mechanism_config("configs/experiment/mechanism_cka_nhp.yaml").context_sizes == (10, 25, 50, 80)
-    for name in ("mechanism_bayes_update_nhp", "mechanism_placement_nhp", "mechanism_placement_5d_rat",
-                 "mechanism_representation_nhp"):
+    assert mechanism.load_mechanism_config("configs/experiment/mechanism_placement_nhp.yaml").context_sizes == (10, 25, 50, 80)
+    for name in ("mechanism_bayes_update_nhp", "mechanism_placement_nhp", "mechanism_representation_nhp"):
         assert mechanism.load_mechanism_config(f"configs/experiment/{name}.yaml").context_sizes
-    for retired in ("mechanism_cka_tokens_nhp", "mechanism_procrustes_cka_nhp"):           # BETA §7, 2026-10-21
+    for retired in ("mechanism_cka_tokens_nhp", "mechanism_procrustes_cka_nhp",            # BETA §7, 2026-10-21
+                    "mechanism_cka_nhp", "mechanism_placement_5d_rat", "mechanism_bayes_update_nhp_amended",  # 2026-11-22
+                    "mechanism_bayes_update_nhp_e8", "mechanism_representation_shuffle_nhp"):
         assert not os.path.exists(f"configs/experiment/{retired}.yaml")
 
 
@@ -199,7 +200,7 @@ def test_bayes_update_runner_writes_every_table_and_figure_and_reassembles_from_
     assert (fixed["cov_asymmetry"] < 1e-8).all()
     h = tables["headtohead"]
     assert set(h.loc[h["reference"] == "gp_bayes", "engine"]) == {"gp_fixed"}
-    for name in ("coherence", "implied_noise", "headtohead", "surprise_response", "implied_cov_exemplar"):
+    for name in ("coherence", "headtohead", "surprise_response", "implied_cov_exemplar"):
         assert os.path.exists(os.path.join(out, f"{name}.svg")), name
     assert os.path.exists(os.path.join(out, "exemplar.npz"))
     for n in tables:
