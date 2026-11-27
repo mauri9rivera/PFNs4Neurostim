@@ -1,0 +1,32 @@
+# BED screening of the hbMEP rat cervical epidural SCS recruitment data (Tyagi et al. 2025, Zenodo 15875078, CC BY 4.0; source record configs/bed_sources/hbmep_rat.yaml). Tier A, dense recruitment curves.
+# What the file is (verified, data/loaders/bed_hbmep_rat.py docstring): 8 rats, each swept over 50 ascending amplitude steps (rat-specific step 4-9 uA; amap01 51 steps), every contact configuration (13-21 per rat) delivered once per step in random order, ONE trial per (rat, position, amplitude).
+# Consequence: D6 (mean-SD), D7 (order) and D8 (reliability / SNR) are not applicable by construction, and delivery order is confounded with amplitude. D1, D3, D4, D5, D9 are the informative views.
+# Declared choices (not picked from responses): the six left forelimb muscles as channels (the paper's six; LBicepsFemoris is hindlimb and RBiceps contralateral, off-target); the 0.4 ms sweep rows only (drops the 160-row zero-amplitude 1.0 ms pre-sweep noise block); monopolar task only (user, 2026-11-25): axes amplitude x segment x laterality of the active contact, a full 4 x 2 position grid; focus = first subject / condition / channel in sorted order.
+experiment: bed_screening
+loader:
+  name: hbmep_rat
+  args:
+    subjects: [amap01, amap02, amap03, amap04, amap05, amap06, amap07, amap08]
+    muscles: [LBiceps, LFCR, LECR, LTriceps, LADM, LDeltoid]
+    pulse_duration_ms: 0.4
+    configuration: monopolar
+data_root: ./data
+output_root: output/bed_screening
+tag: monopolar
+seed: 42
+analysis:
+  n_splits: 50                 # split-half draws (data.ground_truth default order of magnitude)
+  min_repeated_fraction: 0.5   # SNR "not applicable" below half the sites repeated
+  min_sites: 5                 # fewest sites for a mean-SD slope or a channel correlation
+  min_order_trials: 10         # fewest ordered trials for a drift trend
+  population_grid_points: 50   # D3 population curves: common grid of the first axis (pooled levels if fewer)
+  population_min_subject_fraction: 0.5   # D3 population curves: a level needs half of the curve's subjects
+  d3_split_by:                 # D3 split into tasks (user, 2026-11-26): one figure per (laterality, segment), 2 x 4 = 8
+    - {column: laterality, names: {0: med, 1: lat}}
+    - {column: segment, format: "C{:g}"}   # figures/D3_marginal_curves/marginal_curves_{med|lat}_C{5..8}.svg
+figures:
+  focus:
+    subject: null
+    condition: null
+    channel: null
+  formats: [svg]

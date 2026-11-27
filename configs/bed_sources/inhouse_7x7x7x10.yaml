@@ -1,0 +1,23 @@
+id: inhouse_7x7x7x10
+title: "In-house rat motor-cortex waveform sweep, PW 7 x frequency 7 x train duration 7, 10 repetitions"
+tier: S
+repository: local
+record: 5d_waveform/rCer1.5/7x7x7x10_raw
+landing_url: "local: README 7x7x7x10_raw.txt"
+licence: in-house
+human_data: false
+stages:
+  primary:
+    paths: ["README 7x7x7x10_raw.txt"]
+notes: >-
+  Expected the week of 2026-11-30; placed by hand under the data root. Open questions (BED memo section 4.1): animal
+  identity, validity flags, response window, metric, EMG mapping.
+axes:
+  - {name: pulse_width, kind: metric, unit: us, levels: 7, values: "7 levels", provenance: readme}
+  - {name: frequency, kind: metric, unit: Hz, levels: 7, values: "7 levels", provenance: readme}
+  - {name: train_duration, kind: metric, unit: ms, levels: 7, values: "7 levels", provenance: readme}
+extraction:
+  access: "Local file from the lab"
+  format: "MATLAB .mat, same lab pipeline as 5d_rat"
+  effort: low
+  notes: "Open questions: animal identity, validity flags, response window, metric, EMG mapping (BED memo section 4.1)."

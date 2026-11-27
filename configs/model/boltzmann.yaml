@@ -1,0 +1,25 @@
+# 4-parameter Boltzmann sigmoid (Sarkar et al., Brain Sciences 2022): the parametric COMPARATOR of the NINDS TMS
+# reconstruction (Hyp D; user, 2026-11-26), fitted on the queried pulses only and scored on the raw-value ground truth.
+# MEP(x) = offset + (mep_max - offset) / (1 + exp((s50 - x) / k)), amp = mep_max - offset >= 0, k > 0.
+# Every rule is declared before results are read (models/baselines/boltzmann.py). Starts and bounds are functions of the
+# observed data, so the fit is the same in % MSO / mV and in the BO loop's MinMax-X / z-scored-y space.
+# Predictive std: delta method, var = s^2 + g^T Cov g, s^2 = RSS / (n - 4), Cov = s^2 (J^T J)^+.
+# Fallback (flagged as boltzmann_fallback = 1): constant mean(y), std = sqrt(var(y) (1 + 1/n)).
+name: boltzmann
+params:
+  loss: linear                  # ordinary least squares
+  robust_scale_fraction: 0.1    # f_scale / ptp(y) of a robust loss (unused with linear)
+  min_points: 5                 # 4 parameters + 1 residual degree of freedom; fewer -> fallback
+  min_unique_x: 4               # fewer distinct levels -> fallback
+  start_low_quantile: 0.1       # offset0 = q10(y)
+  start_high_quantile: 0.9      # offset0 + amp0 = q90(y)
+  start_amp_min_fraction: 0.1   # amp0 >= 0.1 ptp(y)
+  start_slope_fraction: 0.1     # k0 = 0.1 ptp(x)
+  y_margin_fraction: 0.5        # offset in [min y - 0.5 ptp(y), max y + 0.5 ptp(y)], amp in [0, 2 ptp(y)]
+  x_margin_fraction: 0.5        # s50 in [min x - 0.5 ptp(x), max x + 0.5 ptp(x)]
+  slope_min_fraction: 0.005     # k >= 0.005 ptp(x) (about a step at the 5 % MSO grid over 95 %)
+  slope_max_fraction: 2.0       # k <= 2 ptp(x) (an almost linear curve)
+  std_floor_abs: 1.0e-9         # predictive std floor, absolute
+  std_floor_fraction: 1.0e-3    # predictive std floor, fraction of ptp(y)
+  max_nfev: 2000                # solver budget
+  bound_rtol: 1.0e-3            # "at bound" diagnostic tolerance, fraction of the bound interval

@@ -1,0 +1,750 @@
+"""BED reconstruction: designs choose queries, reconstructors rebuild the grid, held-out sites score it (Hyp D, Step 10).
+
+Dataset-agnostic: everything here consumes a :class:`~pfns4neurostim.data.bed_tasks.ReconTask` and nothing else.
+
+**Two phases, one scoring path.**
+
+1. A *design* produces a query sequence over the task's **pool** (sites minus the held-out set):
+
+   * **active (P2):** ``n_init`` uniform initial sites, then one acquisition from the registry per step (``random``,
+     ``max_variance``, ``max_entropy``, ``eig``, ``imse``, or a BO type), scored with a *design surrogate* fitted on the
+     observations so far. A surrogate-free acquisition (``random``) has no design model.
+   * **fixed (P1):** a named rule of :data:`FIXED_RULES` that picks sites from the grid coordinates alone, never from a
+     response (``structured``: chosen levels of one axis x ``k_other`` evenly spaced levels of every other axis).
+
+2. A *reconstructor* (any surrogate of the model registry, or a baseline of :data:`BASELINE_RECONSTRUCTORS`) is refitted
+   on every prefix of the sequence and predicts the held-out set and the unqueried pool sites. A (design,
+   reconstructor) cell therefore separates a design effect from a reconstruction effect; the diagonal (design model ==
+   reconstructor) goes through the same replay, so there is exactly one scoring path.
+
+**Declared choices** (all from the config, none picked from responses):
+
+* **Held-out set** (:func:`split_task`): ``round(fraction x S)`` sites drawn uniformly, with a generator keyed by the
+  task id and the base seed only, from the sites that no configured fixed rule uses (so a P1 design is never cut by the
+  held-out draw). It is removed from the pool before any design runs and is shared by every rep, design and
+  reconstructor of the task. Pool fraction = 1 - fraction < 100 %.
+* **Initial design:** drawn with a generator keyed by (task, rep) only, so every active design of a task and rep
+  starts from the same ``n_init`` sites (paired comparison, common random numbers).
+* **X scaling:** MinMax to [0, 1] per axis over the task's full site grid (:func:`unit_sites`): the design space is
+  known before any query, so no response leaks in. A constant axis maps to 0.
+* **y scaling:** the configs use ``none`` (raw responses; user, 2026-11-27): TabPFN-2.5 is exactly invariant to the
+  affine modes (max |AUC difference| < 1e-4 on hbMEP, NINDS, SPARC 9) and GP-MLL's median AUC does not move. Any other
+  mode (:data:`~pfns4neurostim.data.preprocessing.RECON_Y_MODES`, incl. the log modes) is causal: refitted on the first
+  t observations only at every design step and prefix, predictions mapped back to raw units before any score.
+* **requery:** ``false`` -> a site is queried at most once and returns its first recorded trial (single-trial data);
+  ``true`` -> each query of a site returns its next unused trial **in delivery order** (no random draw, so the replay
+  sees what the experimenter saw); a site leaves the candidate set when its trials are exhausted. Exhausted sites stay
+  in the acquisition's ``X_pool`` (so observed indices and the IMSE integration set are stable) and are masked to -inf.
+* **IMSE integration set:** the pool sites (``X_pool`` of the acquisition call), never the held-out set, which no
+  design may see.
+* **Error normalisation:** RMSE divided by the range of :meth:`ReconTask.targets` over **all** sites of the task (stable
+  across held-out draws). R^2 on the same sites.
+* **Primary endpoint** (:func:`normalised_auc`): area under the held-out normalised-RMSE-vs-queries curve over
+  t = n_init .. budget (trapezoid), divided by the span ``budget - n_init``, i.e. a mean error in normalised units. A
+  fixed design has no query order, so it is scored at its full size only and its AUC is NaN (not applicable).
+* **Readout menu** (:data:`READOUTS`): ``rmse_norm``, ``r2``, ``sigma_spearman`` (Spearman of the predictive SD of y
+  vs |error|; NaN below ``min_sites`` sites or with a constant SD), each on ``heldout`` and on ``unqueried`` pool
+  sites. NaN marks "not computable on this set", never a failed prediction: non-finite predictions raise.
+"""
+from __future__ import annotations
+
+import itertools
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Mapping, Sequence
+
+import numpy as np
+from scipy import stats
+
+from ..acquisition.base import BOState, acquire
+from ..acquisition.registry import AcqParams, AcquisitionSpec
+from ..data.bed_tasks import ReconTask
+from ..data.preprocessing import LogYScaler, OnlineYScaler, make_recon_y_scaler
+from ..models.protocol import marginals
+from ..seeding import rng_for
+from .metrics import r2_score
+
+__all__ = [
+    "RECONSTRUCTION_CACHE_VERSION",
+    "DIAGNOSTIC_PREFIX",
+    "DESIGN_KINDS",
+    "SITE_SETS",
+    "PRIMARY_SITE_SET",
+    "eval_batch",
+    "TaskSplit",
+    "QuerySequence",
+    "TrialServer",
+    "ObservedMeanReconstructor",
+    "BASELINE_RECONSTRUCTORS",
+    "FIXED_RULES",
+    "READOUTS",
+    "split_task",
+    "unit_sites",
+    "to_unit",
+    "fit_prefix",
+    "predict_raw",
+    "predict_prefix",
+    "structured_sites",
+    "fixed_rule_sites",
+    "init_rng",
+    "run_active_design",
+    "run_fixed_design",
+    "reconstruct",
+    "normalised_auc",
+]
+
+#: Bump to invalidate every cached design and reconstruction cell.
+RECONSTRUCTION_CACHE_VERSION: int = 3   # 2: diag_<key> fit diagnostics; 3: the "all" site set (2026-11-26)
+#: ``active`` = sequential acquisition (P2); ``fixed`` = response-blind declared rule (P1).
+DESIGN_KINDS: tuple[str, ...] = ("active", "fixed")
+#: Site sets every readout is computed on. ``all`` = every site of the task, queried ones included (the full-curve
+#: reconstruction, the primary set since 2026-11-26, user); ``heldout`` = the sites no design may query (out-of-sample
+#: check); ``unqueried`` = the pool sites not yet queried.
+SITE_SETS: tuple[str, ...] = ("all", "heldout", "unqueried")
+#: Site set of the primary endpoint (``auc_rmse_norm_<set>``).
+PRIMARY_SITE_SET: str = "all"
+
+
+def eval_batch(split: "TaskSplit", queried: np.ndarray) -> tuple[np.ndarray, dict[str, slice]]:
+    """Every site of the task, in the one order the reconstruction predicts them, and each site set's slice.
+
+    Order: held-out, then unqueried pool sites, then queried pool sites (each sorted, unique). The batch covers every
+    site exactly once, so ``all`` is the whole batch. The figures refit on the same batch (a float32 GP is not
+    batch-invariant at ~1e-8).
+
+    Args:
+        split: The task's held-out split.
+        queried: Site indices queried so far, shape [t] (repeats allowed under ``requery``).
+
+    Returns:
+        ``(eval_sites [S], {set name: slice into eval_sites})`` for every set of :data:`SITE_SETS`.
+    """
+    queried_u = np.intersect1d(split.pool, queried)                   # [Q] unique, sorted
+    unqueried = np.setdiff1d(split.pool, queried)                     # [U]
+    eval_sites = np.concatenate([split.held_out, unqueried, queried_u]).astype(int)   # [H + U + Q] = [S]
+    h, u = split.held_out.size, unqueried.size
+    return eval_sites, {"all": slice(0, eval_sites.size), "heldout": slice(0, h), "unqueried": slice(h, h + u)}
+
+
+# ---------------------------------------------------------------------------
+# Held-out split and site scaling
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class TaskSplit:
+    """Held-out evaluation sites and the design pool of one task.
+
+    Attributes:
+        held_out: Task site indices removed before any design runs, sorted, shape [H].
+        pool: The remaining task site indices, sorted, shape [P]; a design's ``pool_indices`` index into this array.
+    """
+
+    held_out: np.ndarray
+    pool: np.ndarray
+
+
+def split_task(task: ReconTask, fraction: float, base_seed: int, protected: Sequence[int] = ()) -> TaskSplit:
+    """Draw the task's fixed held-out set (module docstring, "Held-out set").
+
+    Args:
+        task: The task.
+        fraction: Held-out fraction of the sites, in [0, 1). ``0`` = no held-out set: every site is in the pool and the
+            reconstruction is scored on every site as the queries accumulate (NINDS, hbMEP; user, 2026-11-27).
+        base_seed: Experiment base seed.
+        protected: Task site indices that may not be held out (the sites of the configured fixed rules).
+
+    Returns:
+        The split.
+
+    Raises:
+        ValueError: If the fraction is out of range, a positive fraction rounds to no site or the whole grid, or fewer
+            unprotected sites remain than the held-out set needs.
+    """
+    if not 0.0 <= float(fraction) < 1.0:
+        raise ValueError(f"held-out fraction must be in [0, 1), got {fraction!r}.")
+    n_sites = task.n_sites
+    if float(fraction) == 0.0:
+        return TaskSplit(held_out=np.zeros(0, dtype=int), pool=np.arange(n_sites))
+    n_held = int(round(float(fraction) * n_sites))
+    if n_held < 1 or n_held >= n_sites:
+        raise ValueError(f"{task.task_id}: held-out fraction {fraction} of {n_sites} sites gives {n_held} sites.")
+    eligible = np.setdiff1d(np.arange(n_sites), np.asarray(list(protected), dtype=int))     # [E]
+    if eligible.size < n_held:
+        raise ValueError(f"{task.task_id}: {n_held} held-out sites needed, only {eligible.size} are not used by a "
+                         "fixed rule; lower held_out.fraction or the fixed rules' size.")
+    rng = rng_for(task.task_id, "held_out", base_seed=base_seed)
+    held = np.sort(rng.choice(eligible, size=n_held, replace=False))                        # [H]
+    return TaskSplit(held_out=held, pool=np.setdiff1d(np.arange(n_sites), held))
+
+
+def unit_sites(task: ReconTask) -> np.ndarray:
+    """MinMax the task's site grid to [0, 1] per axis (a constant axis maps to 0).
+
+    Args:
+        task: The task.
+
+    Returns:
+        Scaled coordinates, shape [S, D].
+    """
+    return to_unit(task, task.X_sites)                                # [S, D]
+
+
+def to_unit(task: ReconTask, X_raw: np.ndarray) -> np.ndarray:
+    """Map raw coordinates onto the task's [0, 1] design space (the MinMax of :func:`unit_sites`).
+
+    The per-axis bounds are those of the task's full site grid, so a point between two sites (a dense plotting grid)
+    is mapped exactly like the sites themselves; a constant axis maps to 0.
+
+    Args:
+        task: The task (its ``X_sites`` fix the bounds).
+        X_raw: Raw coordinates, shape [N, D].
+
+    Returns:
+        Scaled coordinates, shape [N, D].
+
+    Raises:
+        ValueError: If ``X_raw`` does not have the task's D columns.
+    """
+    X = np.asarray(X_raw, dtype=np.float64)                           # [N, D]
+    sites = np.asarray(task.X_sites, dtype=np.float64)                # [S, D]
+    if X.ndim != 2 or X.shape[1] != sites.shape[1]:
+        raise ValueError(f"{task.task_id}: coordinates must be [N, {sites.shape[1]}], got {X.shape}.")
+    lo, hi = sites.min(axis=0), sites.max(axis=0)                     # [D], [D]
+    span = np.where(hi > lo, hi - lo, 1.0)                            # [D]
+    return (X - lo) / span                                            # [N, D]
+
+
+def init_rng(task: ReconTask, rep: int, base_seed: int) -> np.random.Generator:
+    """Generator of a task's initial design, shared by every active design of one rep (common random numbers).
+
+    Args:
+        task: The task.
+        rep: Repetition index.
+        base_seed: Experiment base seed.
+
+    Returns:
+        The seeded generator.
+    """
+    return rng_for(task.task_id, "init", rep, base_seed=base_seed)
+
+
+# ---------------------------------------------------------------------------
+# Trial serving (requery semantics)
+# ---------------------------------------------------------------------------
+class TrialServer:
+    """Serves recorded trials to a design under the ``requery`` rule (module docstring).
+
+    Args:
+        task: The task.
+        requery: ``False``: one query per site, first recorded trial. ``True``: next unused trial in delivery order.
+    """
+
+    def __init__(self, task: ReconTask, requery: bool) -> None:
+        self._trials = task.trials
+        self._requery = bool(requery)
+        self._next = np.zeros(task.n_sites, dtype=int)                # [S] next unused trial per site
+
+    def available(self, site: int) -> bool:
+        """Whether ``site`` can still be queried."""
+        if not self._requery:
+            return bool(self._next[site] == 0)
+        return bool(self._next[site] < len(self._trials[site]))
+
+    def capacity(self, sites: np.ndarray) -> int:
+        """Total queries the ``sites`` can serve from now on."""
+        if not self._requery:
+            return int(sum(self._next[s] == 0 for s in sites))
+        return int(sum(len(self._trials[s]) - self._next[s] for s in sites))
+
+    def draw(self, site: int) -> tuple[float, int]:
+        """Query ``site``.
+
+        Args:
+            site: Task site index.
+
+        Returns:
+            ``(value, trial_index)`` in raw units.
+
+        Raises:
+            RuntimeError: If the site is exhausted (a design must never select it: it is masked).
+        """
+        if not self.available(site):
+            raise RuntimeError(f"site {site} is exhausted (requery={self._requery}); it should have been masked.")
+        k = int(self._next[site])
+        self._next[site] += 1
+        return float(self._trials[site][k]), k
+
+
+@dataclass
+class QuerySequence:
+    """The queries of one design, in order.
+
+    Attributes:
+        kind: One of :data:`DESIGN_KINDS`.
+        n_init: Initial (uniform) queries at the head of the sequence; 0 for a fixed design.
+        pool_indices: Positions in ``TaskSplit.pool``.
+        site_indices: Task site indices.
+        trial_indices: Which recorded trial of the site each query returned.
+        values: Observed raw values.
+        acq_params: Resolved acquisition parameters per acquisition step (active designs).
+        step_times_s: Wall clock per acquisition step (design-surrogate fit + scoring).
+    """
+
+    kind: str
+    n_init: int = 0
+    pool_indices: list[int] = field(default_factory=list)
+    site_indices: list[int] = field(default_factory=list)
+    trial_indices: list[int] = field(default_factory=list)
+    values: list[float] = field(default_factory=list)
+    acq_params: list[dict[str, float]] = field(default_factory=list)
+    step_times_s: list[float] = field(default_factory=list)
+
+    def __len__(self) -> int:
+        return len(self.site_indices)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Plain-dict form, for the cell cache."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "QuerySequence":
+        """Inverse of :meth:`to_dict`."""
+        return cls(**dict(data))
+
+    def eval_steps(self) -> list[int]:
+        """Prefix lengths a reconstructor is scored at: ``n_init .. len`` (active), the full size only (fixed)."""
+        if self.kind == "fixed":
+            return [len(self)]
+        return list(range(max(self.n_init, 1), len(self) + 1))
+
+
+# ---------------------------------------------------------------------------
+# Baseline reconstructor
+# ---------------------------------------------------------------------------
+class ObservedMeanReconstructor:
+    """No-model baseline: predicts the mean of the observed values everywhere, SD = their SD."""
+
+    key: str = "observed_mean"
+    supports_joint: bool = False
+
+    def __init__(self) -> None:
+        self._mean: float | None = None
+        self._std: float = 0.0
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> None:
+        """Store the mean and SD of ``y`` [n]."""
+        y = np.asarray(y, dtype=np.float64)                           # [n]
+        self._mean, self._std = float(np.mean(y)), float(np.std(y))
+
+    def predict_marginals(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Constant ``(mean, std)``, each shape [N]."""
+        if self._mean is None:
+            raise RuntimeError("ObservedMeanReconstructor.predict_marginals called before fit.")
+        n = np.asarray(X).shape[0]
+        return np.full(n, self._mean), np.full(n, self._std)
+
+
+#: Reconstructors outside the model registry: ``key -> (version string, factory)``.
+BASELINE_RECONSTRUCTORS: dict[str, tuple[str, Callable[[], Any]]] = {
+    "observed_mean": ("mean and SD of the observed values", ObservedMeanReconstructor),
+}
+
+
+# ---------------------------------------------------------------------------
+# Fixed (P1) rules
+# ---------------------------------------------------------------------------
+def structured_sites(task: ReconTask, fixed_axis: str, levels: Sequence[int], k_other: int) -> np.ndarray:
+    """P1 ``structured`` rule: chosen levels of one axis x evenly spaced levels of every other axis.
+
+    Levels are indices into the sorted distinct values of an axis over the task's grid. ``levels`` picks the fixed
+    axis's levels (e.g. ``[2, 4]`` = the 3rd and 5th of 7 currents). Every other axis keeps ``k_other`` levels at
+    ``round(linspace(0, n - 1, k_other))`` (all of them when ``k_other >= n``). Order: the fixed axis's levels as listed,
+    then the other axes ascending. A combination absent from the grid is skipped.
+
+    Args:
+        task: The task.
+        fixed_axis: Axis whose levels are fixed.
+        levels: Level indices on ``fixed_axis``.
+        k_other: Levels kept on every other axis.
+
+    Returns:
+        Task site indices in declared order, shape [n].
+
+    Raises:
+        ValueError: On an unknown axis, an out-of-range level, ``k_other < 1`` or an empty selection.
+    """
+    if fixed_axis not in task.axes:
+        raise ValueError(f"{task.task_id}: fixed_axis {fixed_axis!r} not in {task.axes}.")
+    if int(k_other) < 1:
+        raise ValueError(f"k_other must be >= 1, got {k_other!r}.")
+    X = np.asarray(task.X_sites, dtype=np.float64)                    # [S, D]
+    per_axis: list[np.ndarray] = []
+    for j, name in enumerate(task.axes):
+        u = np.unique(X[:, j])                                        # [n_j]
+        if name == fixed_axis:
+            idx = [int(i) for i in levels]
+            if not idx or min(idx) < 0 or max(idx) >= u.size:
+                raise ValueError(f"{task.task_id}: levels {list(levels)} out of range for {u.size} {name} levels.")
+            per_axis.append(u[idx])
+        else:
+            k = min(int(k_other), u.size)
+            per_axis.append(u[np.unique(np.round(np.linspace(0, u.size - 1, k)).astype(int))])
+    lookup = {tuple(row): i for i, row in enumerate(X)}
+    chosen = [lookup[c] for c in itertools.product(*per_axis) if c in lookup]
+    if not chosen:
+        raise ValueError(f"{task.task_id}: the structured rule selects no site.")
+    fixed_pos = task.axes.index(fixed_axis)
+    rank = {v: r for r, v in enumerate(per_axis[fixed_pos])}
+    chosen.sort(key=lambda i: (rank[X[i, fixed_pos]], *(X[i, j] for j in range(X.shape[1]) if j != fixed_pos)))
+    return np.asarray(chosen, dtype=int)
+
+
+#: Registered fixed-design rules: ``name -> fn(task, **rule_params) -> site indices``.
+FIXED_RULES: dict[str, Callable[..., np.ndarray]] = {"structured": structured_sites}
+
+
+def fixed_rule_sites(task: ReconTask, rule: Mapping[str, Any]) -> np.ndarray:
+    """Apply a fixed rule block ``{name: <rule>, **params}``.
+
+    Args:
+        task: The task.
+        rule: The rule block from the config.
+
+    Returns:
+        Task site indices in declared order.
+
+    Raises:
+        KeyError: If the rule name is unknown.
+    """
+    params = dict(rule)
+    name = params.pop("name")
+    if name not in FIXED_RULES:
+        raise KeyError(f"Unknown fixed rule {name!r}; registered: {sorted(FIXED_RULES)}.")
+    return FIXED_RULES[name](task, **params)
+
+
+# ---------------------------------------------------------------------------
+# Designs
+# ---------------------------------------------------------------------------
+def run_active_design(
+    task: ReconTask,
+    split: TaskSplit,
+    surrogate: Any | None,
+    spec: AcquisitionSpec,
+    params: AcqParams,
+    *,
+    budget: int,
+    n_init: int,
+    requery: bool,
+    online_y: str,
+    rng_init: np.random.Generator,
+    rng_acq: np.random.Generator,
+) -> QuerySequence:
+    """Run one sequential (P2) design over the task's pool.
+
+    Args:
+        task: The task.
+        split: Its held-out split; only ``split.pool`` is ever queried.
+        surrogate: Design surrogate (adapter), or ``None`` for an acquisition that does not consult one.
+        spec: Acquisition registry entry.
+        params: Its parameters.
+        budget: Total queries including ``n_init``.
+        n_init: Uniform initial queries (without replacement).
+        requery: Trial-serving rule.
+        online_y: y scaler mode (:data:`~pfns4neurostim.data.preprocessing.RECON_Y_MODES`) of the design surrogate's fits.
+        rng_init: Generator of the initial design (:func:`init_rng`).
+        rng_acq: Generator of the acquisition and its tie-breaks.
+
+    Returns:
+        The query sequence.
+
+    Raises:
+        ValueError: If the budget does not fit the pool or ``n_init`` is out of range, or a surrogate is missing.
+        NotImplementedError: If the acquisition needs a capability the surrogate lacks.
+    """
+    pool = split.pool                                                 # [P]
+    X_pool = unit_sites(task)[pool]                                   # [P, D]
+    server = TrialServer(task, requery)
+    if not 1 <= n_init < budget:
+        raise ValueError(f"need 1 <= n_init < budget, got n_init={n_init}, budget={budget}.")
+    if n_init > pool.size:
+        raise ValueError(f"{task.task_id}: n_init {n_init} exceeds the pool ({pool.size} sites).")
+    if budget > server.capacity(pool):
+        raise ValueError(f"{task.task_id}: budget {budget} exceeds the {server.capacity(pool)} queries the pool can "
+                         f"serve (requery={requery}); pool fractions stay < 100 %.")
+    if spec.needs_surrogate and surrogate is None:
+        raise ValueError(f"acquisition {spec.name!r} needs a design surrogate.")
+    if spec.needs_joint and not getattr(surrogate, "supports_joint", False):
+        raise NotImplementedError(f"acquisition {spec.name!r} needs a joint posterior.")
+    if spec.needs_native_policy:
+        raise NotImplementedError("native-policy acquisitions are not supported by the reconstruction designs.")
+
+    seq = QuerySequence(kind="active", n_init=int(n_init))
+
+    def observe(p: int) -> None:
+        site = int(pool[p])
+        value, trial = server.draw(site)
+        seq.pool_indices.append(int(p))
+        seq.site_indices.append(site)
+        seq.trial_indices.append(trial)
+        seq.values.append(value)
+
+    for p in rng_init.choice(pool.size, size=n_init, replace=False):
+        observe(int(p))
+
+    scaler = make_recon_y_scaler(online_y)
+    n_steps = budget - n_init
+    for step in range(n_steps):
+        t0 = time.perf_counter()
+        y_obs = np.asarray(seq.values, dtype=np.float64)              # [t]
+        y_fit = y_obs
+        if spec.needs_surrogate:
+            y_fit = scaler.fit(y_obs).transform(y_obs) if scaler.active else y_obs
+            surrogate.fit(X_pool[np.asarray(seq.pool_indices, dtype=int)], y_fit)
+        available = np.array([server.available(int(s)) for s in pool])                    # [P] bool
+        state = BOState(observed_indices=tuple(seq.pool_indices), observed_values=tuple(seq.values), step=step,
+                        n_steps=n_steps, n_dims=X_pool.shape[1], fit_values=tuple(float(v) for v in y_fit))
+
+        def masked(*args: Any) -> np.ndarray:
+            values = np.asarray(spec.score_fn(*args), dtype=np.float64)                    # [P]
+            return np.where(available, values, -np.inf)
+
+        result = acquire(masked, surrogate, X_pool, state, rng_acq, params)
+        observe(result.index)
+        seq.acq_params.append(dict(result.params))
+        seq.step_times_s.append(time.perf_counter() - t0)
+    return seq
+
+
+def run_fixed_design(task: ReconTask, split: TaskSplit, rule: Mapping[str, Any], requery: bool) -> QuerySequence:
+    """Run one fixed (P1) design: query the rule's sites once each, in declared order.
+
+    Args:
+        task: The task.
+        split: Its held-out split.
+        rule: The rule block (:func:`fixed_rule_sites`).
+        requery: Trial-serving rule (each chosen site is queried once, so it returns the site's first trial).
+
+    Returns:
+        The query sequence (``kind='fixed'``, ``n_init=0``).
+
+    Raises:
+        ValueError: If a rule site is held out (the split must protect every configured rule's sites).
+    """
+    sites = fixed_rule_sites(task, rule)
+    position = {int(s): i for i, s in enumerate(split.pool)}
+    held = [int(s) for s in sites if int(s) not in position]
+    if held:
+        raise ValueError(f"{task.task_id}: fixed rule {dict(rule)} uses held-out sites {held}; build the split with "
+                         "this rule's sites protected.")
+    server = TrialServer(task, requery)
+    seq = QuerySequence(kind="fixed", n_init=0)
+    for s in sites:
+        value, trial = server.draw(int(s))
+        seq.pool_indices.append(position[int(s)])
+        seq.site_indices.append(int(s))
+        seq.trial_indices.append(trial)
+        seq.values.append(value)
+    return seq
+
+
+# ---------------------------------------------------------------------------
+# Readouts and reconstruction
+# ---------------------------------------------------------------------------
+def _rmse_norm(y: np.ndarray, mean: np.ndarray, std: np.ndarray, scale: float, min_sites: int) -> float:
+    """RMSE over the sites divided by the task's target range; NaN on an empty set."""
+    if y.size == 0:
+        return float("nan")
+    return float(np.sqrt(np.mean((mean - y) ** 2)) / scale)
+
+
+def _r2(y: np.ndarray, mean: np.ndarray, std: np.ndarray, scale: float, min_sites: int) -> float:
+    """R^2 over the sites; NaN below two sites or on a constant truth."""
+    if y.size < 2:
+        return float("nan")
+    return r2_score(y, mean)
+
+
+def _sigma_spearman(y: np.ndarray, mean: np.ndarray, std: np.ndarray, scale: float, min_sites: int) -> float:
+    """Spearman of predictive SD vs |error|; NaN below ``min_sites`` or when either is constant."""
+    err = np.abs(mean - y)                                            # [M]
+    if y.size < max(int(min_sites), 2) or np.ptp(std) == 0.0 or np.ptp(err) == 0.0:
+        return float("nan")
+    return float(stats.spearmanr(std, err).statistic)
+
+
+#: Readout menu: ``name -> fn(y_true [M], mean [M], std [M], target_range, min_sites) -> float``.
+READOUTS: dict[str, Callable[[np.ndarray, np.ndarray, np.ndarray, float, int], float]] = {
+    "rmse_norm": _rmse_norm,
+    "r2": _r2,
+    "sigma_spearman": _sigma_spearman,
+}
+
+
+#: Prefix of the per-prefix fit-diagnostic columns ``reconstruct`` copies from a surrogate's ``fit_diagnostics()``.
+DIAGNOSTIC_PREFIX: str = "diag_"
+
+
+def fit_prefix(task: ReconTask, seq: QuerySequence, t: int, surrogate: Any, online_y: str
+               ) -> OnlineYScaler | LogYScaler:
+    """Fit a reconstructor on the first ``t`` queries of a sequence (the causal refit of :func:`reconstruct`).
+
+    X is the task's MinMax (:func:`unit_sites`); y is transformed by an :class:`OnlineYScaler` refitted on those ``t``
+    values only. The surrogate is fitted in place (its ``fit_diagnostics()`` then describe this fit).
+
+    Args:
+        task: The task.
+        seq: The design's query sequence.
+        t: Prefix length, ``1 <= t <= len(seq)``.
+        surrogate: Reconstructor exposing ``fit``.
+        online_y: y scaler mode (:data:`~pfns4neurostim.data.preprocessing.RECON_Y_MODES`).
+
+    Returns:
+        The fitted scaler (pass it to :func:`predict_raw`).
+
+    Raises:
+        ValueError: If ``t`` is out of range.
+    """
+    if not 1 <= int(t) <= len(seq):
+        raise ValueError(f"{task.task_id}: prefix length {t} outside [1, {len(seq)}].")
+    sites = np.asarray(seq.site_indices[: int(t)], dtype=int)         # [t]
+    y = np.asarray(seq.values[: int(t)], dtype=np.float64)            # [t]
+    scaler = make_recon_y_scaler(online_y)
+    y_fit = scaler.fit(y).transform(y) if scaler.active else y        # [t]
+    surrogate.fit(unit_sites(task)[sites], y_fit)
+    return scaler
+
+
+def predict_raw(task: ReconTask, surrogate: Any, scaler: OnlineYScaler | LogYScaler, X_eval: np.ndarray, t: int
+                ) -> tuple[np.ndarray, np.ndarray]:
+    """Predictive marginals of a fitted reconstructor, mapped back to raw units.
+
+    Args:
+        task: The task (for the error message).
+        surrogate: Reconstructor fitted by :func:`fit_prefix`.
+        scaler: The scaler :func:`fit_prefix` returned.
+        X_eval: Coordinates in the task's unit space (:func:`unit_sites` / :func:`to_unit`), shape [N, D].
+        t: Prefix length of the fit (for the error message).
+
+    Returns:
+        ``(mean, std)`` in raw units, each shape [N].
+
+    Raises:
+        RuntimeError: On a non-finite prediction.
+    """
+    mean, std = marginals(surrogate, np.asarray(X_eval, dtype=np.float64))     # [N], [N]
+    if scaler.active:
+        mean, std = scaler.inverse_marginals(mean, std)          # log modes: log-normal back-mapping
+    mean, std = np.asarray(mean, dtype=np.float64), np.asarray(std, dtype=np.float64)
+    if not (np.isfinite(mean).all() and np.isfinite(std).all()):
+        raise RuntimeError(f"{task.task_id}: non-finite reconstruction at n_queries={t}.")
+    return mean, std
+
+
+def predict_prefix(task: ReconTask, seq: QuerySequence, t: int, surrogate: Any, online_y: str, X_eval: np.ndarray
+                   ) -> tuple[np.ndarray, np.ndarray]:
+    """Refit on the first ``t`` queries and predict ``X_eval`` in raw units: the one path every score and figure uses.
+
+    Args:
+        task: The task.
+        seq: The design's query sequence.
+        t: Prefix length.
+        surrogate: Reconstructor exposing ``fit`` and ``predict_marginals``.
+        online_y: y scaler mode (:data:`~pfns4neurostim.data.preprocessing.RECON_Y_MODES`).
+        X_eval: Coordinates in the task's unit space, shape [N, D].
+
+    Returns:
+        ``(mean, std)`` in raw units, each shape [N].
+    """
+    scaler = fit_prefix(task, seq, t, surrogate, online_y)
+    return predict_raw(task, surrogate, scaler, X_eval, t)
+
+
+def reconstruct(
+    task: ReconTask,
+    split: TaskSplit,
+    seq: QuerySequence,
+    surrogate: Any,
+    *,
+    online_y: str,
+    readouts: Sequence[str],
+    min_sites: int,
+) -> list[dict[str, Any]]:
+    """Refit a reconstructor on every scored prefix of a design's sequence and score it.
+
+    The surrogate is refitted from scratch on the first t observations (scaler refitted on those t values only) at
+    every prefix in :meth:`QuerySequence.eval_steps`, so the prediction at t is a function of the first t queries alone.
+
+    Args:
+        task: The task.
+        split: Its held-out split.
+        seq: The design's query sequence.
+        surrogate: Reconstructor (adapter or baseline) exposing ``fit`` and ``predict_marginals``.
+        online_y: y scaler mode (:data:`~pfns4neurostim.data.preprocessing.RECON_Y_MODES`).
+        readouts: Names in :data:`READOUTS`.
+        min_sites: Minimum sites of ``sigma_spearman``.
+
+    Returns:
+        One dict per prefix: ``n_queries``, ``n_unqueried``, ``fit_time_s``, ``<readout>_<set>`` for every readout
+        and every set of :data:`SITE_SETS`, and ``diag_<key>`` for every key of the surrogate's ``fit_diagnostics()``
+        when it has one (e.g. ``diag_boltzmann_fallback``).
+
+    Raises:
+        KeyError: On an unknown readout.
+        ValueError: If the task's targets are constant (no range to normalise by).
+        RuntimeError: On a non-finite prediction.
+    """
+    unknown = [r for r in readouts if r not in READOUTS]
+    if unknown:
+        raise KeyError(f"Unknown readout(s) {unknown}; registered: {sorted(READOUTS)}.")
+    targets = task.targets()                                          # [S]
+    scale = float(np.ptp(targets))
+    if scale <= 0.0:
+        raise ValueError(f"{task.task_id}: constant targets, no range to normalise the error by.")
+    X_unit = unit_sites(task)                                         # [S, D]
+    sites = np.asarray(seq.site_indices, dtype=int)                   # [T]
+    rows: list[dict[str, Any]] = []
+    for t in seq.eval_steps():
+        t0 = time.perf_counter()
+        eval_sites, parts = eval_batch(split, sites[:t])               # [S]
+        mean, std = predict_prefix(task, seq, t, surrogate, online_y, X_unit[eval_sites])   # [S], [S]
+        n_unq = parts["unqueried"].stop - parts["unqueried"].start
+        row: dict[str, Any] = {"n_queries": int(t), "n_unqueried": int(n_unq)}
+        for set_name, sl in parts.items():
+            y_true = targets[eval_sites[sl]]
+            for name in readouts:
+                row[f"{name}_{set_name}"] = READOUTS[name](y_true, mean[sl], std[sl], scale, int(min_sites))
+        row["fit_time_s"] = time.perf_counter() - t0
+        diagnostics = getattr(surrogate, "fit_diagnostics", None)
+        if callable(diagnostics):                                     # e.g. the Boltzmann fallback flag, GP hyperparameters
+            row.update({f"{DIAGNOSTIC_PREFIX}{k}": float(v) for k, v in diagnostics().items()})
+        rows.append(row)
+    return rows
+
+
+def normalised_auc(steps: Sequence[float], errors: Sequence[float]) -> float:
+    """Primary endpoint: area under an error-vs-queries curve divided by its span (trapezoid rule).
+
+    A constant curve at c gives c; a single point gives its value.
+
+    Args:
+        steps: Query counts, strictly increasing, shape [n].
+        errors: Error at each count, finite, shape [n].
+
+    Returns:
+        The span-normalised area.
+
+    Raises:
+        ValueError: On empty input, mismatched lengths, non-increasing steps or a non-finite error.
+    """
+    s = np.asarray(steps, dtype=np.float64)                           # [n]
+    e = np.asarray(errors, dtype=np.float64)                          # [n]
+    if s.size == 0 or s.shape != e.shape:
+        raise ValueError(f"normalised_auc: need equal non-empty steps / errors, got {s.shape} and {e.shape}.")
+    if not np.isfinite(e).all():
+        raise ValueError(f"normalised_auc: {int((~np.isfinite(e)).sum())} non-finite error(s).")
+    if s.size == 1:
+        return float(e[0])
+    if np.any(np.diff(s) <= 0):
+        raise ValueError("normalised_auc: steps must be strictly increasing.")
+    area = float(np.sum(0.5 * (e[1:] + e[:-1]) * np.diff(s)))
+    return area / float(s[-1] - s[0])

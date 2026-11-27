@@ -1,0 +1,540 @@
+"""BED reconstruction run: (design, reconstructor) cells on the ReconTasks of one dataset (Hyp D, task plan Step 10).
+
+::
+
+    python -m pfns4neurostim bed_reconstruction --config configs/experiment/bed_reconstruction_sparc9_cervical.yaml
+    python -m pfns4neurostim bed_reconstruction --config configs/experiment/bed_reconstruction_sparc9_cervical.yaml --set tasks.select.channel=[EMG] budget=8
+    python -m pfns4neurostim bed_reconstruction --config configs/experiment/bed_reconstruction_sparc9_cervical.yaml --replot
+
+The tasks come from a builder of :data:`TASK_BUILDERS` (``builder(data_root: str, **args) -> list[ReconTask]``, imported
+lazily, so one dataset's broken import never breaks another's run). Every design and reconstruction rule lives in
+:mod:`pfns4neurostim.evaluation.reconstruction`; this module composes the config, enumerates and caches cells, and
+writes the tables.
+
+**Cells.** A *design cell* (task, design, design model, rep) stores its query sequence; a *reconstruction cell* (design
+cell, reconstructor) stores the per-step readouts. Both are cached through
+:class:`~pfns4neurostim.evaluation.cache.CellStore` under ``<cells_root>/<dataset>/bed_design/`` and
+``.../bed_reconstruction/``, so a design (EIG / IMSE are the expensive ones) is computed once and replayed by every
+reconstructor. A fixed design does not depend on the rep, so it has one cell per task. ``cross: true`` crosses every
+design with every reconstructor; ``false`` keeps each surrogate-driven design with its own model only (model-free and
+fixed designs still go to every reconstructor).
+
+Writes ``<output_root>/<dataset>/<tag>/``: ``config.yaml`` (resolved, with model versions), ``tables/steps.csv`` (one
+row per cell and scored prefix), ``tables/cells.csv`` (one row per cell: the AUC endpoint, final readouts, timings),
+``tables/sequences.csv`` (every query of every design), ``tables/held_out.csv`` and ``figures/`` (SVG): the error
+curves, and the per-task reconstruction illustrations selected by ``figures.illustration``
+(``figures/reconstruction_illustration/``, :mod:`pfns4neurostim.experiments.bed_reconstruction_figures`).
+``--replot`` rebuilds the figures from ``tables/`` and the run's ``config.yaml``; the illustrations refit the
+reconstructors on stored sequence prefixes (cheap, CPU), with the illustration selection of the config given on the
+command line.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib
+import os
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from ..acquisition.registry import build_acquisition
+from ..config import _load_group, apply_overrides
+from ..data.bed_tasks import ReconTask
+from ..data.preprocessing import RECON_Y_MODES
+from ..evaluation import reconstruction as rc
+from ..evaluation.cache import CellStore, cell_key
+from ..models.registry import MODEL_REGISTRY, build_surrogate, model_version
+from ..seeding import rng_for, set_seed
+
+__all__ = ["TASK_BUILDERS", "BedReconstructionConfig", "DesignCell", "load_bed_reconstruction_config", "build_tasks",
+           "select_tasks", "enumerate_cells", "run", "replot", "main"]
+
+#: Dataset -> lazily imported task builder ``"module:function"``; the builder signature is
+#: ``builder(data_root: str, **args) -> list[ReconTask]`` with ``args`` = the config's ``tasks.args``.
+TASK_BUILDERS: dict[str, str] = {
+    "sparc9": "pfns4neurostim.data.bed_tasks_sparc9:build_sparc9_tasks",
+    "ninds_tms": "pfns4neurostim.data.bed_tasks_ninds:build_ninds_from_screening",
+    "hbmep_rat": "pfns4neurostim.data.bed_tasks_hbmep:build_hbmep_from_screening",
+}
+_DESIGN_EXPERIMENT: str = "bed_design"
+_RECON_EXPERIMENT: str = "bed_reconstruction"
+_KEYS: dict[str, set[str]] = {
+    "": {"experiment", "tasks", "data_root", "output_root", "cells_root", "tag", "seed", "device", "n_reps",
+         "held_out", "requery", "online_y_scaler", "budget", "n_init", "model_params", "reconstructors", "designs",
+         "run_designs", "cross", "readouts", "figures"},
+    "tasks": {"builder", "args", "select", "max_tasks"},
+    "held_out": {"fraction"},
+    "readouts": {"names", "min_sites"},
+    "figures": {"formats", "readout", "curves_exclude", "illustration"},
+}
+_DESIGN_KEYS: dict[str, set[str]] = {
+    "active": {"name", "kind", "acquisition", "params", "models"},
+    "fixed": {"name", "kind", "rule"},
+}
+_TABLES: tuple[str, ...] = ("steps", "cells", "sequences", "held_out")
+
+
+@dataclass(frozen=True)
+class BedReconstructionConfig:
+    """Resolved reconstruction config (every value from the YAML or ``--set``)."""
+
+    raw: dict[str, Any]
+
+    @property
+    def dataset(self) -> str:
+        return str(self.raw["tasks"]["builder"])
+
+    @property
+    def run_dir(self) -> str:
+        return os.path.join(str(self.raw["output_root"]), self.dataset, str(self.raw["tag"]))
+
+    @property
+    def seed(self) -> int:
+        return int(self.raw["seed"])
+
+    def designs(self) -> list[dict[str, Any]]:
+        """Designs computed this run (``run_designs``, or all when null), in config order."""
+        chosen = self.raw["run_designs"]
+        return [d for d in self.raw["designs"] if chosen is None or d["name"] in chosen]
+
+    def fixed_rules(self) -> list[dict[str, Any]]:
+        """Every configured fixed rule (also of designs not run: the held-out split protects them all)."""
+        return [dict(d["rule"]) for d in self.raw["designs"] if d["kind"] == "fixed"]
+
+
+def _check_scopes(raw: dict[str, Any], path: str) -> None:
+    """Raise on an unknown or missing key in any fixed scope."""
+    for scope, allowed in _KEYS.items():
+        node: Any = raw
+        for part in [p for p in scope.split(".") if p]:
+            node = node.get(part, {}) if isinstance(node, dict) else {}
+        if not isinstance(node, dict):
+            raise ValueError(f"{path}: {scope!r} must be a mapping.")
+        unknown, missing = set(node) - allowed, allowed - set(node)
+        if unknown:
+            raise ValueError(f"{path}: unknown key(s) {sorted(unknown)} under {scope or 'top level'!r}.")
+        if missing:
+            raise ValueError(f"{path}: missing key(s) {sorted(missing)} under {scope or 'top level'!r}.")
+
+
+def _acquisition_block(design: dict[str, Any]) -> dict[str, Any]:
+    """The design's acquisition block: the ``configs/acquisition/<name>.yaml`` group with ``params`` merged over it."""
+    group = _load_group("acquisition", str(design["acquisition"]))
+    params = {**dict(group.get("params") or {}), **dict(design["params"] or {})}
+    return {"type": group["type"], "params": params, "schedules": dict(group.get("schedules") or {})}
+
+
+def _is_known_reconstructor(key: str) -> bool:
+    return key in MODEL_REGISTRY or key in rc.BASELINE_RECONSTRUCTORS
+
+
+def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = None) -> BedReconstructionConfig:
+    """Load, override and validate a reconstruction config.
+
+    Args:
+        path: YAML path.
+        overrides: Dotted ``key=value`` overrides (never invent keys).
+
+    Returns:
+        The resolved config.
+
+    Raises:
+        ValueError: On a missing / unknown key, an unknown builder, model, reconstructor, acquisition or readout, a
+            malformed design, or an out-of-range setting.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        raw = yaml.safe_load(handle) or {}
+    if overrides:
+        raw = apply_overrides(raw, list(overrides))
+    _check_scopes(raw, path)
+    if raw["experiment"] != "bed_reconstruction":
+        raise ValueError(f"{path}: experiment must be 'bed_reconstruction', got {raw['experiment']!r}.")
+    if raw["tasks"]["builder"] not in TASK_BUILDERS:
+        raise ValueError(f"{path}: unknown task builder {raw['tasks']['builder']!r}; registered {sorted(TASK_BUILDERS)}.")
+    if not isinstance(raw["tasks"]["select"], dict):
+        raise ValueError(f"{path}: tasks.select must be a mapping meta key -> list of values or null.")
+    if raw["online_y_scaler"] not in RECON_Y_MODES:
+        raise ValueError(f"{path}: online_y_scaler must be one of {list(RECON_Y_MODES)}.")
+    if not isinstance(raw["requery"], bool) or not isinstance(raw["cross"], bool):
+        raise ValueError(f"{path}: requery and cross must be booleans.")
+    if not 1 <= int(raw["n_init"]) < int(raw["budget"]) or int(raw["n_reps"]) < 1:
+        raise ValueError(f"{path}: need 1 <= n_init < budget and n_reps >= 1.")
+    if not raw["reconstructors"] or not all(_is_known_reconstructor(r) for r in raw["reconstructors"]):
+        raise ValueError(f"{path}: reconstructors {raw['reconstructors']} must be registry models or baselines "
+                         f"{sorted(rc.BASELINE_RECONSTRUCTORS)}.")
+    unknown_readouts = [r for r in raw["readouts"]["names"] if r not in rc.READOUTS]
+    if unknown_readouts or "rmse_norm" not in raw["readouts"]["names"]:
+        raise ValueError(f"{path}: readouts.names must hold 'rmse_norm' and only {sorted(rc.READOUTS)}.")
+    names = [d.get("name") for d in raw["designs"]]
+    if len(set(names)) != len(names):
+        raise ValueError(f"{path}: design names must be unique, got {names}.")
+    used_models: set[str] = {r for r in raw["reconstructors"] if r in MODEL_REGISTRY}
+    for d in raw["designs"]:
+        kind = d.get("kind")
+        if kind not in _DESIGN_KEYS or set(d) != _DESIGN_KEYS[kind]:
+            raise ValueError(f"{path}: design {d.get('name')!r} needs exactly the keys of its kind "
+                             f"({ {k: sorted(v) for k, v in _DESIGN_KEYS.items()} }), got {sorted(d)}.")
+        if kind == "fixed":
+            if d["rule"].get("name") not in rc.FIXED_RULES:
+                raise ValueError(f"{path}: design {d['name']!r}: unknown fixed rule; registered {sorted(rc.FIXED_RULES)}.")
+            continue
+        block = _acquisition_block(d)
+        spec, _ = build_acquisition(block["type"], block["params"], block["schedules"])
+        models = d["models"] or []
+        if spec.needs_surrogate and not models:
+            raise ValueError(f"{path}: design {d['name']!r} ({spec.name}) needs at least one design model.")
+        if not spec.needs_surrogate and models:
+            raise ValueError(f"{path}: design {d['name']!r} ({spec.name}) consults no surrogate; set models: null.")
+        unknown = [m for m in models if m not in MODEL_REGISTRY]
+        if unknown:
+            raise ValueError(f"{path}: design {d['name']!r}: unknown model(s) {unknown}.")
+        used_models |= set(models)
+    if raw["run_designs"] is not None and not set(raw["run_designs"]) <= set(names):
+        raise ValueError(f"{path}: run_designs {raw['run_designs']} not a subset of the designs {names}.")
+    extra = set(raw["model_params"] or {}) - used_models
+    if extra:
+        raise ValueError(f"{path}: model_params for model(s) {sorted(extra)} that no design or reconstructor uses.")
+    for m in used_models:
+        _load_group("model", m)                                     # every used model has a config group
+    from .bed_reconstruction_figures import validate_illustration  # noqa: PLC0415 - figures module on demand
+
+    validate_illustration(raw["figures"]["illustration"], raw["designs"], raw["reconstructors"], path)
+    if raw["figures"]["readout"] not in [f"{n}_{s}" for n in raw["readouts"]["names"] for s in rc.SITE_SETS]:
+        raise ValueError(f"{path}: figures.readout must be a computed '<readout>_<set>' column.")
+    excluded = list(raw["figures"]["curves_exclude"] or [])
+    if not set(excluded) <= set(raw["reconstructors"]) or set(raw["reconstructors"]) <= set(excluded):
+        raise ValueError(f"{path}: figures.curves_exclude must list configured reconstructors and leave at least one.")
+    return BedReconstructionConfig(copy.deepcopy(raw))
+
+
+# ---------------------------------------------------------------------------
+# Tasks
+# ---------------------------------------------------------------------------
+def _builder(name: str) -> Callable[..., list[ReconTask]]:
+    """Import a registered task builder."""
+    module, function = TASK_BUILDERS[name].split(":")
+    return getattr(importlib.import_module(module), function)
+
+
+def build_tasks(cfg: BedReconstructionConfig) -> list[ReconTask]:
+    """Build every task of the configured dataset, then apply ``tasks.select`` and ``tasks.max_tasks``."""
+    tasks = _builder(cfg.dataset)(str(cfg.raw["data_root"]), **dict(cfg.raw["tasks"]["args"] or {}))
+    return select_tasks(tasks, cfg.raw["tasks"]["select"], cfg.raw["tasks"]["max_tasks"])
+
+
+def select_tasks(tasks: Sequence[ReconTask], select: dict[str, Any], max_tasks: int | None) -> list[ReconTask]:
+    """Keep the tasks whose ``meta`` matches every non-null entry of ``select``, then the first ``max_tasks``.
+
+    Args:
+        tasks: Built tasks (the builder's order).
+        select: ``meta key -> list of accepted values`` (compared as strings) or null.
+        max_tasks: Cap in task order (a declared slice, not a choice by response), or ``None``.
+
+    Returns:
+        The selected tasks.
+
+    Raises:
+        ValueError: If a select key is absent from a task's meta, or the selection is empty.
+    """
+    out = list(tasks)
+    for key, accepted in select.items():
+        if accepted is None:
+            continue
+        missing = [t.task_id for t in out if key not in t.meta]
+        if missing:
+            raise ValueError(f"tasks.select.{key}: not a meta key of {missing[:3]}; meta keys: {sorted(out[0].meta)}.")
+        allowed = {str(v) for v in (accepted if isinstance(accepted, list) else [accepted])}
+        out = [t for t in out if t.meta[key] in allowed]
+    if max_tasks is not None:
+        out = out[: int(max_tasks)]
+    if not out:
+        raise ValueError(f"tasks.select {select} (max_tasks {max_tasks}) leaves no task.")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Cells
+# ---------------------------------------------------------------------------
+def _model_params(cfg: BedReconstructionConfig, model: str) -> dict[str, Any]:
+    """Constructor params of a registry model: its config group's ``params``, then ``model_params`` overrides."""
+    group = dict(_load_group("model", model).get("params") or {})
+    return {**group, **dict((cfg.raw["model_params"] or {}).get(model) or {})}
+
+
+def _build(cfg: BedReconstructionConfig, key: str) -> Any:
+    """Construct a fresh reconstructor / design surrogate (per-model ``device`` overrides the run's)."""
+    if key in rc.BASELINE_RECONSTRUCTORS:
+        return rc.BASELINE_RECONSTRUCTORS[key][1]()
+    params = _model_params(cfg, key)
+    device = params.pop("device", None) or str(cfg.raw["device"])
+    return build_surrogate(key, device=device, **params)
+
+
+def _version(key: str) -> str:
+    return rc.BASELINE_RECONSTRUCTORS[key][0] if key in rc.BASELINE_RECONSTRUCTORS else model_version(key)
+
+
+@dataclass(frozen=True)
+class DesignCell:
+    """One design to run on one task: the design block, its model (or None) and its rep (None for a fixed design)."""
+
+    design: dict[str, Any]
+    model: str | None
+    rep: int | None
+
+    @property
+    def label(self) -> str:
+        """Series label: the design name, with the design model when there is one."""
+        return self.design["name"] if self.model is None else f"{self.design['name']}:{self.model}"
+
+
+def enumerate_cells(cfg: BedReconstructionConfig) -> list[tuple[DesignCell, list[str]]]:
+    """Design cells of one task and, for each, the reconstructors that replay it (``cross`` rule)."""
+    recons = list(cfg.raw["reconstructors"])
+    out: list[tuple[DesignCell, list[str]]] = []
+    for d in cfg.designs():
+        if d["kind"] == "fixed":
+            out.append((DesignCell(d, None, None), recons))
+            continue
+        for rep in range(int(cfg.raw["n_reps"])):
+            for model in (d["models"] or [None]):
+                mine = recons if (cfg.raw["cross"] or model is None) else [r for r in recons if r == model
+                                                                          or r in rc.BASELINE_RECONSTRUCTORS]
+                out.append((DesignCell(d, model, rep), mine))
+    return out
+
+
+def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.TaskSplit, cell: DesignCell
+                     ) -> dict[str, Any]:
+    """Everything that can change a design's query sequence."""
+    d = cell.design
+    identity: dict[str, Any] = {
+        "cache_version": rc.RECONSTRUCTION_CACHE_VERSION, "experiment": _DESIGN_EXPERIMENT, "dataset": task.dataset,
+        "task_id": task.task_id, "cohort": task.meta.get("cohort"), "held_out": [int(i) for i in split.held_out],
+        "requery": bool(cfg.raw["requery"]), "design_kind": d["kind"], "design_name": d["name"],
+        "seed": cfg.seed,                   # design_name: it keys the acquisition generator
+    }
+    if d["kind"] == "fixed":
+        identity["rule"] = dict(d["rule"])
+        return identity
+    identity.update({"acquisition": _acquisition_block(d), "budget": int(cfg.raw["budget"]),
+                     "n_init": int(cfg.raw["n_init"]), "rep": int(cell.rep), "design_model": cell.model})
+    if cell.model is not None:
+        params = _model_params(cfg, cell.model)
+        identity.update({"design_model_version": model_version(cell.model),
+                         "design_model_params": {k: v for k, v in params.items() if k != "device"},
+                         "device": params.get("device") or str(cfg.raw["device"]),
+                         "online_y_scaler": cfg.raw["online_y_scaler"]})
+    return identity
+
+
+def _recon_identity(cfg: BedReconstructionConfig, design_identity: dict[str, Any], recon: str) -> dict[str, Any]:
+    """Everything that can change a reconstruction cell's readouts."""
+    identity = {**design_identity, "experiment": _RECON_EXPERIMENT, "design_key": cell_key(design_identity),
+                "reconstructor": recon, "reconstructor_version": _version(recon),
+                "recon_online_y_scaler": cfg.raw["online_y_scaler"],
+                "readouts": list(cfg.raw["readouts"]["names"]), "min_sites": int(cfg.raw["readouts"]["min_sites"])}
+    if recon in MODEL_REGISTRY:
+        params = _model_params(cfg, recon)
+        identity["reconstructor_params"] = {k: v for k, v in params.items() if k != "device"}
+        identity["recon_device"] = params.get("device") or str(cfg.raw["device"])
+    return identity
+
+
+def _run_design(cfg: BedReconstructionConfig, task: ReconTask, split: rc.TaskSplit, cell: DesignCell
+                ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute one design cell: ``(payload, trajectory)`` with the sequence in the trajectory."""
+    d = cell.design
+    if d["kind"] == "fixed":
+        seq = rc.run_fixed_design(task, split, d["rule"], bool(cfg.raw["requery"]))
+    else:
+        block = _acquisition_block(d)
+        spec, params = build_acquisition(block["type"], block["params"], block["schedules"])
+        surrogate = _build(cfg, cell.model) if cell.model is not None else None
+        seq = rc.run_active_design(
+            task, split, surrogate, spec, params, budget=int(cfg.raw["budget"]), n_init=int(cfg.raw["n_init"]),
+            requery=bool(cfg.raw["requery"]), online_y=str(cfg.raw["online_y_scaler"]),
+            rng_init=rc.init_rng(task, int(cell.rep), cfg.seed),
+            rng_acq=rng_for(task.task_id, "acq", d["name"], cell.model, cell.rep, base_seed=cfg.seed))
+    times = seq.step_times_s
+    return ({"n_queries": len(seq), "design_step_time_s": float(np.mean(times)) if times else 0.0},
+            {"sequence": seq.to_dict()})
+
+
+def _run_recon(cfg: BedReconstructionConfig, task: ReconTask, split: rc.TaskSplit, seq: rc.QuerySequence, recon: str
+               ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute one reconstruction cell: ``(payload, trajectory)``, the per-step rows in the payload."""
+    rows = rc.reconstruct(task, split, seq, _build(cfg, recon), online_y=str(cfg.raw["online_y_scaler"]),
+                          readouts=list(cfg.raw["readouts"]["names"]),
+                          min_sites=int(cfg.raw["readouts"]["min_sites"]))
+    return {"rows": rows}, {}
+
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+def _cell_columns(task: ReconTask, split: rc.TaskSplit, cell: DesignCell, recon: str, cfg: BedReconstructionConfig
+                  ) -> dict[str, Any]:
+    """Identity columns of a tidy row."""
+    d = cell.design
+    acq = None if d["kind"] == "fixed" else _acquisition_block(d)["type"]
+    return {"task_id": task.task_id, "dataset": task.dataset, **{k: v for k, v in task.meta.items()},
+            "rep": -1 if cell.rep is None else int(cell.rep), "design": d["name"], "design_kind": d["kind"],
+            "design_label": cell.label, "acq_type": acq, "design_model": cell.model,
+            "design_model_version": model_version(cell.model) if cell.model else None,
+            "reconstructor": recon, "reconstructor_version": _version(recon),
+            "online_y_scaler": cfg.raw["online_y_scaler"], "requery": bool(cfg.raw["requery"]),
+            "n_heldout": int(split.held_out.size), "n_pool": int(split.pool.size)}
+
+
+def _summary(steps: list[dict[str, Any]], kind: str, readout_cols: Sequence[str]) -> dict[str, Any]:
+    """One cell's endpoint: AUC of each held-out readout (active only; NaN for a fixed design) and final readouts."""
+    df = pd.DataFrame(steps)
+    out: dict[str, Any] = {"n_queries_final": int(df["n_queries"].iloc[-1]),
+                           "recon_fit_time_s": float(df["fit_time_s"].mean())}
+    for col in readout_cols:
+        out[f"final_{col}"] = float(df[col].iloc[-1])
+    for set_name in rc.SITE_SETS:                         # primary: auc_rmse_norm_<PRIMARY_SITE_SET> (all sites)
+        col = f"rmse_norm_{set_name}"
+        # A secondary set can be empty at some prefixes (``unqueried`` once every pool site was queried under requery):
+        # its AUC is then NaN. The primary set (every site) is never empty, so its AUC fails fast on a non-finite error.
+        defined = set_name == rc.PRIMARY_SITE_SET or bool(np.isfinite(df[col]).all()) if col in df.columns else False
+        if kind == "active" and col in df.columns and defined:
+            out[f"auc_{col}"] = rc.normalised_auc(df["n_queries"], df[col])
+        else:
+            out[f"auc_{col}"] = float("nan")              # a fixed design has no query order (module docstring)
+    fallback = f"{rc.DIAGNOSTIC_PREFIX}boltzmann_fallback"
+    if fallback in df.columns:                            # share of scored prefixes where the comparator fell back
+        out["fallback_share"] = float(df[fallback].mean())
+        out["fallback_final"] = float(df[fallback].iloc[-1])
+    return out
+
+
+def run(cfg: BedReconstructionConfig, store: CellStore | None = None) -> str:
+    """Build the tasks, compute (or harvest) every cell, write the tables and figures.
+
+    Args:
+        cfg: Resolved config.
+        store: Cell cache; default = ``cells_root`` with caching on.
+
+    Returns:
+        The run directory.
+    """
+    set_seed(cfg.seed)
+    store = store or CellStore(str(cfg.raw["cells_root"]))
+    tasks = build_tasks(cfg)
+    readout_cols = [f"{n}_{s}" for n in cfg.raw["readouts"]["names"] for s in rc.SITE_SETS]
+    steps_rows: list[dict[str, Any]] = []
+    cell_rows: list[dict[str, Any]] = []
+    seq_rows: list[dict[str, Any]] = []
+    held_rows: list[dict[str, Any]] = []
+    plan = enumerate_cells(cfg)
+    print(f"[bed_reconstruction] {len(tasks)} task(s) x {len(plan)} design cell(s)", flush=True)
+    for task in tasks:
+        protected = sorted({int(s) for r in cfg.fixed_rules() for s in rc.fixed_rule_sites(task, r)})
+        split = rc.split_task(task, float(cfg.raw["held_out"]["fraction"]), cfg.seed, protected)
+        for i in split.held_out:
+            held_rows.append({"task_id": task.task_id, "site": int(i),
+                              **{a: float(task.X_sites[i, j]) for j, a in enumerate(task.axes)}})
+        for cell, recons in plan:
+            d_id = _design_identity(cfg, task, split, cell)
+            hit = store.run(task.dataset, _DESIGN_EXPERIMENT, d_id, f"{task.task_id} {cell.label} rep={cell.rep}",
+                            lambda: _run_design(cfg, task, split, cell))
+            if hit is None:
+                continue
+            d_payload, d_traj = hit
+            seq = rc.QuerySequence.from_dict(d_traj["sequence"])
+            for q in range(len(seq)):
+                seq_rows.append({"task_id": task.task_id, "rep": -1 if cell.rep is None else cell.rep,
+                                 "design_label": cell.label, "query": q, "site": seq.site_indices[q],
+                                 "trial": seq.trial_indices[q], "value": seq.values[q], "is_init": q < seq.n_init,
+                                 **{a: float(task.X_sites[seq.site_indices[q], j]) for j, a in enumerate(task.axes)}})
+            for recon in recons:
+                r_id = _recon_identity(cfg, d_id, recon)
+                r_hit = store.run(task.dataset, _RECON_EXPERIMENT, r_id,
+                                  f"{task.task_id} {cell.label} rep={cell.rep} -> {recon}",
+                                  lambda: _run_recon(cfg, task, split, seq, recon))
+                if r_hit is None:
+                    continue
+                cols = _cell_columns(task, split, cell, recon, cfg)
+                rows = r_hit[0]["rows"]
+                steps_rows.extend({**cols, **r} for r in rows)
+                cell_rows.append({**cols, **_summary(rows, cell.design["kind"], readout_cols),
+                                  "design_step_time_s": d_payload["design_step_time_s"]})
+    tdir = os.path.join(cfg.run_dir, "tables")
+    os.makedirs(tdir, exist_ok=True)
+    for name, rows in zip(_TABLES, (steps_rows, cell_rows, seq_rows, held_rows)):
+        frame = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["task_id", "site"])   # held_out.fraction 0: header only
+        frame.to_csv(os.path.join(tdir, f"{name}.csv"), index=False)
+    resolved = copy.deepcopy(cfg.raw)
+    resolved["resolved"] = {
+        "n_tasks": len(tasks), "task_ids": [t.task_id for t in tasks],
+        "model_versions": {k: _version(k) for k in sorted({*cfg.raw["reconstructors"],
+                                                           *(m for d in cfg.designs() if d["kind"] == "active"
+                                                             for m in (d["models"] or []))})},
+        "acquisitions": {d["name"]: _acquisition_block(d) for d in cfg.designs() if d["kind"] == "active"},
+        "cells": {"hits": store.hits, "computed": store.computed, "failed": len(store.failures)},
+    }
+    with open(os.path.join(cfg.run_dir, "config.yaml"), "w", encoding="utf-8") as handle:
+        yaml.safe_dump(resolved, handle, sort_keys=False, allow_unicode=True)
+    replot(cfg.run_dir)
+    print(f"[bed_reconstruction] {store.computed} computed, {store.hits} cached, {len(store.failures)} failed",
+          flush=True)
+    store.raise_if_failed()
+    return cfg.run_dir
+
+
+def replot(run_dir: str, illustration: dict[str, Any] | None = None) -> list[str]:
+    """Rebuild the figures from a run's ``tables/`` and ``config.yaml``.
+
+    Args:
+        run_dir: Run directory.
+        illustration: ``figures.illustration`` selection; default the run's own block (a run written before the block
+            existed then draws no illustration).
+
+    Returns:
+        Written figure paths (and the illustrations' ``candidates.csv``).
+    """
+    from ..visualization import bed_reconstruction as viz  # noqa: PLC0415 - matplotlib on demand
+    from ..visualization import style  # noqa: PLC0415
+    from .bed_reconstruction_figures import write_illustrations  # noqa: PLC0415
+
+    with open(os.path.join(run_dir, "config.yaml"), "r", encoding="utf-8") as handle:
+        resolved = yaml.safe_load(handle)
+    tdir = os.path.join(run_dir, "tables")
+    steps = pd.read_csv(os.path.join(tdir, "steps.csv"))
+    cells = pd.read_csv(os.path.join(tdir, "cells.csv"))
+    readout = str(resolved["figures"]["readout"])
+    fig = viz.plot_error_curves(steps, cells, readout, exclude=list(resolved["figures"]["curves_exclude"] or []))
+    formats = tuple(resolved["figures"]["formats"])
+    written = style.save_figure(fig, os.path.join(run_dir, "figures"), f"error_curves_{readout}", formats=formats)
+    block = illustration if illustration is not None else resolved["figures"].get("illustration")
+    return written + write_illustrations(run_dir, resolved, block, formats)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point (``python -m pfns4neurostim bed_reconstruction``).
+
+    Args:
+        argv: Arguments.
+
+    Returns:
+        Exit code.
+    """
+    p = argparse.ArgumentParser(prog="pfns4neurostim bed_reconstruction", description=__doc__.split("\n")[0])
+    p.add_argument("--config", required=True)
+    p.add_argument("--set", nargs="*", default=[], help="dotted key=value overrides")
+    p.add_argument("--replot", action="store_true", help="rebuild figures from the run's tables only")
+    p.add_argument("--no-cache", action="store_true", help="neither read nor write the cell cache")
+    args = p.parse_args(list(argv) if argv is not None else None)
+    cfg = load_bed_reconstruction_config(args.config, args.set)
+    if args.replot:
+        for path in replot(cfg.run_dir, cfg.raw["figures"]["illustration"]):
+            print(path)
+        return 0
+    print(run(cfg, CellStore(str(cfg.raw["cells_root"]), enabled=not args.no_cache)))
+    return 0

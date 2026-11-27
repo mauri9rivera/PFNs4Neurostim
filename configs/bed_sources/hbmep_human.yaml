@@ -1,0 +1,25 @@
+id: hbmep_human
+title: "hbMEP human TMS and intra-operative SCS - recruitment curves (Tyagi et al. 2025)"
+tier: B
+repository: zenodo
+record: "15875078"
+landing_url: https://zenodo.org/records/15875078
+licence: CC BY 4.0
+human_data: true
+permission_note: ""
+stages:
+  primary:
+    paths: [human_tms.csv, human_scs.csv]
+notes: >-
+  Human data: record where the permission to use it comes from (open-data terms of the record, ethics) in
+  permission_note before fetching. TMS: TMSInt x participant_condition, peak-to-peak MEP of 6 muscles. SCS: sc_current x
+  sc_laterality, AUC of 4 muscles.
+axes:
+  - {name: tms_intensity, kind: metric, unit: "% MSO", levels: null, values: "TMSInt (TMS file)", provenance: landing page}
+  - {name: sc_current, kind: metric, unit: mA, levels: null, values: "sc_current (SCS file)", provenance: landing page}
+  - {name: participant_condition_or_laterality, kind: categorical, unit: "", levels: null, values: "participant_condition (TMS), sc_laterality (SCS)", provenance: landing page}
+extraction:
+  access: "Zenodo direct HTTPS, two CSVs (2.4 MB)"
+  format: "Tidy CSV (pandas)"
+  effort: low
+  notes: "Trial tables already; human data needs its permission note first."

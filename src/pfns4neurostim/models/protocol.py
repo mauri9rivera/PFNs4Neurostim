@@ -161,6 +161,22 @@ class SurrogateAdapter:
             raise NotImplementedError(f"{self.key!r} has no bar-distribution predictive.")
         return self._model.predict_bars(X)
 
+    def fantasy_engine(self) -> Any:
+        """A new, unfitted fantasy engine for the BED criteria (:mod:`~pfns4neurostim.models.fantasy`).
+
+        The engine conditions its own copy of the model, so scoring never refits the model this adapter wraps.
+
+        Returns:
+            :class:`~pfns4neurostim.models.fantasy.GPFrozenEngine` for a fitted stationary GP,
+            :class:`~pfns4neurostim.models.fantasy.RefitEngine` for a bar-predictive PFN.
+
+        Raises:
+            NotImplementedError: For a model without a fantasy engine.
+        """
+        from .fantasy import build_engine  # noqa: PLC0415
+
+        return build_engine(self._model, self.family)
+
     @property
     def supports_joint(self) -> bool:
         """True for the GP family, whose posterior has a tractable joint draw."""

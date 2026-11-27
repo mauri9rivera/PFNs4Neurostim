@@ -174,7 +174,8 @@ class ExperimentConfig:
     Attributes:
         experiment: Experiment type, e.g. ``'stress_sweep'``.
         family: Experiment family, used by the aggregator to group run dirs.
-        tag: Short run tag appended to the run directory name.
+        tag: Run variant, used as the run directory's own name (``baseline``, ``ei``, ``ucb_sweep``, ...);
+            the dataset and knob are already parent directories, so the tag never repeats them (2026-11-19).
         dataset: Dataset selection.
         models: Model keys to compare, in legend order.
         model_params: Per-model constructor parameters.
@@ -196,6 +197,10 @@ class ExperimentConfig:
             (2026-09-21) discards the cells computed while the loop was
             forbidden to re-query observed sites.
         cache_root: Cell-cache directory; empty means ``{output_root}/cells``.
+        extra_acquisitions: The acquisition sweep list (``bo_benchmark``), empty for a single block.
+        acquisition_overrides: Per-model acquisition replacing the sweep / single block for that model,
+            e.g. ``{gp_mll: ts_joint}`` (``defaults.acquisition_overrides``). Cell identity uses the
+            acquisition a model actually runs, so cached cells are shared with single-acquisition runs.
         source_path: Path of the YAML this was loaded from.
     """
 
@@ -220,6 +225,7 @@ class ExperimentConfig:
     cache_root: str = ""
     model_params: dict[str, dict[str, Any]] = field(default_factory=dict)
     extra_acquisitions: tuple[AcquisitionConfig, ...] = ()
+    acquisition_overrides: dict[str, AcquisitionConfig] = field(default_factory=dict)
     source_path: str = ""
 
     @property
@@ -236,8 +242,45 @@ class ExperimentConfig:
         """
         return self.extra_acquisitions or (self.acquisition,)
 
+    def acquisitions_for(self, model: str) -> tuple[AcquisitionConfig, ...]:
+        """Acquisitions one model runs: its override alone, else the shared sweep.
+
+        Args:
+            model: Model key.
+
+        Returns:
+            A 1-tuple with the model's ``acquisition_overrides`` entry, or :attr:`acquisitions`.
+        """
+        override = self.acquisition_overrides.get(model)
+        return (override,) if override is not None else self.acquisitions
+
+    def acquisition_for(self, model: str) -> AcquisitionConfig:
+        """The single acquisition of a one-acquisition experiment (stress sweep), per model.
+
+        Args:
+            model: Model key.
+
+        Returns:
+            The model's ``acquisition_overrides`` entry, else :attr:`acquisition`.
+        """
+        return self.acquisition_overrides.get(model, self.acquisition)
+
+    @property
+    def all_acquisitions(self) -> tuple[AcquisitionConfig, ...]:
+        """Every distinct acquisition any model runs (sweep first, then overrides), by name."""
+        seen: dict[str, AcquisitionConfig] = {a.name: a for a in self.acquisitions}
+        for acq in self.acquisition_overrides.values():
+            seen.setdefault(acq.name, acq)
+        return tuple(seen.values())
+
     def __post_init__(self) -> None:
         """Validate cross-field constraints (budget semantics, non-empty grid)."""
+        # Overrides may name models a --set models=[...] subset dropped, but never an unknown model (a typo).
+        from .models.registry import MODEL_REGISTRY  # noqa: PLC0415 - avoid import cycle
+
+        unknown_models = sorted(set(self.acquisition_overrides) - set(MODEL_REGISTRY))
+        if unknown_models:
+            raise ValueError(f"acquisition_overrides names unregistered model(s) {unknown_models}.")
         if self.budget <= self.n_init:
             raise ValueError(
                 f"budget ({self.budget}) must exceed n_init ({self.n_init}); budget is "
@@ -425,6 +468,17 @@ def compose(path: str) -> dict[str, Any]:
                     raise ValueError(f"{path}: defaults.acquisition is an empty list.")
                 resolved["acquisition"] = blocks[0]
                 resolved["acquisitions"] = blocks
+        elif group == "acquisition_overrides":
+            # Per-model acquisition (2026-11-19): {model: acquisition group}. Lets one run hold the PFNs on
+            # ts_marginal and the GPs on ts_joint, which a single sweep list cannot express.
+            if not isinstance(value, dict) or not all(isinstance(n, str) for n in value.values()):
+                raise ValueError(
+                    f"{path}: defaults.acquisition_overrides must map model -> acquisition group name, "
+                    f"got {value!r}."
+                )
+            resolved["acquisition_overrides"] = {
+                str(model): {**_load_group("acquisition", name), "label": name} for model, name in value.items()
+            }
         elif group == "model":
             names = [value] if isinstance(value, str) else list(value)
             resolved["models"] = names
@@ -440,7 +494,7 @@ def compose(path: str) -> dict[str, Any]:
         else:
             raise ValueError(
                 f"Unknown defaults group {group!r} in {path}; "
-                "expected one of dataset, model, acquisition, context."
+                "expected one of dataset, model, acquisition, acquisition_overrides, context."
             )
     return _deep_merge(resolved, raw)
 
@@ -486,6 +540,9 @@ def load_experiment_config(
 
     acquisition = _acq(acq_raw)
     extra_acquisitions = tuple(_acq(b) for b in (merged.pop("acquisitions", []) or []))
+    acquisition_overrides = {
+        str(model): _acq(block) for model, block in (merged.pop("acquisition_overrides", {}) or {}).items()
+    }
 
     knob = KnobConfig(
         type=knob_raw.pop("type", "nominal"),
@@ -538,6 +595,7 @@ def load_experiment_config(
         models=models,
         acquisition=acquisition,
         extra_acquisitions=extra_acquisitions,
+        acquisition_overrides=acquisition_overrides,
         knob=knob,
         model_params=model_params,
         device=os.path.expandvars(str(merged.pop("device", "cpu"))),
@@ -648,6 +706,7 @@ def resolved_dict(cfg: ExperimentConfig) -> dict[str, Any]:
         "model_params": cfg.model_params,
         "acquisition": cfg.acquisition.as_block(),
         "acquisitions": [a.as_block() for a in cfg.acquisitions],
+        "acquisition_overrides": {m: {**a.as_block(), "label": a.name} for m, a in cfg.acquisition_overrides.items()},
         "knob": {
             "type": cfg.knob.type,
             "levels": None if cfg.knob.levels is None else list(cfg.knob.levels),

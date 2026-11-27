@@ -35,6 +35,8 @@ from scipy.special import logsumexp, ndtr, ndtri
 from scipy.stats import spearmanr
 
 from ..data.channels import ChannelData
+from ..models.predictive import (DEFAULT_TAIL_MEASURE, TAIL_MEASURES, bar_moments,
+                                 bar_strata_means, gauss_strata_nodes)
 
 __all__ = [
     "ANCHOR_STRATA",
@@ -60,11 +62,6 @@ __all__ = [
     "context_order",
     "QUADRATURE_METHODS",
     "STRATA_METHOD",
-    "TAIL_MEASURES",
-    "DEFAULT_TAIL_MEASURE",
-    "bar_moments",
-    "bar_strata_means",
-    "gauss_strata_nodes",
     "quadrature_nodes",
     "gh_nodes",
     "quadrature_levels",
@@ -101,15 +98,6 @@ POOLED_ANCHORS: str = "all"
 #: without them is recomputed instead of assembling with empty columns.
 CDF_READOUTS: tuple[str, ...] = ("ks", "tv_grid")
 
-#: Tail conventions of a bar-distribution predictive. TabPFN's regression head is 5000 buckets, uniform inside every interior
-#: bucket; the two outer buckets are ~60-260 predictive SDs wide and hold 1e-6 .. 2e-4 of the mass, so what happens inside them is a
-#: convention of the criterion, not a belief of the network, and it decides every readout that is a second moment (research_design
-#: section 4, 2026-10-28):
-#:   halfnormal  half-normal tails (``criterion.mean`` / ``variance``: the training density; the pre-2026-10-28 behaviour, the default)
-#:   uniform     outer buckets uniform on their finite width (``icdf`` / ``cdf`` / sampling)
-#:   central     outer buckets dropped, interior renormalised (user 2026-10-28; the amended OMEGA measure)
-TAIL_MEASURES: tuple[str, ...] = ("halfnormal", "uniform", "central")
-DEFAULT_TAIL_MEASURE: str = "halfnormal"
 #: Quadrature method of deterministic equal-mass strata (the predictive supplies its own nodes; see :func:`quadrature_nodes`).
 STRATA_METHOD: str = "strata"
 
@@ -715,99 +703,6 @@ class CriterionPredictive(Predictive):
         y = np.concatenate([[ml - sl, ml + sl], inner, [mr - sr, mr + sr]])
         w = np.concatenate([[p0 / 2, p0 / 2], np.full(int(K), (1.0 - p0 - pL) / int(K)), [pL / 2, pL / 2]])
         return y, w
-
-
-def bar_moments(criterion: Any, logits: Any, tail_measure: str = DEFAULT_TAIL_MEASURE) -> tuple[np.ndarray, np.ndarray]:
-    """Mean and variance of bar distributions under a tail convention (:data:`TAIL_MEASURES`).
-
-    ``halfnormal`` is the criterion's own ``mean`` / ``variance``. ``uniform`` takes every bucket, the outer two included,
-    uniform on its finite width; ``central`` drops the outer buckets and renormalises the interior.
-
-    Args:
-        criterion: ``FullSupportBarDistribution`` the logits belong to.
-        logits: Bar logits, shape [M, bars].
-        tail_measure: One of :data:`TAIL_MEASURES`.
-
-    Returns:
-        ``(mean [M], variance [M])`` as float64.
-
-    Raises:
-        ValueError: On an unknown measure.
-        RuntimeError: If a moment is not finite.
-    """
-    import torch  # noqa: PLC0415
-
-    if tail_measure not in TAIL_MEASURES:
-        raise ValueError(f"bar_moments: tail_measure must be one of {TAIL_MEASURES}, got {tail_measure!r}.")
-    if tail_measure == "halfnormal":
-        from ..models.pfn.tabpfn import _bar_distribution_moments  # noqa: PLC0415
-
-        mean, sd = _bar_distribution_moments(criterion, logits)
-        return mean.astype(np.float64), sd.astype(np.float64) ** 2
-    with torch.no_grad():
-        p = torch.softmax(logits.to(criterion.borders.device).double(), -1)        # [M, bars]
-        if tail_measure == "central":
-            p = p.clone()
-            p[:, 0] = 0.0
-            p[:, -1] = 0.0
-            p = p / p.sum(-1, keepdim=True)
-        b = criterion.borders.double().to(p.device)                                # [bars + 1]
-        lo, hi = b[:-1], b[1:]
-        m1 = (p * (lo + hi) / 2).sum(-1)                                           # [M]
-        m2 = (p * (lo ** 2 + lo * hi + hi ** 2) / 3).sum(-1)                       # [M]
-        var = (m2 - m1 ** 2).clamp_min(0.0)
-    mean_np, var_np = m1.cpu().numpy(), var.cpu().numpy()
-    if not (np.isfinite(mean_np).all() and np.isfinite(var_np).all()):
-        raise RuntimeError(f"bar_moments({tail_measure}): non-finite moments.")
-    return mean_np, var_np
-
-
-def bar_strata_means(criterion: Any, probs: Any, lo_u: float, hi_u: float, K: int) -> np.ndarray:
-    """Exact conditional means of ``K`` equal-mass strata of a bar distribution between two cumulative levels.
-
-    Uniform inside every bucket; zero-mass and zero-width buckets contribute nothing.
-
-    Args:
-        criterion: ``FullSupportBarDistribution`` (only its borders are read).
-        probs: Bucket probabilities at one site, shape [bars], float64 torch tensor.
-        lo_u: Lower cumulative level of the mass to stratify.
-        hi_u: Upper cumulative level.
-        K: Number of strata.
-
-    Returns:
-        Conditional means, shape [K].
-    """
-    import torch  # noqa: PLC0415
-
-    b = criterion.borders.double().to(probs.device)                                # [bars + 1]
-    c = torch.cumsum(probs, -1)                                                    # [bars]
-    c0 = c - probs                                                                 # [bars]
-    edges = lo_u + (hi_u - lo_u) * torch.arange(int(K) + 1, dtype=torch.float64, device=probs.device) / int(K)   # [K + 1]
-    a = torch.maximum(c0[:, None], edges[None, :-1])                               # [bars, K]
-    e = torch.minimum(c[:, None], edges[None, 1:])                                 # [bars, K]
-    m = (e - a).clamp_min(0.0)                                                     # [bars, K] mass of a bucket in a stratum
-    frac = torch.where(probs[:, None] > 0, ((a + e) / 2 - c0[:, None]) / probs[:, None].clamp_min(1e-300), torch.zeros_like(m))
-    y = b[:-1, None] + (b[1:] - b[:-1])[:, None] * frac.clamp(0.0, 1.0)            # [bars, K]
-    out = ((m * y).sum(0) / m.sum(0).clamp_min(1e-300)).cpu().numpy()              # [K]
-    if not np.isfinite(out).all():
-        raise RuntimeError("bar_strata_means: non-finite stratum means.")
-    return out
-
-
-def gauss_strata_nodes(mu: float, sd: float, K: int) -> tuple[np.ndarray, np.ndarray]:
-    """Exact conditional means of ``K`` equal-mass strata of ``N(mu, sd^2)``.
-
-    Args:
-        mu: Mean.
-        sd: Standard deviation.
-        K: Number of strata.
-
-    Returns:
-        ``(y [K], w [K])`` with equal weights ``1 / K``.
-    """
-    z = ndtri(np.arange(int(K) + 1) / int(K))                                      # [K + 1], +-inf at the ends
-    pdf = np.where(np.isfinite(z), np.exp(-0.5 * np.where(np.isfinite(z), z, 0.0) ** 2) / np.sqrt(2.0 * np.pi), 0.0)
-    return mu + sd * int(K) * (pdf[:-1] - pdf[1:]), np.full(int(K), 1.0 / int(K))
 
 
 class EqualMixturePredictive(Predictive):

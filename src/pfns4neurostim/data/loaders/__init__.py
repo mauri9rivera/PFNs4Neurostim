@@ -18,9 +18,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import rat_5d
+from . import rat_5d, spinal_ordered
 
-__all__ = ["load_subject", "data_cohort", "rat_5d"]
+# ``spinal_ordered`` (the drift track, Hyp E) is not dispatched by ``load_subject``: it returns a delivery-ordered
+# trial table, not the electrode-sorted dictionary that ``data.preprocessing`` consumes. Import it directly.
+__all__ = ["load_subject", "data_cohort", "rat_5d", "spinal_ordered"]
 
 #: Datasets with a native loader in this package; anything else goes to ``legacy_io``.
 _NATIVE: dict[str, Any] = {"5d_rat": rat_5d.load_subject}

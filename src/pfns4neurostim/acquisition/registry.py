@@ -4,6 +4,7 @@ Implements the **P0.2** config schema::
 
     acquisition:
       type: ucb                 # ts_marginal | ts_joint | ucb | ei | pi | greedy | random | native
+                                # | max_variance | max_entropy | eig | imse (BED, Hyp D)
       params: {kappa: 2.0}      # only this type's parameters; unknown keys raise
       schedules:                # optional; each key must be a param of this type
         kappa: {kind: cosine, start: 7.5, end: 0.6}
@@ -18,6 +19,10 @@ the surrogate's predictive marginals so GP and PFN get the identical rule. **Exc
 bar-distribution predictive (``has_bar_predictive``: TabPFN-2.5 unless its ``acquisition_form`` model param is ``moments``) is scored with
 the closed forms over its own bars (``models.pfn.bar_acquisition``: ``FullSupportBarDistribution`` EI / PI and the ``Phi(kappa)`` quantile
 for UCB), the exact analogue of the Gaussian forms for a GP. The incumbent rules are unchanged.
+
+The four **BED criteria** (Hyp D, task plan Step 9, 2026-11-25) score information, not reward, through the
+model-agnostic fantasy primitive in ``models/fantasy.py``: every family is scored by the same estimator, a GP
+with frozen hyperparameters, a PFN by refitting a fresh copy of itself.
 """
 from __future__ import annotations
 
@@ -28,6 +33,8 @@ import numpy as np
 from scipy import stats
 
 from ..models.pfn.bar_acquisition import bar_ei, bar_pi, bar_ucb  # tabpfn is imported lazily inside
+from ..models.fantasy import fantasy_eig, fantasy_epig, fantasy_imse, predictive_entropy, predictive_variance
+from ..models.predictive import TAIL_MEASURES
 from ..models.protocol import marginals
 from .base import BOState
 from .schedules import Schedule, build_schedule
@@ -46,6 +53,8 @@ __all__ = [
     "GreedyParams",
     "RandomParams",
     "NativeParams",
+    "BEDParams",
+    "BED_ACQUISITIONS",
 ]
 
 
@@ -158,6 +167,44 @@ class NativeParams(AcqParams):
     The rule's settings (e.g. PFNs4BO's criterion) belong to the model, are set in its
     ``model_params`` and enter the cache identity there.
     """
+
+
+#: The BED criteria (Hyp D): information-driven, scored through a fantasy engine.
+BED_ACQUISITIONS: tuple[str, ...] = ("max_variance", "max_entropy", "eig", "imse", "epig")
+#: Fantasy engines a BED criterion may use. ``deployed`` = the family's deployed update: GP hyperparameters frozen
+#: within the step, PFN refit on D + (x, y) with the fantasy row last (one-pager, Hyp D "Fantasy engines").
+FANTASY_ENGINES: tuple[str, ...] = ("deployed",)
+
+
+@dataclass(frozen=True)
+class BEDParams(AcqParams):
+    """Parameters shared by the BED criteria (every field enters the cell identity).
+
+    Attributes:
+        n_strata: K, the equal-mass strata of p(y_x | D) averaged over by ``eig``, ``imse`` and ``epig`` (64, or a K validated
+            against 64 on the pilot).
+        tail_measure: Tail convention of a bar predictive (``central`` = G8 convention C, primary; ``uniform`` =
+            convention A, the sensitivity). ``halfnormal`` has no entropy and is refused.
+        n_candidates: Candidates scored per step, drawn without replacement from the pool with the step's generator;
+            0 scores every candidate. Unscored candidates get -inf and are never selected. Sized on the 5d_rat pilot.
+        fantasy_engine: One of :data:`FANTASY_ENGINES`.
+    """
+
+    n_strata: int = 64
+    tail_measure: str = "central"
+    n_candidates: int = 0
+    fantasy_engine: str = "deployed"
+
+    def __post_init__(self) -> None:
+        """Refuse an invalid setting at config-load time."""
+        if int(self.n_strata) < 1 or int(self.n_strata) != self.n_strata:
+            raise ValueError(f"n_strata must be a positive integer, got {self.n_strata!r}.")
+        if self.tail_measure not in TAIL_MEASURES or self.tail_measure == "halfnormal":
+            raise ValueError(f"tail_measure must be 'central' or 'uniform', got {self.tail_measure!r}.")
+        if int(self.n_candidates) < 0 or int(self.n_candidates) != self.n_candidates:
+            raise ValueError(f"n_candidates must be a non-negative integer, got {self.n_candidates!r}.")
+        if self.fantasy_engine not in FANTASY_ENGINES:
+            raise ValueError(f"fantasy_engine must be one of {list(FANTASY_ENGINES)}, got {self.fantasy_engine!r}.")
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +411,87 @@ def _score_native(
     return surrogate.policy_scores(X_pool, rng)
 
 
+def _bed_score(
+    surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator, params: BEDParams, criterion: str
+) -> np.ndarray:
+    """Score the pool by one BED criterion; higher is better.
+
+    The context is the loop's own: X = ``X_pool[observed_indices]`` (repeats kept) and y = ``state.fit_values`` (the
+    surrogate's y space; ``observed_values`` without an online scaler). The fantasy engine conditions its own copy
+    of the model on it, so the loop's surrogate is never refitted.
+
+    **Flat context rule (declared):** with no observation, or when every observed y is equal, the predictive carries
+    no information about where y varies, so every candidate scores 0 and ``select_argmax``'s random tie-break picks
+    the query (a uniform draw).
+
+    Args:
+        surrogate: Fitted surrogate (adapter) exposing ``fantasy_engine()``.
+        X_pool: Candidates, shape [N, D]; also the IMSE integration sites and the EPIG targets.
+        state: Loop state.
+        rng: Step generator (draws the candidate subsample).
+        params: BED parameters.
+        criterion: One of :data:`BED_ACQUISITIONS`.
+
+    Returns:
+        Scores, shape [N]; -inf outside the candidate subsample. IMSE is returned negated.
+    """
+    X_pool = np.asarray(X_pool, dtype=np.float64)                    # [N, D]
+    y = np.asarray(state.fit_values or state.observed_values, dtype=np.float64)   # [t]
+    if y.size == 0 or float(np.ptp(y)) == 0.0:
+        return np.zeros(len(X_pool))
+    X = X_pool[np.asarray(state.observed_indices, dtype=int)]        # [t, D]
+    n = int(params.n_candidates)
+    chosen = np.sort(rng.choice(len(X_pool), size=n, replace=False)) if 0 < n < len(X_pool) else np.arange(len(X_pool))
+    engine = surrogate.fantasy_engine()
+    engine.fit(X, y)
+    cand = X_pool[chosen]                                            # [n, D]
+    if criterion == "max_variance":
+        vals = predictive_variance(engine, cand, params.tail_measure)
+    elif criterion == "max_entropy":
+        vals = predictive_entropy(engine, cand, params.tail_measure)
+    elif criterion == "eig":
+        vals = fantasy_eig(engine, cand, int(params.n_strata), params.tail_measure)
+    elif criterion == "imse":
+        vals = -fantasy_imse(engine, cand, X_pool, int(params.n_strata), params.tail_measure)
+    elif criterion == "epig":
+        vals = fantasy_epig(engine, cand, X_pool, int(params.n_strata), params.tail_measure)
+    else:
+        raise ValueError(f"Unknown BED criterion {criterion!r}.")
+    out = np.full(len(X_pool), -np.inf)                              # [N]
+    out[chosen] = vals
+    return out
+
+
+def _score_max_variance(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator,
+                        params: BEDParams) -> np.ndarray:
+    """Predictive variance of y (BED site-local criterion)."""
+    return _bed_score(surrogate, X_pool, state, rng, params, "max_variance")
+
+
+def _score_max_entropy(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator,
+                       params: BEDParams) -> np.ndarray:
+    """Predictive differential entropy of y on the raw y scale (BED site-local criterion)."""
+    return _bed_score(surrogate, X_pool, state, rng, params, "max_entropy")
+
+
+def _score_eig(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator,
+               params: BEDParams) -> np.ndarray:
+    """EIG = I(y_x; y'_x) by the fantasy estimator (BED site-local criterion)."""
+    return _bed_score(surrogate, X_pool, state, rng, params, "eig")
+
+
+def _score_imse(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator,
+                params: BEDParams) -> np.ndarray:
+    """Negative integrated predictive variance over the pool after a fantasy observation (BED integrated criterion)."""
+    return _bed_score(surrogate, X_pool, state, rng, params, "imse")
+
+
+def _score_epig(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator,
+                params: BEDParams) -> np.ndarray:
+    """EPIG = mean over the pool of I(y_x; y_q) by the fantasy estimator (BED integrated criterion)."""
+    return _bed_score(surrogate, X_pool, state, rng, params, "epig")
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -424,6 +552,15 @@ ACQUISITION_REGISTRY: dict[str, AcquisitionSpec] = {
         needs_native_policy=True,
         description="The model's own acquisition rule (end-to-end BO models, e.g. PFNs4BO)",
     ),
+    "max_variance": AcquisitionSpec("max_variance", BEDParams, _score_max_variance,
+                                    description="BED: maximum predictive variance"),
+    "max_entropy": AcquisitionSpec("max_entropy", BEDParams, _score_max_entropy,
+                                   description="BED: maximum predictive entropy"),
+    "eig": AcquisitionSpec("eig", BEDParams, _score_eig, description="BED: expected information gain I(y_x; y'_x)"),
+    "imse": AcquisitionSpec("imse", BEDParams, _score_imse,
+                            description="BED: minimum integrated predictive variance after a fantasy observation"),
+    "epig": AcquisitionSpec("epig", BEDParams, _score_epig,
+                            description="BED: expected predictive information gain about y over the pool"),
 }
 
 

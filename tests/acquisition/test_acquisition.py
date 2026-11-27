@@ -64,7 +64,8 @@ class TestRegistrySchema:
 
     def test_expected_types_are_registered(self) -> None:
         assert set(available_acquisitions()) == {
-            "ei", "pi", "ucb", "ts_marginal", "ts_joint", "greedy", "random", "native"
+            "ei", "pi", "ucb", "ts_marginal", "ts_joint", "greedy", "random", "native",
+            "max_variance", "max_entropy", "eig", "imse", "epig",
         }
 
     def test_unknown_type_raises_with_options(self) -> None:

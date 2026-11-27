@@ -1,0 +1,22 @@
+id: sparc229
+title: "SPARC 229 - Vagus nerve stimulation mapping in swine"
+tier: C
+repository: pennsieve
+record: "229"
+version: 1
+landing_url: https://sparc.science/datasets/229
+licence: CC BY
+human_data: false
+stages:
+  metadata:
+    paths: [readme.md, manifest.json, metadata]
+notes: >-
+  88.9 GB in total. Amplitude x location; no primary stage until the metadata stage is read.
+axes:
+  - {name: amplitude, kind: metric, unit: uA, levels: null, values: "50-3000 uA, random order", provenance: readme}
+  - {name: location, kind: metric, unit: mm, levels: null, values: "positions along the vagus; metric only if positions are recorded", provenance: readme}
+extraction:
+  access: "SPARC open-data S3, file by file over HTTPS; 89 GB in total"
+  format: "TDT recordings; session parameters in performances.xlsx; MATLAB analysis code included"
+  effort: high
+  notes: "Same pipeline as SPARC 163, plus recovering electrode positions."

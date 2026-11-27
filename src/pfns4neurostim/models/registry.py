@@ -157,6 +157,21 @@ def _build_random(device: str = "cpu", **kwargs: Any) -> Any:
     return RandomSearchSurrogate()
 
 
+def _build_boltzmann(device: str = "cpu", **kwargs: Any) -> Any:
+    """Construct the 4-parameter Boltzmann comparator (NINDS TMS reconstruction, Hyp D).
+
+    Args:
+        device: Ignored (a scipy least-squares fit); kept for a uniform factory signature.
+        **kwargs: Fitting rules forwarded to ``BoltzmannSurrogate`` (``configs/model/boltzmann.yaml``).
+
+    Returns:
+        A ``BoltzmannSurrogate``.
+    """
+    from .baselines.boltzmann import BoltzmannSurrogate  # noqa: PLC0415 - load on demand
+
+    return BoltzmannSurrogate(**kwargs)
+
+
 def _build_external(key: str) -> Callable[..., Any]:
     """Build a factory for one external Hyp 0 surrogate (task #8).
 
@@ -329,6 +344,19 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         supports=("random",),
         has_predictive_distribution=False,
         notes="Lower bound: queries uniformly at random.",
+    ),
+    "boltzmann": ModelSpec(
+        key="boltzmann",
+        version="Boltzmann 4-parameter sigmoid (scipy least_squares trf, linear loss, data-relative starts and bounds, "
+                "delta-method std, constant-mean fallback) v1 2026-11-26",
+        family="baseline",
+        factory=_build_boltzmann,
+        supports=("max_variance", "max_entropy", "eig", "imse", "epig", "random"),
+        notes=(
+            "Parametric comparator of the NINDS TMS reconstruction (Sarkar et al. 2022's I/O sigmoid), fitted on the "
+            "queried pulses only; not the ground truth. One stimulation axis. Report `boltzmann_fallback` next to any "
+            "claim about it (rules in models/baselines/boltzmann.py)."
+        ),
     ),
 }
 

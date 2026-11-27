@@ -59,11 +59,86 @@ def _mechanism(argv: list[str]) -> int:
     return runner(argv)
 
 
+def _bed_screening(argv: list[str]) -> int:
+    """Dispatch to the BED screening views of one dataset (Hyp D, task plan Step 12).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .experiments.bed_screening import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
+def _bed_fetch(argv: list[str]) -> int:
+    """Dispatch to the BED dataset fetcher (dry run, or a fetch approved per dataset).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .data.external.fetch import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
+def _drift_diagnostics(argv: list[str]) -> int:
+    """Dispatch to the descriptive drift diagnostics of the rat3 spinal sessions (Hyp E, task plan Step 2).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .experiments.drift_diagnostics import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
+def _drift_forecast(argv: list[str]) -> int:
+    """Dispatch to the rolling-origin next-sweep forecasts of the rat3 spinal sessions (Hyp E, task plan Step 4).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .experiments.drift_forecast import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
+def _bed_reconstruction(argv: list[str]) -> int:
+    """Dispatch to the BED reconstruction run, (design, reconstructor) cells on ReconTasks (Hyp D, task plan Step 10).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .experiments.bed_reconstruction import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
 #: Registered experiment runners, keyed by CLI name.
 EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "bo_benchmark": _bo_benchmark,
     "stress_sweep": _stress_sweep,
     "mechanism": _mechanism,
+    "bed_screening": _bed_screening,
+    "bed_fetch": _bed_fetch,
+    "drift_diagnostics": _drift_diagnostics,
+    "drift_forecast": _drift_forecast,
+    "bed_reconstruction": _bed_reconstruction,
 }
 
 

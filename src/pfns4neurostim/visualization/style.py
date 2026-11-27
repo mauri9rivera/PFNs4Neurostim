@@ -25,8 +25,9 @@ from __future__ import annotations
 
 import colorsys
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterable, Sequence, Union
+from typing import Iterable, Iterator, Sequence, Union
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -43,8 +44,12 @@ __all__ = [
     "SEQUENTIAL_CMAP",
     "DIVERGING_CMAP",
     "OUTLINE_COLOR",
+    "REFERENCE_LINE_WIDTH",
+    "SIGN_HATCH",
+    "SIGN_HATCH_COLOR",
     "FIG_WIDTHS",
     "FONT_SIZES",
+    "scaled_fonts",
     "ANCHOR_PFN",
     "ANCHOR_GP",
     "NEUTRAL_GREY",
@@ -73,9 +78,12 @@ __all__ = [
     "ADAPTATION_NOTES",
     "PENDING_RECOMPUTE_LABEL",
     "TABLE_METRIC_LABELS",
-    "TABLE_METRIC_SUMMARIES",
+    "TABLE_SUMMARY_TEXT",
+    "TABLE_PARAMS_HEADER",
+    "TABLE_PARAMS_TEXT",
+    "TABLE_ACQUISITION_TEXT",
+    "TABLE_HEADLINE_ACQUISITION",
     "DRAFT_STAMP_COLOR",
-    "IMPLIED_NOISE_LEGEND",
     "HYPC_LINE_ONLY_ENGINES",
     "HYPC_BAND_N_BOOT",
     "HYPC_BAND_CI",
@@ -163,6 +171,13 @@ FONT_SIZES: dict[str, float] = {
 }
 
 LINE_WIDTH: float = 0.9
+#: Width of reference and guide lines (zero lines, Bayes values, identity diagonals). Was LINE_WIDTH / 2 = 0.45 pt
+#: until 2026-11-17; the AAAI-27 kit forbids strokes thinner than 0.5 pt ("Drawings").
+REFERENCE_LINE_WIDTH: float = 0.5
+#: Hatch drawn over the cells of a diverging map that carry a negative value, so the sign survives a grayscale print
+#: (AAAI-27 kit, "Using Color"; added 2026-11-17 for the exemplar change maps). Matplotlib hatch pattern and colour.
+SIGN_HATCH: str = "////"
+SIGN_HATCH_COLOR: str = "#4D4D4D"
 MARKER_SIZE: float = 3.0
 BAND_ALPHA: float = 0.18   # shaded CI bands
 FAINT_ALPHA: float = 0.20  # per-channel spaghetti lines
@@ -438,7 +453,10 @@ MODEL_ORDER: tuple[str, ...] = (
     "gp_deep_kernel",
     "gp_mll_lbfgs",
     "gp_bayes",  # added 2026-10-15 without moving any existing GP colour
-    "gp_mll_frozen",  # last GP member: added 2026-10-19 (Hypothesis C1 reference) without moving any GP colour
+    "gp_mll_frozen",  # added 2026-10-19 (Hypothesis C1 reference) without moving any GP colour
+    "gp_static",  # drift forecasters (Hyp E, 2026-11-25): appended after the GP members so no colour moves
+    "gp_drift",
+    "gp_forget",
     "tabicl",
     "tabpfn_v3_5",
     "causilo",
@@ -446,7 +464,12 @@ MODEL_ORDER: tuple[str, ...] = (
     "pfns4bo",
     "tabflex",
     "mitra",
+    "tabpfn_v2_5_t",  # drift forecasters (Hyp E, 2026-11-25): appended after the PFN members so no colour moves
+    "recency",
     "random",
+    "persistence",
+    "boltzmann",  # parametric comparator of the NINDS TMS reconstruction (Hyp D, 2026-11-26); grey, moves no colour
+    "observed_mean",  # BED reconstruction no-model baseline (Hyp D, 2026-11-26); grey, moves no colour
 )
 
 #: ``key -> (label, linestyle, marker, family, zorder)``; colours come from the anchors.
@@ -469,6 +492,18 @@ _MODEL_SPECS: dict[str, tuple[str, Linestyle, str, str, int]] = {
     "gp_oracle": ("GP-oracle", ":", "*", "gp", 3),
     "gp_deep_kernel": ("GP-deep", "--", "X", "gp", 2),
     "random": ("Random", ":", "x", "baseline", 1),
+    # Drift forecasters (Hyp E, ``models/drift.py``): TabPFN-2.5 given the sweep index / on the last sweeps only; the GP
+    # without time / with an additive time term / with a forgetting kernel; the per-electrode recent mean (grey).
+    "tabpfn_v2_5_t": ("TabPFN-2.5 + t", "-", "o", "pfn", 5),
+    "recency": ("Recency", "-", "v", "pfn", 3),
+    "gp_static": ("GP static", "--", "s", "gp", 4),
+    "gp_drift": ("GP drift", (0, (5, 1.5, 1, 1.5)), "D", "gp", 4),
+    "gp_forget": ("GP forget", (0, (1, 1)), "^", "gp", 4),
+    "persistence": ("Persistence", (0, (3, 1, 1, 1, 1, 1)), "x", "baseline", 1),
+    # BED reconstruction (Hyp D): the no-model reconstructor, the mean of the observed values (grey).
+    "observed_mean": ("Observed mean", (0, (1, 2)), ".", "baseline", 1),
+    # Parametric I/O sigmoid fitted on the queried pulses (Sarkar et al. 2022), a reconstruction comparator (Hyp D).
+    "boltzmann": ("Boltzmann", (0, (6, 2)), "+", "baseline", 2),
 }
 
 _FAMILY_ANCHOR: dict[str, str] = {"pfn": ANCHOR_PFN, "gp": ANCHOR_GP}
@@ -702,6 +737,35 @@ def plot_kwargs(model: str, **overrides: object) -> dict[str, object]:
 # Wording (axes, knobs, demos, datasets) - keep identical across all figures.
 # ---------------------------------------------------------------------------
 AXIS_LABELS: dict[str, str] = {
+    # Drift diagnostics (Hyp E): every relative quantity is log2 of a ratio to the channel's session value.
+    "sweep": "Sweep (64 stimulations)",
+    "sweep_short": "Sweep",
+    "gain_rel": "Gain, log$_2$ vs session\n(strongest electrodes)",
+    "floor_rel": "Floor, log$_2$ vs session\n(weakest electrodes)",
+    "baseline_sd_rel": "Pre-onset SD,\nlog$_2$ vs session",
+    "baseline_slope_rel": "Pre-onset slope\n(session SDs per window)",
+    "map_similarity": r"Map similarity (Spearman $\rho$)",
+    "sweep_lag": "Lag (sweeps)",
+    # Sessions without sweeps (rat1 / rat2 spinal): consecutive blocks of 64 stimulations (user, 2026-11-27).
+    "block": "Block (64 consecutive stimulations)",
+    "block_lag": "Lag (blocks)",
+    "sweep_mean_rel": "log$_2$(sweep mean / session mean)",
+    "sweep_mean_rel_short": "Sweep mean\n(log$_2$ vs session)",
+    "emg_response_unit_short": "EMG response\n(0-1 per channel)",
+    "emg_channel": "EMG channel",
+    # Drift forecasts (Hyp E): raw evoked peak, the data file states no unit.
+    "emg_response": "EMG response (file units)",
+    "emg_response_unit": "EMG response (0-1, channel min-max)",
+    "crps_per_range": "Mean CRPS per forecast\n(fraction of the channel's range)",
+    "mean_log_score": "Causal-bin log score\n(mean over targets)",
+    "mean_regret_rel": "Relative regret of the picked electrode\n(mean over origins; 0 = best)",
+    "pit_coverage": "Central {coverage:.0%} PIT coverage\n(fraction of targets inside)",
+    "pit_bin": "PIT value",
+    "pit_density": "Density (uniform = 1)",
+    "forecast_sweep": "Forecast sweep (origin + 1)",
+    "forecast_number": "Forecast number\n(while >= {pct:.0f} % of channels reach it)",
+    "n_per_sweep": "Electrodes queried per sweep",
+    "cum_regret_rel": "Cumulative relative regret",
     "r2": r"$R^2$ of surrogate",
     # Heavy-tailed metrics are summarized by the median with an interquartile band over channels
     # (a single badly fitted channel would otherwise dominate the mean); the aggregation is in the label.
@@ -725,6 +789,17 @@ AXIS_LABELS: dict[str, str] = {
     "achieved_contamination": r"Achieved contamination (fraction of trials)",
     "achieved_failure": "Failed electrodes (fraction of array)",
     "n_survivors": "Surviving electrodes",
+    # BED reconstruction (Hyp D, Step 10): readouts on the held-out / unqueried pool sites.
+    "n_queries": r"Queries (incl. $n_\mathrm{init}$)",
+    "rmse_norm_all": "RMSE, all sites\n(norm. task target range)",
+    "r2_all": "$R^2$, all sites",
+    "sigma_spearman_all": r"Spearman $\rho$ (SD vs |error|), all sites",
+    "rmse_norm_heldout": "Held-out RMSE\n(norm. task target range)",
+    "rmse_norm_unqueried": "Unqueried-pool RMSE\n(norm. task target range)",
+    "r2_heldout": "Held-out $R^2$",
+    "r2_unqueried": "Unqueried-pool $R^2$",
+    "bed_response": "Response (file units)",
+    "sigma_spearman_heldout": r"Held-out Spearman $\rho$ (SD vs |error|)",
     "alpha": r"Residual amplification $\alpha$",
     "coverage_50": "50% interval coverage",
     "coverage_90": "90% interval coverage",
@@ -743,6 +818,17 @@ AXIS_LABELS: dict[str, str] = {
     "mean_sd_corr": "Mean-SD correlation",
     "degradation_auc": "Degradation AUC (norm.)",
     "reliability": "Split-half reliability (Spearman-Brown)",
+    # BED screening views (Hyp D, 2026-11-25). Axis and response labels come from each dataset's BedTrials metadata.
+    "filled_fraction": "Filled grid cells (fraction of declared)",
+    "trials_per_site": "Trials per site",
+    "site_count": "Sites",
+    "site_mean": "Site mean response",
+    "site_sd": "Site SD of response",
+    "delivery_order": "Delivery order",
+    "within_site_residual": "Residual from site mean",
+    "spearman_brown": "Split-half reliability (Spearman-Brown)",
+    "bias_corrected_snr_db": "Bias-corrected SNR (dB)",
+    "channel_spearman": r"Spearman $\rho$ between channel maps",
     # Hyp C mechanism figures (tasks #5, #6, #9).
     "context_t": "Context size $t$ (observations)",
     "psd_neg_mass": "Implied-covariance negative-eigenvalue mass",
@@ -762,10 +848,10 @@ AXIS_LABELS: dict[str, str] = {
     # Frobenius norm (leading directions dominate), NBS by a nuclear norm (every direction counts;
     # analysis/procrustes.py). Every statistic here is read against the smooth-field surrogate (BETA D3d); the
     # deconfounded CKA removes 4-bandwidth geometry (and GP-fixed's covariance for covariance targets).
-    "cka_debiased": "Debiased CKA",
-    "cka_deconfounded": "Deconfounded debiased CKA\n(geometry removed)",
-    "headline_deconfounded_vs_surrogate": "Deconfounded debiased CKA\n(geometry removed)",
-    "headline_floor_subtracted_raw": "Debiased CKA minus\nsurrogate median",
+    "cka_plain": "CKA",   # plain linear CKA since 2026-11-25 (was debiased)
+    "cka_deconfounded": "Deconfounded CKA\n(geometry removed)",
+    "headline_deconfounded_vs_surrogate": "Deconfounded CKA\n(geometry removed)",
+    "headline_floor_subtracted_raw": "CKA minus\nsurrogate median",
     "nbs": "Normalised Bures similarity (NBS)",
     "shape_distance": r"Procrustes shape distance $\arccos$(NBS) (rad)",
     "bures": "Bures distance (z-units)",
@@ -805,8 +891,6 @@ AXIS_LABELS: dict[str, str] = {
     "shrink_move_index": "Shrink / move index $\\kappa$\n(0 = Bayes, bounded)",
     "log_total_var_ratio": "log total-variance ratio\n(0 = Bayes)",
     "drift_abs_anchor": "Drift at $x'$ $|\\delta(x')|$\n(predictive SD)",
-    "implied_noise": r"Implied noise variance at $x'$ (z-units$^2$)",
-    "trial_var": r"Trial variance at $x'$ (z-units$^2$)",
     "sigma_recovery_rho": r"Spearman $\rho$, implied noise vs trial variance",
     "gain": r"Gain $T(x')$",
     "transfer_slope": "Transfer slope\nvs reference",
@@ -831,6 +915,22 @@ AXIS_LABELS: dict[str, str] = {
     "abs_transfer_compact": "Mean $|T(x)|$",
     "distance_pitch_compact": "Distance (pitches)",
     "dmu_exemplar_compact": r"$\Delta\mu(x)$ (z-units)",
+    "y_gt_z": "Response (z-units)",
+    # one-column stress panels (workshop, 2026-11-11): the full labels outgrow a 1 in tall panel
+    "exploration_score_compact": "Exploration",
+    # italic R + the font's own superscript-two glyph: mathtext's "$R^2$" sets the 2 at 70 % (6.3 pt at 9 pt), below
+    # the AAAI-27 kit's 9 pt minimum for text in figures (2026-11-18)
+    "r2_compact": "$R$²",
+    "context_t_compact": "Context size $t$",
+    # short labels of *How TabPFN updates* (workshop, user 2026-11-11); units and Bayes values go to the caption.
+    # The asymmetry label breaks in two: on one line it outgrows its panel at the figure's x 1.25 font scale.
+    "surprise_short": "Surprise (SD)",
+    "dmu_anchor_short": r"$\Delta\mu(x')$",
+    "distance_short": "Distance",
+    "drift_abs_short": "Mean drift $|\\delta|$",
+    "total_var_ratio_short": "Total-variance ratio",
+    "total_var_ratio_two_line": "Total-variance\nratio",   # clears the panel letter above it (AAAI kit copy, 2026-11-17)
+    "cov_asymmetry_short": "Implied-\ncovariance\nasymmetry",   # 3 lines: 2 overran the shortened row (2026-11-14)
     # M8 predictive link (2026-10-21): the per-channel breakdown outcome is a count on the stress ladder (levels
     # passed before the first non-inferiority failure; the ladder length = never breaks down).
     "breakdown": "Breakdown point\n(stress levels passed)",
@@ -920,10 +1020,11 @@ LINK_TITLE: str = ("Exploratory link to {outcome}: {model}, {pool} anchors, leve
 SURPRISE_REFERENCE_TITLE: str = "Surprise in {reference} predictive SD at $x'$"
 #: Hypothesis C engine labels that differ from the model's palette label: GP-MLL refit and GP-MLL frozen share the
 #: GP-MLL identity, so the refit one is named in full wherever both can appear (user, 2026-10-22).
-ENGINE_LABELS: dict[str, str] = {"gp_mll_refit": "GP-MLL refit"}
+#: tabpfn_v2_5_e8 is TabPFN-2.5 with its 8-member preprocessing ensemble (n_estimators = 8, the package default; the
+#: deployed engine runs 1), research log 2026-11-13.
+ENGINE_LABELS: dict[str, str] = {"gp_mll_refit": "GP-MLL refit", "tabpfn_v2_5_e8": "TabPFN-2.5 (8 est.)"}
 #: Legend entry of the implied-noise scatter (Omega-2): median sigma-recovery rho and the share of anchors whose
 #: implied noise is <= 0 (off a log axis).
-IMPLIED_NOISE_LEGEND: str = r"{model}: median $\rho$ {rho:.2f}; {neg:.0f}% $\leq 0$"
 #: Line bands of the Hypothesis C figures: median over channels with a within-subject channel bootstrap interval
 #: (BETA D4), replicates and central mass. Replaces the inter-quartile range over cells (user, 2026-10-22).
 #: Engines drawn as the median line alone: GP-MLL's channel-to-channel spread is wide even as an interval of the
@@ -1116,6 +1217,377 @@ DEMO_LABELS: dict[str, str] = {
     "draws": "Draws (in vivo)",
 }
 
+#: Titles of the BED screening views (plan: docs/ideas/bed-dataset-screening-views.md), one per figure file.
+BED_VIEW_TITLES: dict[str, str] = {
+    "D1": "Coverage",
+    "D3": "Response along each axis",
+    "D4": "Response surfaces",
+    "D5": "Interaction curves (after Watson 2016)",
+    "D6": "Site mean vs SD",
+    "D7": "Residual vs delivery order",
+    "D8": "Reliability and SNR",
+    "D9": "Channel agreement",
+}
+#: Text drawn in a panel whose quantity has a non-ok status (never an empty panel that reads as zero).
+BED_NOT_APPLICABLE_TEXT: str = "not applicable:\n{status}"
+#: Largest number of channels a BED screening figure draws as rows (the rest stay in the tables).
+BED_MAX_CHANNEL_ROWS: int = 6
+#: Most tick labels on a BED heatmap axis, and most series a BED interaction panel names in a legend (above it,
+#: every k-th tick is labelled and the series get a colorbar instead).
+BED_MAX_TICK_LABELS: int = 8
+#: Line width (characters) a not-applicable note wraps at.
+BED_NOTE_WRAP_CHARS: int = 40
+#: Span of LEVEL_CMAP a BED level series samples: starts above viridis's dark floor (see NOMINAL_MARKER_COLOR).
+BED_LEVEL_COLOR_RANGE: tuple[float, float] = (0.1, 0.9)
+#: Linestyle per condition in the BED marginal-curve view (colour and marker carry the subject).
+BED_CONDITION_LINESTYLES: tuple[Union[str, tuple], ...] = ("-", "--", ":", "-.", (0, (5, 1, 1, 1, 1, 1)), (0, (1, 3)))
+#: D1 coverage: each (subject, condition) row is this many tick-label heights tall (user, 2026-11-25: labels overlapped).
+BED_COVERAGE_ROW_SPACING: float = 1.25
+#: Titles of D3's two population columns (subject-averaged curves along the first axis).
+BED_POPULATION_TITLES: dict[str, str] = {
+    "condition": "By condition (subject mean)",
+    "channel": "By channel (subject mean / max)",
+}
+#: Subtitle of a D3 per-subject column (the axis is on its x label), and the suffix added when several conditions are
+#: drawn in it (linestyle = condition).
+BED_AXIS_COLUMN_TITLE: str = "Per subject"
+BED_ALL_CONDITIONS_SUFFIX: str = ", all conditions"
+#: Most columns of the D3 legend, which sits under the main title (user, 2026-11-26).
+BED_LEGEND_COLUMNS: int = 6
+#: Y label of D3's by-channel column.
+BED_RELATIVE_LABEL: str = "Mean response / channel max"
+#: Width factor of the highlighted (this row's) channel in D3's by-channel column.
+BED_HIGHLIGHT_WIDTH_FACTOR: float = 2.0
+#: D3 split into tasks (``analysis.d3_split_by``, user 2026-11-26): one figure per task, one row per channel and a single
+#: per-subject column; width token, panel height / width and legend columns of that figure.
+BED_TASK_FIGURE_WIDTH: str = "onehalf"
+BED_TASK_PANEL_ASPECT: float = 0.4
+BED_TASK_LEGEND_COLUMNS: int = 4
+#: D5 interaction curves: panel height / width, and, when the figure has one row per level of an axis
+#: (``analysis.d5_row_axis``, user 2026-11-26), the extra height of each row's subtitle in tick-label heights and the
+#: subtitle template (``{axis}`` = axis label with unit, ``{level}``, ``{subject}``).
+BED_INTERACTION_PANEL_ASPECT: float = 0.6
+BED_INTERACTION_ROW_SPACING: float = 1.5
+BED_INTERACTION_ROW_TITLE: str = "{axis} = {level:g}: {subject}"
+#: Subtitle suffix of a task figure's column when axes are averaged over (``{axes}`` = their names, comma separated).
+BED_TASK_MEAN_OVER_SUFFIX: str = ", mean over {axes}"
+
+# --- BED reconstruction illustrations (Hyp D, ``visualization/bed_reconstruction.py``, 2026-11-26) ------------------
+#: Width token by the number of snapshot columns (the widest token beyond the table).
+BED_ILLUSTRATION_WIDTHS: dict[int, str] = {1: "onehalf", 2: "double", 3: "double", 4: "wide"}
+#: Panel height / width of the 1-D (one row) and 2-D (one row per reconstructor + the measured row) layouts.
+BED_ILLUSTRATION_PANEL_ASPECT_1D: float = 1.0
+BED_ILLUSTRATION_PANEL_ASPECT_2D: float = 0.85   # taller (user, 2026-11-27): 0.55 flattened the curves
+#: Display scale of every response in an illustration: % of the task's largest recorded response (user, 2026-11-27),
+#: so tasks in different units (EMG mV, CNAP uV s, MEP mV) read on one 0-100 axis. View only: scores stay nRMSE.
+BED_ILLUSTRATION_PERCENT: float = 100.0
+BED_ILLUSTRATION_RESPONSE_LABEL: str = "Response (% of max recorded)"
+#: Legend entry of one (reconstructor, design) line of the single-panel error-curve figure.
+BED_CURVE_LEGEND: str = "{model} | {design}"
+#: Pad of the shared y range (fraction of the recorded values' span); predictions and bands beyond it are clipped (view
+#: only: an extrapolating GP or sigmoid would otherwise flatten the recorded curve).
+BED_ILLUSTRATION_YPAD: float = 0.12
+#: Recorded trials: colour (1-D; a 2-D figure colours them by level), alpha and marker-size factor.
+BED_ILLUSTRATION_TRIAL_COLOR: str = NEUTRAL_GREY
+BED_ILLUSTRATION_TRIAL_ALPHA: float = 0.55
+BED_ILLUSTRATION_TRIAL_SIZE: float = 0.7
+#: Per-site target (mean of the recorded trials): colour and linestyle (1-D; a 2-D figure colours it by level).
+BED_ILLUSTRATION_TARGET_COLOR: str = CALIBRATION_TARGET_COLOR
+BED_ILLUSTRATION_TARGET_LINESTYLE: str = "--"
+#: Queried trials (filled, 1-D) / queried sites (ring, 2-D), and held-out sites (open diamond): markers and size factors.
+BED_ILLUSTRATION_QUERY_COLOR: str = OUTLINE_COLOR
+BED_ILLUSTRATION_QUERY_MARKER: str = "o"
+BED_ILLUSTRATION_QUERY_SIZE: float = 1.1
+BED_ILLUSTRATION_RING_SIZE: float = 2.3
+BED_ILLUSTRATION_HELD_MARKER: str = "D"
+BED_ILLUSTRATION_HELD_SIZE: float = 1.6
+#: Inset (axes fraction) of the score text from a panel's upper-left corner, and the edge-width factor (times
+#: REFERENCE_LINE_WIDTH) of the open diamond and ring markers.
+BED_ILLUSTRATION_TEXT_INSET: float = 0.03
+BED_ILLUSTRATION_EDGE_WIDTH: float = 1.6
+#: Line spacing (axes fraction) of the per-reconstructor score lines in a 1-D panel's upper-left corner.
+BED_ILLUSTRATION_SCORE_LINE_STEP: float = 0.075
+#: Legend above the panels and caption below them sit in their own grid rows, sized from their line counts: inches per
+#: legend row and per caption line, the caption's characters per inch of figure width (it is wrapped by hand: SVG text
+#: cannot wrap itself), legend columns, and the height (in) left for the suptitle.
+BED_ILLUSTRATION_LEGEND_ROW_HEIGHT: float = 0.17
+BED_ILLUSTRATION_CAPTION_LINE_HEIGHT: float = 0.15
+BED_ILLUSTRATION_CAPTION_CHARS_PER_INCH: float = 17.0
+BED_ILLUSTRATION_LEGEND_COLUMNS: int = 3
+#: Inches per legend column: a narrower figure gets fewer columns (at least one).
+BED_ILLUSTRATION_LEGEND_COLUMN_WIDTH: float = 2.2
+BED_ILLUSTRATION_TITLE_HEIGHT: float = 0.5
+#: Background box of a panel's score text (white, this alpha), so it stays legible over bands and points.
+BED_ILLUSTRATION_TEXT_BOX_ALPHA: float = 0.75
+#: Task meta keys named in the figure title, in this order, when the task has them.
+BED_ILLUSTRATION_TITLE_KEYS: tuple[str, ...] = ("subject", "channel", "condition", "frequency")
+BED_ILLUSTRATION_TITLE: str = "{task}\nhow each reconstructor rebuilds the curve. Design: {design}, rep {rep}"
+#: Panel, legend and caption texts.
+BED_ILLUSTRATION_TEXT: dict[str, str] = {
+    "snapshot": "{t} of {total} queries",
+    "score": "{model}: {rmse:.2f}",
+    "score_header": "nRMSE, all sites",
+    "row_score": "{model}: nRMSE (all sites) {rmse:.2f}",
+    "fallback": " (fallback)",
+    "no_rep": "none (fixed design)",
+    "measured_row": "Measured",
+    "trials": "recorded trials",
+    "target": "target (site mean of the recorded trials)",
+    "queried": "queried so far",
+    "held_out": "held-out site (scored)",
+    "prediction": "{model}: predictive mean",
+    "band": "band: central {c:.0f} % (mean +/- {z:.2f} SD)",
+    "level": "{label} = {value:g}",
+}
+BED_ILLUSTRATION_CAPTION: str = (
+    "Each column refits every reconstructor on the first t queries of the stored {design} sequence (X: MinMax over "
+    "the task grid; y scaler: {scaler}; predictions in raw units), exactly as the scores in "
+    "steps.csv; the nRMSE is the RMSE over every site of the task (queried ones included) over its target range. Targets are the mean of the recorded "
+    "trials per site (raw values, no fitted curve). Only predictions at measured sites are scored; the curves "
+    "between them are each model's pointwise predictions on a dense grid, unsmoothed (TabPFN's mean is not smooth "
+    "in its inputs off the grid). Responses are drawn as % of the task's largest recorded response (100 % = {ref:.3g}; "
+    "{unit}). {band}{fallback}Values outside the shown range are clipped (view only)."
+)
+BED_ILLUSTRATION_BAND_NOTE: str = (
+    "Bands: mean +/- {z:.2f} SD of each reconstructor's predictive marginal (a Gaussian summary for every model, "
+    "TabPFN included), nominal central {c:.0f} %. "
+)
+BED_ILLUSTRATION_FALLBACK_NOTE: str = "(fallback): the comparator used its constant-mean model at that fit. "
+
+#: Titles of the drift-diagnostic figures (Hyp E, ``analysis/drift_diagnostics.py``), one per figure file.
+DRIFT_VIEW_TITLES: dict[str, str] = {
+    "response": "Response drift: gain and map shape",
+    "recording": "Recording track: floor and pre-onset baseline",
+    "sweep_means": "Sweep-mean response per EMG channel",
+    "channel": "{implant} - {muscle}: gain and map shape",
+}
+#: Per-channel drift figure (user, 2026-11-27): width token, row heights relative to the panel width (gain line, then
+#: the map-similarity matrix) and the legend label of the drawn channel.
+DRIFT_CHANNEL_FIG_WIDTH: str = "onehalf"
+DRIFT_CHANNEL_ROW_ASPECTS: tuple[float, float] = (0.45, 0.85)
+DRIFT_THIS_CHANNEL_LABEL: str = "This channel"
+DRIFT_THIS_CHANNEL_COLOR: str = OUTLINE_COLOR
+#: Display names of the drift implants (rat3 sessions); unknown implants fall back to the file stem with spaces.
+DRIFT_IMPLANT_LABELS: dict[str, str] = {
+    "rat3_C4_300uA": "rat3 C4 300 µA",
+    "rat3_C5_200uA": "rat3 C5 200 µA",
+    "rat3_C5_350uA": "rat3 C5 350 µA",
+    "rat3_C6_300uA": "rat3 C6 300 µA",
+    # Sessions without sweeps, read in 64-stimulation blocks (user, 2026-11-27).
+    "rat1_C5_500uA": "rat1 C5 500 µA",
+    "rat1_C5_700uA": "rat1 C5 700 µA",
+    "rat1_midC4_500uA": "rat1 mid-C4 500 µA",
+    "rat2_C4_300uA": "rat2 C4 300 µA",
+    "rat2_C5_300uA": "rat2 C5 300 µA",
+    "rat2_C6_300uA": "rat2 C6 300 µA",
+}
+DRIFT_CHANNEL_LABEL: str = "Each EMG channel"
+DRIFT_MEAN_LABEL: str = "Mean over channels"
+DRIFT_GAIN_REFERENCE_LABEL: str = "Gain, mean over channels"
+DRIFT_PARTIAL_SWEEP_LABEL: str = "Partial sweep"
+DRIFT_OFFSCALE_LABEL: str = "Mean outside the axis range (value in the table)"
+DRIFT_UNDEFINED_NOTE: str = "{n} undefined"
+DRIFT_CLIPPED_NOTE: str = "{n} clipped"
+#: Display range of the log2 gain and floor axes (user, 2026-11-25; the package's range). Only the view is cut: rat3 C4's
+#: onset sweeps reach about -10; clipped values are drawn at the edge, counted on the panel and kept in the tables.
+DRIFT_LOG2_YLIM: tuple[float, float] = (-0.5, 1.0)
+#: Colour of the channel-mean line of every drift-diagnostic panel (user, 2026-11-25). These figures carry no model
+#: rows, so a blue mean cannot be read as TabPFN; it is still not ``ANCHOR_PFN`` itself.
+DRIFT_MEAN_COLOR: str = "#2B7BD6"
+#: Symmetric colour limit (log2) of the sweep-mean heatmap; the package used +-1.5.
+DRIFT_HEATMAP_CLIP: float = 1.5
+#: Markers of a channel mean below / above the axis range.
+DRIFT_OFFSCALE_MARKERS: tuple[str, str] = ("v", "^")
+#: Panel height / width of each heatmap row of the sweep-mean figure (taller than a line panel, user 2026-11-25).
+DRIFT_HEATMAP_ROW_ASPECT: float = 1.0
+
+# --- Drift-forecast figures (Hyp E, ``visualization/drift_forecast.py``) -------------------------------------------
+#: Row order of every per-model drift figure: TabPFN family, GP family, then the non-learning reference.
+DRIFT_MODEL_ORDER: tuple[str, ...] = (
+    "tabpfn_v2_5_t", "tabpfn_v2_5", "recency", "gp_static", "gp_drift", "gp_forget", "persistence",
+)
+#: The three forecasters of the per-channel illustration (the drift package's illustrated trio: TabPFN-2.5 + t, the GP
+#: without time, the GP with an additive drift term).
+DRIFT_ILLUSTRATION_MODELS: tuple[str, ...] = ("tabpfn_v2_5_t", "gp_static", "gp_drift")
+#: The named contrast of the drift forecast (``a`` vs ``b``, the config's role ``named``) when a run has none.
+DRIFT_NAMED_CONTRAST: tuple[str, str] = ("tabpfn_v2_5_t", "gp_static")
+#: Half-width of the cumulative-regret and sensitivity bands in standard errors over channels.
+DRIFT_SE_BAND_MULTIPLE: float = 1.96
+#: Illustration geometry: electrodes shown in the top row (best, 2nd best, ... of the session), where the early map row
+#: sits among the origins (fraction of the way through), the percentile of the ground-truth maps that tops the colour
+#: scale, the pad of the top row's y range (fraction of its span) and the colorbar column's width.
+DRIFT_ILLUSTRATION_TOP_ELECTRODES: int = 3
+DRIFT_ILLUSTRATION_EARLY_FRACTION: float = 0.25
+DRIFT_ILLUSTRATION_VMAX_PERCENTILE: float = 99.5
+DRIFT_ILLUSTRATION_YPAD: float = 0.08
+DRIFT_ILLUSTRATION_COLORBAR_WIDTH: float = 0.02
+#: Heights of the illustration rows relative to one map-panel width (top row, then each map row).
+DRIFT_ILLUSTRATION_ROW_ASPECTS: tuple[float, float, float] = (0.85, 1.0, 1.0)
+#: Characters per line of the figure caption (the SVG keeps text as text, so it cannot wrap itself).
+DRIFT_CAPTION_WRAP_CHARS: int = 200
+#: Marker areas (points^2) of the ground-truth star and a model's pick ring on the maps.
+DRIFT_MAP_STAR_SIZE: float = 50.0
+DRIFT_MAP_RING_SIZE: float = 40.0
+#: Width token of the per-channel illustration (a 6-column map row needs the room for a two-line title per map) and the
+#: height (inches) of its footer (legend and caption).
+DRIFT_ILLUSTRATION_WIDTH: str = "full"
+DRIFT_ILLUSTRATION_FOOTER_HEIGHT: float = 1.3
+#: Fraction of a model row spanned by a model's mean bar in the score strip, and the alpha of its channel dots.
+DRIFT_STRIP_BAR_HALF_HEIGHT: float = 0.38
+DRIFT_STRIP_DOT_ALPHA: float = 0.8
+#: Inches per model row of a score strip, and the vertical spread of one model's implant dots (fraction of a row).
+DRIFT_STRIP_ROW_HEIGHT: float = 0.42
+DRIFT_STRIP_DOT_SPREAD: float = 0.55
+#: Width token of a one-row panel grid by its panel count (the widest token beyond the table).
+DRIFT_GRID_WIDTHS: dict[int, str] = {1: "onehalf", 2: "double", 3: "wide"}
+#: Width of the cumulative-regret row (implants + the pooled panel; five panels on rat3).
+DRIFT_REGRET_WIDTH: str = "full"
+#: Most legend columns of a drift summary figure (a longer legend wraps onto more rows).
+DRIFT_LEGEND_MAX_COLUMNS: int = 4
+#: Panel aspect of the PIT histogram and cumulative-regret grids.
+DRIFT_PIT_PANEL_ASPECT: float = 0.8
+DRIFT_REGRET_PANEL_ASPECT: float = 0.75
+#: Cumulative-regret models drawn without their SE band (user, 2026-11-26: GP static's band crowded the panels).
+DRIFT_REGRET_NO_BAND_MODELS: tuple[str, ...] = ("gp_static",)
+#: The pooled ("all channels") regret panel shows a forecast number while at least this fraction of the channels has
+#: it (the package's ``min_frac``).
+DRIFT_POOLED_MIN_FRACTION: float = 0.5
+DRIFT_POOLED_TITLE: str = "All {n} channels (aligned on forecast number)"
+#: CRPS across the session (user, 2026-11-27: replaces the contrast figure and the score strip's CRPS-ratio panel):
+#: one panel per implant, the mean over its channels of each forecast's CRPS divided by the channel's response range
+#: (the span of its measured sweep x electrode means over the session, the illustrations' 0-1 scale). Models drawn,
+#: width, panel aspect, log y axis and the panel title.
+DRIFT_SESSION_MODELS: tuple[str, ...] = ("tabpfn_v2_5_t", "tabpfn_v2_5", "gp_static", "gp_drift", "gp_forget")
+DRIFT_SESSION_WIDTH: str = "full"
+DRIFT_SESSION_PANEL_ASPECT: float = 0.8
+DRIFT_SESSION_LOG_Y: bool = True
+DRIFT_SESSION_PANEL_TITLE: str = "{implant} ({n} channels)"
+#: Titles of the drift-forecast figures, one per file (the per-channel illustration title is built from the channel).
+DRIFT_FORECAST_VIEW_TITLES: dict[str, str] = {
+    "sensitivity": ("{implants}: forecast scores vs electrodes queried per sweep ({n_channels} channels, "
+                    "{n_draws} Sobol draws; mean over channels)"),
+    "illustration": "{implant} - {muscle}: how each model forecasts the next sweep",
+    "scores": "Next-sweep forecast scores per EMG channel",
+    "session_crps": "CRPS of every next-sweep forecast across the session (fraction of each channel's response range)",
+    "pit": "PIT histograms of the next-sweep forecasts",
+    "regret": "Cumulative relative regret of the picked electrode",
+}
+DRIFT_ILLUSTRATION_TOP_TITLES: tuple[str, ...] = ("best electrode (#{electrode})", "2nd best (#{electrode})",
+                                                  "3rd best (#{electrode})")
+DRIFT_ILLUSTRATION_MEAN_TITLE: str = "mean of the {n} best"
+#: Legend and panel texts of the per-channel illustration.
+DRIFT_ILLUSTRATION_TEXT: dict[str, str] = {
+    "forecast": "{model}: forecast mean (band: central {c:.0f} % predictive interval)",
+    "gt": "ground truth: +/-{h}-sweep window mean (not causal)",
+    "measured": "measured (that sweep)",
+    "above": "measured, above the axis",
+    "below": "measured, below the axis",
+    "star": "star: best electrode of the window ground truth",
+    "ring": "ring: the model's pick",
+    "map_measured": "measured, sweep {sweep}\n({n} electrodes)",
+    "map_gt": "window ground truth\nsweeps {lo}-{hi}",
+    "map_seen": "mean of the data seen\nsweeps 0-{k}",
+    "map_model": "{model}\nregret {regret:.2f}, log score {log_score:.2f}",
+    "row_label": "forecast from sweeps 0-{k}\nfor sweep {sweep}",
+    "no_forecast": "no forecast",
+}
+DRIFT_ILLUSTRATION_CAPTION: str = (
+    "Maps share one colour scale; grey cells are electrodes not stimulated in that sweep. The ground truth is the "
+    "+/-{h}-sweep window mean of the evoked peak at the target sweep (it uses sweeps after the origin, so it is not "
+    "causal) and gates nothing. Regret is relative to the window ground-truth range; log score is the causal-bin log "
+    "score averaged over the sweep's stimulations. Sweeps are 0-based, as in the tables. The band is the central "
+    "{c:.0f} % interval of each model's own predictive (TabPFN: quantiles of its bar distribution; GPs: Gaussian); for "
+    "the mean of several electrodes, the average of their bounds. {scale}"
+)
+#: Draw the illustrations on each channel's 0-1 scale (user, 2026-11-26); the models still predict raw EMG.
+DRIFT_ILLUSTRATION_UNIT_SCALE: bool = True
+#: Last caption sentence, keyed by ``unit_scale``.
+DRIFT_RESPONSE_SCALE_NOTE: dict[bool, str] = {
+    False: "Responses are on the file's raw EMG scale.",
+    True: ("Responses are min-max scaled per channel for display (0 and 1 = the lowest and highest measured "
+           "sweep x electrode mean of the session); every model is fitted and scored on raw EMG."),
+}
+#: *Within-session drift tracking* (archival-paper figure, ``visualization/drift_tracking.py``).
+DRIFT_TRACKING_TITLE: str = "Within-session drift tracking (rat3 spinal)"
+DRIFT_TRACKING_WIDTH: str = "double"
+#: Row heights (in): (a) sweep means + (b) rank matrix, (c) example forecast; width ratio of (a) to (b).
+DRIFT_TRACKING_ROW_HEIGHTS: tuple[float, float] = (3.0, 1.9)
+DRIFT_TRACKING_TOP_RATIOS: tuple[float, float] = (1.0, 1.0)
+#: Height / width of the row-1 panels (user, 2026-11-26: square).
+DRIFT_TRACKING_TOP_BOX_ASPECT: float = 1.0
+DRIFT_TRACKING_SWEEP_MEAN_YLIM: tuple[float, float] = (-0.75, 0.75)
+DRIFT_TRACKING_EXAMPLE_MODELS: tuple[str, ...] = ("tabpfn_v2_5_t", "gp_static", "gp_drift")
+DRIFT_TRACKING_EXAMPLE_N_TOP: int = 3
+DRIFT_TRACKING_EXAMPLE_TITLE: str = "Example: {implant}, {muscle} (mean of the {n} strongest electrodes)"
+#: Models of the rank matrix (user, 2026-11-26: recency and persistence left out).
+DRIFT_TRACKING_SCORE_MODELS: tuple[str, ...] = ("tabpfn_v2_5_t", "tabpfn_v2_5", "gp_static", "gp_drift", "gp_forget")
+DRIFT_TRACKING_SWEEP_MEAN_TITLE: str = "{implant} ({n} EMG channels)"
+DRIFT_TRACKING_MEASURED_LABEL: str = "Measured (sweep mean)"
+DRIFT_TRACKING_GT_LABEL: str = "Ground truth (+/-{h}-sweep window)"
+DRIFT_TRACKING_BAND_LABEL: str = "Central {c:.0f} % predictive interval"
+DRIFT_TRACKING_LEGEND_COLUMNS: int = 4
+DRIFT_TRACKING_LETTER_OFFSET: tuple[float, float] = (0.0, 6.0)
+DRIFT_PROVISIONAL_MARK: str = "†"
+DRIFT_PROVISIONAL_NOTE: str = ("† provisional: the implant's first 96 stimulations await the experimenter's "
+                               "confirmation that stimulation was delivered.")
+#: Rank matrix: ``(key, channel_scores column, higher is better)``, their column labels, colormap (dark = best, as in
+#: the package), the rank below which the cell text turns light, and the two text colours (dark, light).
+DRIFT_RANK_METRICS: tuple[tuple[str, str, bool], ...] = (
+    ("crps", "crps_sum", False),
+    ("log_score", "mean_log_score", True),
+    ("pit", "pit_coverage_error", False),
+    ("regret", "mean_regret_rel", False),
+)
+DRIFT_RANK_METRIC_LABELS: tuple[tuple[str, str], ...] = (
+    ("crps", "Summed CRPS"),
+    ("log_score", "Log score"),
+    ("pit", "|PIT cov. - nominal|"),
+    ("regret", "Pick regret"),
+)
+DRIFT_RANK_CMAP: str = "Blues_r"
+DRIFT_RANK_TEXT_SWITCH: float = 0.45
+DRIFT_RANK_TEXT_COLORS: dict[bool, str] = {False: "#1A1A1A", True: "#FFFFFF"}
+DRIFT_RANK_TITLE: str = "Mean rank, {n} channels\n(1 = best of {m})"
+#: Context-size sensitivity: figure width, panels ``(column, axis key, reference line or None)`` and the tick label of
+#: the whole-array point. Absolute scores only (user, 2026-11-27): the CRPS panel is the mean CRPS per forecast as a
+#: fraction of the channel's response range, on a linear axis; the two log-ratio panels were removed.
+DRIFT_SENSITIVITY_WIDTH: str = "wide"
+DRIFT_SENSITIVITY_PANELS: tuple[tuple[str, str, float | None], ...] = (
+    ("crps_per_range", "crps_per_range", None),
+    ("mean_regret_rel", "mean_regret_rel", None),
+    ("pit_coverage", "pit_coverage", None),
+)
+DRIFT_FULL_ARRAY_TICK: str = "{n}\n(all)"
+#: Panels of the score strip: ``(column, axis key, reference line value or None)``; the PIT panel's reference is the
+#: nominal coverage of the run. The CRPS-ratio panel was removed 2026-11-27 (user); CRPS is in the session view.
+DRIFT_SCORE_PANELS: tuple[tuple[str, str, float | None], ...] = (
+    ("mean_log_score", "mean_log_score", None),
+    ("mean_regret_rel", "mean_regret_rel", None),
+    ("pit_coverage", "pit_coverage", None),
+)
+DRIFT_REGRET_UNDEFINED_NOTE: str = "{n} picks without a ground truth counted as worst"
+#: Regret a pick without a ground truth adds to a running sum: the worst value (the package counted an unmeasured pick
+#: as the lowest response). The tables keep NaN; only the cumulative curves need a number.
+DRIFT_REGRET_UNDEFINED_VALUE: float = 1.0
+DRIFT_PIT_REFERENCE_LABEL: str = "Uniform (calibrated)"
+DRIFT_MEAN_BAR_LABEL: str = "Mean over channels"
+DRIFT_SE_BAND_LABEL: str = "Mean +/- 1.96 SE over channels"
+
+
+def implant_colors(implants: Sequence[str]) -> dict[str, str]:
+    """Colour of each implant of a drift figure, sampled along :data:`SEQUENTIAL_CMAP` (an ordered series, not models).
+
+    Args:
+        implants: Implants in display order.
+
+    Returns:
+        ``{implant: '#RRGGBB'}``.
+    """
+    lo, hi = SUBJECT_COLOR_RANGE
+    n = len(implants)
+    return {imp: mpl.colors.to_hex(mpl.colormaps[SEQUENTIAL_CMAP](lo + (0.0 if n == 1 else i / (n - 1)) * (hi - lo)))
+            for i, imp in enumerate(implants)}
+
 DATASET_LABELS: dict[str, str] = {
     "nhp": "NHP cortex",
     "rat": "Rat cortex",
@@ -1136,15 +1608,35 @@ GT_MODE_LABELS: dict[str, str] = {
 ADAPTATION_NOTES: dict[str, str] = {
     "tabfm": r"$\sigma$ constructed (ensemble spread $\oplus$ out-of-fold residual RMSE); TabFM is a point regressor",
     "causilo": r"$\sigma$ from integrating its quantile function",
-    "pfns4bo": "native EI policy, not ts_marginal",
+    "pfns4bo": "its own native EI policy, not the acquisition of the other rows",
 }
 #: Wording of a model whose recorded ``model_version`` differs from the registry's current one. Guardrail G2: its
 #: numbers are never shown, so the cell or curve says this instead.
 PENDING_RECOMPUTE_LABEL: str = "pending recompute"
 #: Column headers of the workshop benchmark table, and the summary each one reports (user, 2026-11-05).
 TABLE_METRIC_LABELS: dict[str, str] = {"r2": "$R^2$", "exploration_score": "Exploration"}
-TABLE_METRIC_SUMMARIES: dict[str, str] = {"r2": "median [IQR] over channels",
-                                          "exploration_score": "mean $\\pm$ 95% CI over channels"}
+#: Caption wording of each over-channel summary of the workshop benchmark table (``benchmark.summaries``).
+TABLE_SUMMARY_TEXT: dict[str, str] = {"mean_se": "mean $\\pm$ SE over channels",
+                                      "mean_ci95": "mean $\\pm$ 95% CI over channels",
+                                      "median_iqr": "median [IQR] over channels"}
+#: Header of the benchmark table's parameter column.
+TABLE_PARAMS_HEADER: str = "Params"
+#: Caption wording of each acquisition, stated when a table's models do not all share one (user, 2026-11-18:
+#: TS-marginal for the tabular foundation models, TS-joint for the GPs) or when the one they share is not the headline
+#: ``TABLE_HEADLINE_ACQUISITION`` (the paper text states that one). A model's native policy is an adaptation note.
+TABLE_ACQUISITION_TEXT: dict[str, str] = {
+    "ts_marginal": "Thompson sampling with independent per-site draws from the predictive marginals (ts_marginal)",
+    "ts_joint": "Thompson sampling with one draw from the joint GP posterior over the candidate sites (ts_joint)",
+    "ei": "expected improvement (ei)",
+}
+#: The headline acquisition (CLAUDE.md, settled 2026-10-08): a table run entirely on it carries no acquisition note.
+TABLE_HEADLINE_ACQUISITION: str = "ts_marginal"
+#: Caption wording of the two kinds of parameter count (``scripts/count_model_params.py``).
+TABLE_PARAMS_TEXT: dict[str, str] = {
+    "pretrained": "PFNs: tensors of the released checkpoint, frozen at inference",
+    "hyperparameters": "GPs: kernel hyperparameters per task ($D$ ARD lengthscales, outputscale, noise, constant mean; "
+                       "fitted by GP-MLL, set by GP-fixed)",
+}
 #: Colour of the DRAFT stamp on a panel drawn from stand-in data (smoke run, pre-amendment run): the dark neutral
 #: of the calibration target, never a model or reference colour.
 DRAFT_STAMP_COLOR: str = CALIBRATION_TARGET_COLOR
@@ -1222,6 +1714,41 @@ def apply_style() -> None:
     )
 
 
+@contextmanager
+def scaled_fonts(scale: float, overrides: dict[str, float] | None = None) -> Iterator[None]:
+    """Scale every :data:`FONT_SIZES` entry (and the rcParams built from them) inside the block, then restore both.
+
+    For a figure whose text must print larger than the house 9 pt at its final size (the workshop's lead figures,
+    user 2026-11-11). Code that reads :data:`FONT_SIZES` at draw time, or calls :func:`apply_style` (as
+    :func:`figure` does), sees the scaled sizes.
+
+    Args:
+        scale: Multiplier on every font size (1.0 = unchanged).
+        overrides: Absolute sizes (pt) for single :data:`FONT_SIZES` keys, applied after scaling (e.g. ``{"tick": 9}``
+            to meet the AAAI-27 9 pt minimum without growing the axis labels; 2026-11-17).
+
+    Raises:
+        ValueError: If ``scale`` is not positive, or ``overrides`` names an unknown key or a non-positive size.
+    """
+    if not scale > 0:
+        raise ValueError(f"scaled_fonts: scale must be positive, got {scale}")
+    overrides = dict(overrides or {})
+    unknown = sorted(set(overrides) - set(FONT_SIZES))
+    if unknown:
+        raise ValueError(f"scaled_fonts: unknown FONT_SIZES key(s) {unknown}; expected {sorted(FONT_SIZES)}")
+    if any(not float(v) > 0 for v in overrides.values()):
+        raise ValueError(f"scaled_fonts: every override must be a positive size, got {overrides}")
+    saved = dict(FONT_SIZES)
+    try:
+        with mpl.rc_context():
+            FONT_SIZES.update({k: v * scale for k, v in saved.items()})
+            FONT_SIZES.update({k: float(v) for k, v in overrides.items()})
+            apply_style()
+            yield
+    finally:
+        FONT_SIZES.update(saved)
+
+
 def figure(
     width: str | float = DEFAULT_WIDTH,
     *,
@@ -1260,6 +1787,8 @@ def panel_letters(
     start: int = 0,
     x: float = -0.18,
     y: float = 1.04,
+    template: str = "({})",
+    uppercase: bool = False,
 ) -> None:
     """Annotate axes with bold panel letters ``(a)``, ``(b)``, ... in reading order.
 
@@ -1268,12 +1797,15 @@ def panel_letters(
         start: Index offset into the alphabet (0 -> ``(a)``).
         x: X position in axes coordinates.
         y: Y position in axes coordinates.
+        template: Format string the letter is placed into (``"({})"`` -> ``(a)``, ``"{}"`` -> ``a``).
+        uppercase: Capital letters (``A``, ``B``, ...) instead of lower case.
     """
+    first = "A" if uppercase else "a"
     for i, ax in enumerate(list(axes)):
         ax.text(
             x,
             y,
-            f"({chr(ord('a') + start + i)})",
+            template.format(chr(ord(first) + start + i)),
             transform=ax.transAxes,
             fontsize=FONT_SIZES["panel_letter"],
             fontweight="bold",

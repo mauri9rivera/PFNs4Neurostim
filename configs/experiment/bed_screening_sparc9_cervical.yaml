@@ -1,0 +1,59 @@
+# BED screening of SPARC 9, left cervical VNS task (user, 2026-11-25): the 10 Hz and 5 Hz Left Cervical VNS groups; frequency is an axis, the condition is the site (2026-11-26).
+# Separate tasks because animal numbers recur across groups and the stimulation sites differ, so nothing is pooled across them.
+# Source: SPARC 9 (Ward et al., left vagal stimulus pulse parameters, rat; task plan Step 12; plan:
+# docs/ideas/bed-dataset-screening-views.md). 7 currents x 4 pulse widths per session, one condition per stimulation
+# site (and hotspot site), a frequency axis (between-subject: one frequency per session), one channel per response surface.
+# Reader validated 2026-11-25 on the probe stage (one session per group; MATLAB v7.3 read with h5py). Field names come
+# from the curators' plot script (docs stage, PlotStimulusResponseSurfaceData_SPARC_3May19.m) and the files themselves.
+# Each combination is delivered once (one trial per site): reliability, SNR and the mean-SD view are not applicable.
+# Declared choices (not picked from responses): channels = the EMG surface and the five CNAP fibre-class areas the curators
+# plot (Aa is in the files but not plotted, so left out); raw (not %-of-max normalised) surfaces; focus = first subject /
+# condition / channel in sorted order. Subjects are subject.csv records (animals unverified).
+experiment: bed_screening
+loader:
+  name: sparc9
+  args:
+    fields:
+      current: Ist_mat                 # current (mA) of each surface cell
+      pulse_width: tst_mat             # pulse width (ms) of each surface cell
+      delivery_current: Ist            # per stimulation, delivery order
+      delivery_pulse_width: tst
+      responses:
+        EMG: Vemg_mV_mat               # mean antral EMG, mV
+        CNAP_Ab: AUCmat_Ab             # CNAP area per fibre class (curators' label: uV s)
+        CNAP_Ag: AUCmat_Ag
+        CNAP_Ad: AUCmat_Ad
+        CNAP_B: AUCmat_B
+        CNAP_C: AUCmat_C
+    response_name: Response
+    response_unit: "EMG mV, CNAP uV s"
+    current_unit: mA
+    pulse_width_unit: ms
+    frequency_unit: Hz
+    group_pattern: '^(?P<frequency>[0-9.]+) Hz (?P<site>.+)$'   # group label -> frequency (axis) and site (condition)
+    site_names:                        # site label -> condition name
+      Left Cervical VNS: cervical
+      Ventral Gastric Branch VNS: gastric_branch
+      Ventral IMAIGLE Hotspot GES: hotspot_ges
+    stage: primary
+    groups: [10 Hz Left Cervical VNS, 5 Hz Left Cervical VNS]
+    sessions: null
+data_root: ./data
+output_root: output/bed_screening
+tag: cervical
+seed: 42
+analysis:
+  n_splits: 50                 # split-half draws (data.ground_truth default order of magnitude)
+  min_repeated_fraction: 0.5   # SNR "not applicable" below half the sites repeated
+  min_sites: 5                 # fewest sites for a mean-SD slope or a channel correlation
+  min_order_trials: 10         # fewest ordered trials for a drift trend
+  population_grid_points: 50   # D3 population curves: common grid of the first axis (pooled levels if fewer)
+  population_min_subject_fraction: 0.5   # D3 population curves: a level needs half of the curve's subjects
+  d5_row_axis: frequency       # D5: one row of interaction panels per level of this axis (each row's subject: the first, in sorted order, that has the level)
+  d3_split_by: [{column: frequency, format: "{:g} Hz"}]   # D3: one figure per frequency (frequency is between-subject, so it is not a curve axis)
+figures:
+  focus:
+    subject: null
+    condition: null
+    channel: null
+  formats: [svg]

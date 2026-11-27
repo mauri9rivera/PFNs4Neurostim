@@ -1,0 +1,23 @@
+id: sparc130
+title: "SPARC 130 - Lumbosacral epidural stimulation mapping for bladder function after SCI in rats (Hubscher et al.)"
+tier: B
+repository: pennsieve
+record: "130"
+version: 2
+landing_url: https://sparc.science/datasets/130
+licence: CC BY
+human_data: false
+stages:
+  metadata:
+    paths: [readme.md, manifest.json, metadata]
+notes: >-
+  54.9 GB in total. No primary stage until the metadata stage is read and a subject subset is declared (Spike2 files).
+axes:
+  - {name: frequency, kind: metric, unit: Hz, levels: 5, values: "5, 10, 30, 45, 60", provenance: readme}
+  - {name: intensity, kind: metric, unit: uA, levels: 6, values: "50, 75, 100, 150, 300, 500", provenance: readme}
+  - {name: electrode_configuration, kind: categorical, unit: "", levels: null, values: "anode / cathode pairs on a Specify 5-6-5 paddle; count not stated", provenance: readme}
+extraction:
+  access: "SPARC open-data S3, file by file over HTTPS; no AWS account (portal: aws s3 --no-sign-request). 55 GB in total, so a subject subset is chosen from the metadata"
+  format: "Spike2 continuous recordings (.smr): needs neo or sonpy, plus segmentation at stimulus markers"
+  effort: high
+  notes: "No trial table: each response (pressure change, sphincter EMG) must be computed from continuous signals around stimulation epochs, with a definition we would have to choose."

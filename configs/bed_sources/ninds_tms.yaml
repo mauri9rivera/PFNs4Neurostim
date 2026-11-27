@@ -1,0 +1,28 @@
+id: ninds_tms
+title: "NINDS TMS input-output curves, 84 healthy adults (Sarkar et al.)"
+tier: S
+repository: http
+record: https://data.ninds.nih.gov/Hallett/NThirugnanasambandam/Sarkar_et_al
+landing_url: https://data.ninds.nih.gov/Hallett/NThirugnanasambandam/Sarkar_et_al/
+licence: none stated
+human_data: true
+permission_note: "Public NINDS release of de-identified MEP data; licence to be confirmed with NINDS before publication (user, 2026-11-25)."
+stages:
+  metadata:
+    paths: [README.txt]
+  apb:
+    paths: [APB_musclegroup.zip]
+  primary:
+    paths: [APB_musclegroup.zip, ADM_musclegroup.zip]
+notes: >-
+  356 MB in total (HTTP headers, 2026-11-25). No licence on the page. User decision 2026-11-25: download and analyse now
+  (fetch with --licence-ok); the licence is cleared with NINDS before anything is published. APB read and validated
+  2026-11-25 (stage `apb`).
+axes:
+  - {name: intensity, kind: metric, unit: "% MSO", levels: 20, values: "5-100 % MSO, step 5, randomised", provenance: landing page}
+  - {name: muscle, kind: categorical, unit: "", levels: 2, values: "APB (34 people) or ADM (50); one muscle per person", provenance: landing page}
+extraction:
+  access: "Direct HTTPS, two zips (356 MB)"
+  format: "CED Signal .cfs (raw sweeps, read by data/external/cfs.py); 8 APB people have only a lab amplitude table (.txt)"
+  effort: low
+  notes: "Validated on APB 2026-11-25: 26 .cfs recordings in two families (NT05/a/b: Power A intensity, randomised, 5 kHz; TW1A: State 1..17 mapped to 20-100 % MSO by inference, ascending, 2 kHz). Licence to be cleared with NINDS before publication (user, 2026-11-25). ADM read 2026-11-25 (stage primary, user's OK): 50 .cfs, window from each file's .sgrx cursors (stimulus time moves between files); 48 people used (NT4_HV_02 off-grid, 11PA without cursors)."

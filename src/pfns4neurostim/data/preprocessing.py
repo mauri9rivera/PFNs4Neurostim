@@ -342,3 +342,130 @@ class OnlineYScaler:
         if not self.active:
             return np.asarray(std, dtype=np.float64)
         return np.asarray(std, dtype=np.float64) * self.scale
+
+    def inverse_marginals(self, mean: np.ndarray, std: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Map predictive ``(mean, std)`` back to the channel's own y space (:meth:`inverse_mean`, :meth:`inverse_std`).
+
+        Args:
+            mean: Predictive means in the scaled space, shape [N].
+            std: Predictive standard deviations in the scaled space, shape [N].
+
+        Returns:
+            ``(mean, std)`` in channel space, each shape [N].
+        """
+        return self.inverse_mean(mean), self.inverse_std(std)
+
+
+# ---------------------------------------------------------------------------
+# Online log y scaling — reconstruction (Hyp D) only
+# ---------------------------------------------------------------------------
+#: Log modes of :class:`LogYScaler`. They differ only in the raw-space point prediction: ``log`` maps the log-space
+#: mean back to the log-normal **median** ``exp(mu)``; ``log_mean`` to the log-normal **mean** ``exp(mu + s^2 / 2)``.
+LOG_Y_MODES: tuple[str, ...] = ("log", "log_mean")
+
+#: Every y mode the reconstruction module accepts (the BO loop keeps :data:`ONLINE_Y_MODES`: its back-mapping is
+#: affine, mean and SD separately, which a log transform cannot be).
+RECON_Y_MODES: tuple[str, ...] = ONLINE_Y_MODES + LOG_Y_MODES
+
+
+@dataclass
+class LogYScaler:
+    """Causal ``z = (log y - m) / s`` transform, refit from the observations collected so far (2026-11-27).
+
+    Recruitment-curve responses span several decades (MEP and CNAP amplitudes, 1e-3 to 1e3), so an affine scaler --
+    to which TabPFN is exactly invariant -- cannot change how the surrogate weighs the floor against the plateau; a
+    log can. The z-score after the log matters only to the GP (TabPFN undoes any affine map of its targets).
+
+    The surrogate's log-space marginal is read as Gaussian ``N(mu, sd^2)`` (in log units, after undoing the z-score),
+    so the raw-space marginal is log-normal: point prediction ``exp(mu)`` (median, mode ``log``) or
+    ``exp(mu + sd^2 / 2)`` (mean, mode ``log_mean``), SD ``exp(mu + sd^2 / 2) * sqrt(exp(sd^2) - 1)`` in both. For
+    TabPFN the Gaussian reading of its bar distribution is an approximation.
+
+    Attributes:
+        mode: One of :data:`LOG_Y_MODES`.
+        offset: Mean of ``log y`` over the observations.
+        scale: SD of ``log y`` (1.0 below :data:`ONLINE_SCALE_FLOOR`).
+    """
+
+    mode: str
+    offset: float = 0.0
+    scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        """Validate the mode.
+
+        Raises:
+            ValueError: If ``mode`` is not in :data:`LOG_Y_MODES`.
+        """
+        if self.mode not in LOG_Y_MODES:
+            raise ValueError(f"LogYScaler mode must be one of {list(LOG_Y_MODES)}, got {self.mode!r}.")
+
+    @property
+    def active(self) -> bool:
+        """Always ``True``: a log scaler always transforms."""
+        return True
+
+    @staticmethod
+    def _log(y: np.ndarray) -> np.ndarray:
+        """``log y``, refusing a non-finite or non-positive response."""
+        y = np.asarray(y, dtype=np.float64)
+        if not np.isfinite(y).all():
+            raise RuntimeError(f"LogYScaler received {int((~np.isfinite(y)).sum())} non-finite responses.")
+        if (y <= 0.0).any():
+            raise ValueError(f"LogYScaler needs strictly positive responses; got {int((y <= 0.0).sum())} <= 0 "
+                             f"(min {float(np.min(y)):.4g}).")
+        return np.log(y)
+
+    def fit(self, y: np.ndarray) -> "LogYScaler":
+        """Refit the log-space z-score from the observations seen so far.
+
+        Args:
+            y: Observed responses, shape [t], strictly positive.
+
+        Returns:
+            ``self``.
+        """
+        z = self._log(np.ravel(y))                                    # [t]
+        self.offset, spread = float(np.mean(z)), float(np.std(z))
+        self.scale = spread if spread > ONLINE_SCALE_FLOOR else 1.0
+        return self
+
+    def transform(self, y: np.ndarray) -> np.ndarray:
+        """Map responses into the fitted space: ``(log y - offset) / scale`` (any shape)."""
+        return (self._log(y) - self.offset) / self.scale
+
+    def inverse_marginals(self, mean: np.ndarray, std: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Log-normal back-mapping of predictive marginals from the fitted space to raw units.
+
+        Args:
+            mean: Predictive means in the fitted space, shape [N].
+            std: Predictive standard deviations in the fitted space, shape [N].
+
+        Returns:
+            ``(point, std)`` in raw units, each shape [N]: the log-normal median (``log``) or mean (``log_mean``), and
+            the log-normal SD.
+        """
+        mu = np.asarray(mean, dtype=np.float64) * self.scale + self.offset      # [N] log units
+        sd = np.asarray(std, dtype=np.float64) * self.scale                     # [N] log units
+        raw_mean = np.exp(mu + 0.5 * sd ** 2)                                   # [N]
+        point = np.exp(mu) if self.mode == "log" else raw_mean
+        return point, raw_mean * np.sqrt(np.expm1(sd ** 2))
+
+
+def make_recon_y_scaler(mode: str) -> "OnlineYScaler | LogYScaler":
+    """The y scaler of a reconstruction mode (:data:`RECON_Y_MODES`).
+
+    Args:
+        mode: An affine mode of :data:`ONLINE_Y_MODES` or a log mode of :data:`LOG_Y_MODES`.
+
+    Returns:
+        A fresh, unfitted scaler.
+
+    Raises:
+        ValueError: If ``mode`` is in neither tuple.
+    """
+    if mode in LOG_Y_MODES:
+        return LogYScaler(mode)
+    if mode in ONLINE_Y_MODES:
+        return OnlineYScaler(mode)
+    raise ValueError(f"y scaler mode must be one of {list(RECON_Y_MODES)}, got {mode!r}.")

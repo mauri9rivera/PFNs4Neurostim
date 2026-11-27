@@ -1,0 +1,4 @@
+# BED criterion (Hyp D, task plan Step 9): see BEDParams in acquisition/registry.py.
+# Defaults: K = 64 strata, G8 tail convention C (central), every candidate scored, the deployed fantasy engine.
+type: max_entropy
+params: {n_strata: 64, tail_measure: central, n_candidates: 0, fantasy_engine: deployed}

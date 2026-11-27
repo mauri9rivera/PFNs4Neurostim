@@ -1,0 +1,52 @@
+# BED screening of the NINDS TMS input-output curves, APB muscle group, target muscle APB only (Sarkar et al.; source record configs/bed_sources/ninds_tms.yaml).
+# Licence not stated: fetched with --licence-ok on the user's decision (2026-11-25); cleared with NINDS before publication.
+# Reader validated on the APB archive 2026-11-25 (data/loaders/bed_ninds_tms.py docstring): 26 CED .cfs recordings in two families (only the NT05 family is analysed, see the scope note).
+# Declared choices (not picked from responses): response = peak-to-peak in 10-55 ms after the stimulus (the lab's own NT .sgrx cursors;
+# lowest-level sweeps show only pre-stimulus noise there); focus = first subject / condition / channel in sorted order.
+# Scope (user, 2026-11-26): the target muscle only (APB; the FDI bystander channel is not read) and the NT05 / NT05A / NT05B recordings only:
+# the 7 TW1A recordings (ascending delivery, intensity inferred from a state counter) are excluded below, so the TW1A family is not declared.
+experiment: bed_screening
+loader:
+  name: ninds_tms
+  args:
+    stage: apb
+    archive: APB_musclegroup.zip
+    muscle_group: APB
+    channels: [APB]                           # target muscle only (FDI was a bystander recording)
+    families:
+      NT:
+        pattern: '^(?P<study>NT05[AB]?)\s*_'
+        intensity_variables: [Power A]        # % MSO, stored per frame
+        intensity_offset: 0.0
+        intensity_scale: 1.0
+        time_variable: Start                  # frame start (s)
+        stimulus_ms: 100.0                    # steepest low-intensity sample at 100.2 ms in all 19 files
+        window_ms: [10.0, 55.0]               # after the stimulus
+        stimulus_candidates_ms: null          # one stimulus time per file
+    levels: [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100]   # % MSO
+    intensity_atol: 0.01                      # % MSO
+    exclude:
+      TW1A01_PA_rest: "TW1A family dropped (user, 2026-11-26): ascending delivery, inferred intensity"
+      TW1A02_PA_rest: "TW1A family dropped (user, 2026-11-26): ascending delivery, inferred intensity"
+      TW1A03_PA_rest: "TW1A family dropped (user, 2026-11-26): ascending delivery, inferred intensity"
+      TW1A04_PA_rest: "TW1A family dropped (user, 2026-11-26): ascending delivery, inferred intensity"
+      TW1A05_PA_rest: "TW1A family dropped (user, 2026-11-26): ascending delivery, inferred intensity"
+      TW1A06_PA_rest: "TW1A family dropped (user, 2026-11-26): ascending delivery, inferred intensity"
+      TW1A07_PA_rest: "TW1A family dropped (user, 2026-11-26): ascending delivery, inferred intensity"
+data_root: ./data
+output_root: output/bed_screening
+tag: apb
+seed: 42
+analysis:
+  n_splits: 50                 # split-half draws (data.ground_truth default order of magnitude)
+  min_repeated_fraction: 0.5   # SNR "not applicable" below half the sites repeated
+  min_sites: 5                 # fewest sites for a mean-SD slope or a channel correlation
+  min_order_trials: 10         # fewest ordered trials for a drift trend
+  population_grid_points: 50   # D3 population curves: common grid of the first axis (pooled levels if fewer)
+  population_min_subject_fraction: 0.5   # D3 population curves: a level needs half of the curve's subjects
+figures:
+  focus:
+    subject: null
+    condition: null
+    channel: null
+  formats: [svg]

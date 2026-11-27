@@ -46,3 +46,6 @@ dependencies:
       - pfns4bo==0.1.5
       - einops==0.8.2
       - xarray==2024.7.0
+      # --- BED data readers (SPARC 9: .mat files are MATLAB v7.3 / HDF5; subjects.xlsx) ---
+      - h5py==3.11.0
+      - openpyxl==3.1.5

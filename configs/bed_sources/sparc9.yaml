@@ -1,0 +1,54 @@
+id: sparc9
+title: "SPARC 9 - Influence of left vagal stimulus pulse parameters on vagal and gastric activity in rat (Ward et al.)"
+tier: A
+repository: pennsieve
+record: "9"
+version: 4
+landing_url: https://sparc.science/datasets/9
+licence: CC BY
+human_data: false
+stages:
+  metadata:
+    paths: [readme.md, manifest.json, metadata]
+  # Docs first: the MATLAB plotting script and the curators' parameter tables say which .mat variables hold the
+  # stimulus parameters and responses (0.13 MB; the script is read only after the user approves this stage).
+  docs:
+    paths:
+      - files/code/PlotStimulusResponseSurfaceData_SPARC_3May19.m
+      - files/docs/README.docx
+      - files/primary/plog.xlsx
+      - files/subjects.xlsx
+      - files/dataset_description.xlsx
+  # One session per group (derived + ephys .mat, about 3.6 MB): the smallest download that validates the field
+  # mapping of data/loaders/bed_sparc9.py for every group. Run the loader on it with ``stage: probe`` and
+  # ``sessions: [<id>, ...]`` (ids listed in configs/experiment/bed_screening_sparc9.yaml).
+  probe:
+    paths:
+      - "files/primary/10 Hz Left Cervical VNS Parameter Sweep/sub-SA2p1_1_SPARC_10Hz_LcVNS"
+      - "files/primary/10 Hz Ventral Gastric Branch VNS Parameter Sweep/sub-SA2p1_1_SPARC_10Hz_vGastricBranch"
+      - "files/primary/5 Hz Left Cervical VNS Parameter Sweep/sub-SA2p1a_1_SPARC_5Hz_LcVNS"
+      - "files/primary/10 Hz Ventral IMAIGLE Hotspot GES Parameter Sweep/sub-SA2p1a_1_SPARC_10Hz_GastricStim/ses-SA2p1a_1_SPARC_10Hz_AntStim_ParPyl"
+  # The 96 session .mat files (48 sessions x derived + ephys), nothing else.
+  primary:
+    paths:
+      - files/primary/10 Hz Left Cervical VNS Parameter Sweep
+      - files/primary/10 Hz Ventral Gastric Branch VNS Parameter Sweep
+      - files/primary/10 Hz Ventral IMAIGLE Hotspot GES Parameter Sweep
+      - files/primary/5 Hz Left Cervical VNS Parameter Sweep
+notes: >-
+  47.6 MB in total (API, 2026-11-25); the 96 session .mat files are 37 MB of it. Verified from the metadata stage
+  (2026-11-25): 35 subject records, each with one stimulation site and frequency in its id, and 48 sessions
+  (12 + 5 + 26 + 5): the 13 hotspot records hold two sessions each (antrum, forestomach), so a record is not a
+  session. Whether a record is a distinct animal is NOT verified: animal numbers recur across groups
+  (SA2p1_1..5 in the 10 Hz cervical and gastric-branch groups, SA2p1a_1..5 in the 5 Hz and hotspot groups), so one
+  rat may carry two records; files/subjects.xlsx (docs stage) should settle it. The loader treats the record as
+  the subject. Frequency is fixed per session, so it varies between subjects; since 2026-11-26 it is an axis of the loader table and the condition is the stimulation site.
+axes:
+  - {name: current, kind: metric, unit: mA, levels: 7, values: "0-1.2 mA step 0.2 (hotspot group 0-0.6 step 0.1)", provenance: "probe .mat (Ist_mat), 2026-11-25"}
+  - {name: pulse_width, kind: metric, unit: ms, levels: 4, values: "0.1, 0.2, 0.4, 0.8 ms; each of the 28 combinations delivered once, randomised", provenance: "probe .mat (tst_mat), 2026-11-25"}
+  - {name: site_frequency_group, kind: categorical, unit: "", levels: 4, values: "cervical 10 Hz (12 animals), ventral gastric branch 10 Hz (5), cervical 5 Hz (5), antral / forestomach hotspots 10 Hz (13 animals x 2 sessions)", provenance: manifest}
+extraction:
+  access: "SPARC open-data S3, file by file over HTTPS (37 MB of session .mat files, under the 10 GB direct-download limit)"
+  format: "MATLAB v7.3 .mat (HDF5, read with h5py); derived files hold 7 x 4 response surfaces (EMG, CNAP AUC per fibre class)"
+  effort: low
+  notes: "Validated on the probe stage 2026-11-25 (field names from the curators' plot script). One trial per cell, so no reliability / SNR. subjects.xlsx (read 2026-11-25) lists 35 subject_ids with no pool_id: the curators count each record as one subject, as the loader does."

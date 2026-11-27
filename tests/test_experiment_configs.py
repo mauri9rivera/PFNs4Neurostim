@@ -11,6 +11,10 @@ import os
 import pytest
 
 from pfns4neurostim.config import load_experiment_config
+from pfns4neurostim.experiments.bed_reconstruction import load_bed_reconstruction_config
+from pfns4neurostim.experiments.bed_screening import load_bed_screening_config
+from pfns4neurostim.experiments.drift_diagnostics import load_drift_diagnostics_config
+from pfns4neurostim.experiments.drift_forecast import load_drift_forecast_config
 from pfns4neurostim.experiments.mechanism import load_mechanism_config
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -22,6 +26,14 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.chdir(_ROOT)   # group files resolve relative to the repository root
     if os.path.basename(path).startswith("mechanism_"):
         load_mechanism_config(path)
+    elif os.path.basename(path).startswith("bed_screening_"):
+        load_bed_screening_config(path)
+    elif os.path.basename(path).startswith("bed_reconstruction_"):
+        load_bed_reconstruction_config(path)
+    elif os.path.basename(path).startswith("drift_diagnostics_"):
+        load_drift_diagnostics_config(path)
+    elif os.path.basename(path).startswith("drift_forecast_"):
+        load_drift_forecast_config(path)
     else:
         cfg = load_experiment_config(path)
         assert cfg.models, f"{path}: no models"
@@ -30,5 +42,5 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
 def test_spinal_budgets_fit_the_grid() -> None:
     """Spinal runs on an 8x8 grid: a budget above 64 sites would be undefined."""
     for path in _CONFIGS:
-        if path.endswith("_spinal.yaml") and not os.path.basename(path).startswith("mechanism_"):
+        if path.endswith("_spinal.yaml") and not os.path.basename(path).startswith(("mechanism_", "drift_diagnostics_", "drift_forecast_")):
             assert load_experiment_config(path).budget <= 64, path

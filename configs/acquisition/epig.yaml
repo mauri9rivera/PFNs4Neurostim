@@ -1,0 +1,5 @@
+# BED criterion (Hyp D): expected predictive information gain over the pool sites (Smith et al. 2023; the in-context
+# form of Frey 2026, arXiv 2611.07886). See fantasy_epig in models/fantasy.py and BEDParams in acquisition/registry.py.
+# Defaults as imse: K = 64 strata, G8 tail convention C (central), every candidate scored, the deployed fantasy engine.
+type: epig
+params: {n_strata: 64, tail_measure: central, n_candidates: 0, fantasy_engine: deployed}

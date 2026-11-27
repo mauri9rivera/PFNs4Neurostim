@@ -1,0 +1,55 @@
+# BED screening of the NINDS TMS input-output curves, ADM muscle group, target muscle ADM only (Sarkar et al.; source record configs/bed_sources/ninds_tms.yaml).
+# Licence not stated: fetched with --licence-ok on the user's decision (2026-11-25); cleared with NINDS before publication.
+# Reader validated on the ADM archive 2026-11-25 (data/loaders/bed_ninds_tms.py docstring): 50 CED .cfs recordings, each with an .sgrx view.
+# Declared choices (not picked from responses): the MEP window is the lab's own (cursors 1-2 of each file's .sgrx), because the stimulus
+# time moves between files (about 2050 or 2100 ms in 4 s sweeps, about 5000 ms in the NT4_HV 10 s sweeps); a file without that
+# cursor pair is skipped and listed; intensity = the first of Power A / Power B that varies in the file; sham pulses at 0 % MSO kept as
+# a level; NT4_HV: the window follows each sweep's pulse (5000 or 0 ms, stimulus_candidates_ms); NT4_HV_02_pa_iocurve_new excluded (intensities 30-74 off the 5 % grid); focus = first subject / condition / channel in sorted order.
+experiment: bed_screening
+loader:
+  name: ninds_tms
+  args:
+    stage: primary
+    archive: ADM_musclegroup.zip
+    muscle_group: ADM
+    channels: [ADM]                           # target muscle only (APB and FDI were bystander recordings; user, 2026-11-26)
+    families:
+      NT4:
+        pattern: '^(?P<study>NT4)_HV'
+        intensity_variables: [Power A]
+        intensity_offset: 0.0
+        intensity_scale: 1.0
+        time_variable: Start
+        stimulus_ms: null                     # lab cursors, declared for the pulse at 5000 ms
+        window_ms: null
+        stimulus_candidates_ms: [5000.0, 0.0] # the pulse sits at 5000 ms in about half of the sweeps and near 0 ms in the rest (2026-11-26)
+      IOC:
+        pattern: '^(?!NT4_HV)'
+        intensity_variables: [Power A, Power B]
+        intensity_offset: 0.0
+        intensity_scale: 1.0
+        time_variable: Start
+        stimulus_ms: null                     # lab cursors
+        window_ms: null
+        stimulus_candidates_ms: null          # one stimulus time per file
+    levels: [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100]   # % MSO (0 = sham)
+    intensity_atol: 0.01                      # % MSO
+    exclude:
+      NT4_HV_02_pa_iocurve_new: "intensities 30-74 % MSO, off the 5 % grid (13 levels)"
+data_root: ./data
+output_root: output/bed_screening
+tag: adm
+seed: 42
+analysis:
+  n_splits: 50                 # split-half draws (data.ground_truth default order of magnitude)
+  min_repeated_fraction: 0.5   # SNR "not applicable" below half the sites repeated
+  min_sites: 5                 # fewest sites for a mean-SD slope or a channel correlation
+  min_order_trials: 10         # fewest ordered trials for a drift trend
+  population_grid_points: 50   # D3 population curves: common grid of the first axis (pooled levels if fewer)
+  population_min_subject_fraction: 0.5   # D3 population curves: a level needs half of the curve's subjects
+figures:
+  focus:
+    subject: null
+    condition: null
+    channel: null
+  formats: [svg]

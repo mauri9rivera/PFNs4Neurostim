@@ -1,0 +1,77 @@
+# BED reconstruction on the hbMEP rat cervical epidural SCS recruitment curves, bipolar contacts (Hyp D, task plan Step 10;
+# written 2026-11-26). Task definition: output/bed_screening/hbmep_rat/README.md, "BED formalization".
+#
+# Hyp D is EXPLORATORY. Nothing in this file is pre-registered as a gate: there is no margin, no tie rule and no verdict.
+# The run reports the computed endpoint and readouts for every (design, reconstructor) cell; the reading is descriptive.
+#
+# Estimand: for one task (one muscle x one rat x one stimulation site; site = one contact PAIR, orientation x rostral segment (user, 2026-11-26: the pair task)), the error of a
+#   surrogate's reconstruction of the recruitment curve (EMG AUC vs pulse amplitude, uA, on that rat's own 50-51 steps) on
+#   EVERY amplitude (queried ones included), as a function of how many amplitudes have been queried and of which design chose them.
+#   540 tasks (8 rats x 6 left-forelimb muscles).
+# Ground truth = the RAW recorded values (user, 2026-11-26): ONE pulse per (rat, site, amplitude), so a target is a single noisy
+#   trial; no fitted curve enters it. The paper's rectified-logistic model (Tyagi et al. 2025, hbMEP) is the intended comparator;
+#   it is not implemented yet, so the 4-parameter Boltzmann (logistic-4, which the paper also compares) stands in as the
+#   parametric comparator for now.
+# Endpoint (primary): area under the all-site RMSE-vs-queries curve over n_init .. budget (trapezoid), divided by the span,
+#   RMSE normalised by the task's target range over all its amplitudes.
+# No held-out set (user, 2026-11-27): every amplitude is in the pool; the score records how the reconstruction of the
+#   whole curve changes as the queries accumulate (held_out.fraction: 0; the heldout readouts are empty, NaN).
+# requery: false -- one pulse per amplitude: a site is queried at most once.
+# Designs: P2 only (sequential), 5 uniform initial amplitudes shared by every design of a task and rep (= Boltzmann min_points),
+#   then one acquisition per step up to 20 amplitudes (about half the pool). EIG / IMSE / EPIG are listed but not run here.
+# Order caveat: in the recording, amplitude rose step by step (order = amplitude), so drift cannot be separated; a design that
+#   picks amplitudes in another order samples a curve recorded in ascending order.
+# y scaling: none (raw responses; 2026-11-27, see online_y_scaler). X: MinMax over the rat's own amplitude steps.
+# Declared, not tuned: every value below; models from configs/model/, acquisitions from configs/acquisition/.
+experiment: bed_reconstruction
+tasks:
+  builder: hbmep_rat                     # key of experiments/bed_reconstruction.py::TASK_BUILDERS
+  args:
+    screening_config: configs/experiment/bed_screening_hbmep_rat_bipolar.yaml   # its loader block selects rats, muscles, configuration
+    channels: null                       # every muscle of the screening config (the paper's six)
+  select:                                # filters on task meta (lists of values; null keeps all)
+    subject: null
+    condition: null
+    channel: null
+    site: null
+  max_tasks: null                        # first N tasks in task-id order (a declared slice), or null
+data_root: ./data
+output_root: output/bed_reconstruction
+cells_root: output/cells
+tag: bipolar
+seed: 42
+device: cpu
+n_reps: 5                                # P2 repetitions (initial design and tie-breaks)
+held_out:
+  fraction: 0.0                          # no held-out set (user, 2026-11-27)
+requery: false                           # one pulse per amplitude
+online_y_scaler: none                    # 2026-11-27 (user): TabPFN invariant to affine y scaling, GP-MLL median unchanged
+budget: 20                               # total amplitudes queried including n_init
+n_init: 5                                 # = Boltzmann min_points, so its first scored prefix is a real fit (user, 2026-11-26)
+model_params: {}                         # per-model overrides of configs/model/<key>.yaml params
+reconstructors: [tabpfn_v2_5, gp_mll, boltzmann, observed_mean]
+designs:
+  - {name: random, kind: active, acquisition: random, params: {}, models: null}
+  - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5, gp_mll, boltzmann]}
+  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5, gp_mll, boltzmann]}
+  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5, gp_mll]}
+run_designs: [random, max_variance]      # eig / imse / epig listed, not run until their per-step cost is sized (Step 11 pilot)
+cross: true                              # every design x every reconstructor (separates design and reconstruction effects)
+readouts:
+  names: [rmse_norm, r2, sigma_spearman]
+  min_sites: 5                           # fewest sites for sigma_spearman (every amplitude is scored)
+figures:
+  formats: [svg]
+  readout: rmse_norm_all                 # primary: every site, queried ones included (user, 2026-11-26)
+  curves_exclude: [observed_mean]         # left out of the error-curve figure (user, 2026-11-27); kept in the tables
+  illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
+    designs: [random, max_variance]      # design names or name:model labels; [] = none
+    reps: [0]
+    max_tasks: 2                         # first N tasks of the run, or null
+    snapshots: [n_init, mid, budget]     # first scored prefix, rounded midpoint, full sequence (or integers)
+    reconstructors: [tabpfn_v2_5, gp_mll, boltzmann]   # drawn (observed_mean, a flat line, is left out); null = all
+    interval: 0.8                        # central coverage of the bands (mean +/- z SD), null = no band
+    bands_2d: false                      # bands on 2-D tasks
+    dense_points: 120                    # prediction grid points per curve
+    check_atol: 1.0e-9                   # refitted vs stored all-site nRMSE

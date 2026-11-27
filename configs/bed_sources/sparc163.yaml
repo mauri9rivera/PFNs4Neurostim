@@ -1,0 +1,21 @@
+id: sparc163
+title: "SPARC 163 - Sources of off-target effects of VNS with the LivaNova clinical lead in swine (Nicolai et al.)"
+tier: E
+repository: pennsieve
+record: "163"
+version: 1
+landing_url: https://sparc.science/datasets/163
+licence: CC BY
+human_data: false
+stages:
+  metadata:
+    paths: [readme.md, manifest.json, metadata]
+notes: >-
+  68.1 GB in total. Session parameters are in performances.xlsx; no primary stage until it is read.
+axes:
+  - {name: amplitude, kind: metric, unit: uA, levels: null, values: "50-3000 uA, random order", provenance: readme}
+extraction:
+  access: "SPARC open-data S3, file by file over HTTPS; 68 GB in total"
+  format: "TDT recordings; session parameters in performances.xlsx; the authors' MATLAB analysis code is in the dataset"
+  effort: high
+  notes: "Raw ENG / EMG per session; responses must be extracted per amplitude (the authors' code may help)."

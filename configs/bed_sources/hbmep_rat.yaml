@@ -1,0 +1,28 @@
+id: hbmep_rat
+title: "hbMEP rat SCS - recruitment curves, cervical epidural SCS in rats (Tyagi et al. 2025)"
+tier: A
+repository: zenodo
+record: "15875078"
+landing_url: https://zenodo.org/records/15875078
+licence: CC BY 4.0
+human_data: false
+stages:
+  primary:
+    paths: [rat_scs.csv]
+notes: >-
+  2.2 MB CSV, 7,676 rows, 8 rats (verified on the file). Each rat is swept over 50 ascending amplitude steps (rat-specific
+  step of 4-9 uA; amap01 51 steps of 6 uA from 50 uA), every contact configuration (13-21 per rat; 21 in the file) delivered
+  once per step in random order: ONE trial per (rat, position, amplitude), so repeat-based views do not apply and delivery order
+  tracks amplitude. The first 20 rows of each rat are a zero-amplitude 1.0 ms noise block (160 rows), not part of the sweep.
+  Response = AUC of 8 EMG columns (6 left forelimb muscles, LBicepsFemoris hindlimb, RBiceps contralateral); the loader uses
+  the six forelimb ones. Position is encoded as the centroid of the active contacts (segment, laterality); monopolar
+  (8 positions) and bipolar (13) are separate conditions.
+axes:
+  - {name: pulse_amplitude, kind: metric, unit: uA, levels: 50, values: "50 levels per rat, 1 x step to 50 x step (step 4-9 uA; amap01 51 levels, 50-350); 198 distinct values pooled over rats, up to 200-450 uA", provenance: data}
+  - {name: segment, kind: metric, unit: C level, levels: 7, values: "C5-C8 in half-levels (centroid of the active contacts)", provenance: data}
+  - {name: laterality, kind: metric, unit: "0 medial - 1 lateral", levels: 3, values: "0, 0.5, 1 (centroid of the active contacts)", provenance: data}
+extraction:
+  access: "Zenodo direct HTTPS, one 2.2 MB CSV"
+  format: "Tidy CSV (pandas): one row per stimulation, AUC per muscle"
+  effort: low
+  notes: "Already a trial table; only column mapping needed (data/loaders/bed_hbmep_rat.py)."

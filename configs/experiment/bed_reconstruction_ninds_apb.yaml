@@ -1,0 +1,82 @@
+# BED reconstruction on the NINDS TMS input-output curves, APB muscle group, target muscle APB only (Hyp D, task plan Step 10;
+# written 2026-11-26). Task definition: output/bed_screening/ninds_tms/README.md, "BED formalization".
+#
+# Hyp D is EXPLORATORY. Nothing in this file is pre-registered as a gate: there is no margin, no tie rule and no verdict.
+# The run reports the computed endpoint and readouts for every (design, reconstructor) cell; the reading is descriptive.
+#
+# Estimand: for one task (one subject x the target muscle = one I/O curve over intensity, % MSO; a site = one intensity level
+#   with every recorded pulse, in delivery order), the error of a surrogate's reconstruction of the per-level mean of the
+#   recorded pulses on EVERY level (queried ones included), as a function of how many pulses have been queried and of which design
+#   chose them. 19 tasks: NT05 6, NT05A 4, NT05B 9; 20 levels (5-100 %) each, 66-67 pulses (TW1A excluded by the screening config).
+# Ground truth = the RAW recorded values (user, 2026-11-26): a level's target is the mean of its recorded pulses; no fitted
+#   curve enters it. The paper's 4-parameter Boltzmann sigmoid (Sarkar et al. 2022) is a COMPARATOR model
+#   (configs/model/boltzmann.yaml, rules in models/baselines/boltzmann.py): fitted on the queried pulses only, scored on the same
+#   raw-value GT, and, as a design model, it drives max_variance through its delta-method predictive SD.
+# Endpoint (primary): area under the all-site RMSE-vs-queries curve over n_init .. budget (trapezoid), divided by the span,
+#   RMSE normalised by the task's target range over all its levels.
+# No held-out set (user, 2026-11-27): every level is in the pool; the score records how the reconstruction of the
+#   whole curve changes as the queries accumulate (held_out.fraction: 0; the heldout readouts are empty, NaN).
+# requery: true -- levels hold repeated pulses (2-7 per level); each query of a level returns its next recorded pulse in delivery
+#   order, and a level leaves the candidate set when its pulses are exhausted. Single-pulse levels stay as sites.
+# Sham 0 % MSO: no 0 % level in the APB files; drop_sham is declared for symmetry with adm.
+# Designs: P2 only (sequential), 4 uniform initial pulses shared by every design of a task and rep, then one acquisition per
+#   step up to 30 pulses (about half of the 53-116 recorded per task). EIG / IMSE / EPIG are listed but not run here (run_designs):
+#   they refit the design model K = 64 times per candidate; EIG on the Boltzmann engine is the licence-safe onMEP-style row.
+# y scaling: none (raw responses; 2026-11-27, see online_y_scaler). X: MinMax.
+# Declared, not tuned: every value below; models from configs/model/, acquisitions from configs/acquisition/.
+# INTEGRATOR: needs TASK_BUILDERS["ninds_tms"] = "pfns4neurostim.data.bed_tasks_ninds:build_ninds_from_screening" in
+#   experiments/bed_reconstruction.py (not added by the NINDS side: that file belongs to the core).
+experiment: bed_reconstruction
+tasks:
+  builder: ninds_tms                     # key of experiments/bed_reconstruction.py::TASK_BUILDERS
+  args:
+    screening_config: configs/experiment/bed_screening_ninds_tms_apb.yaml   # its loader block selects the recordings
+    drop_sham: true                      # no 0 % level in APB; declared for symmetry
+    sham_levels: [0.0]                   # % MSO
+    min_pulses_per_level: 1              # single-pulse levels are kept as sites
+    channels: [APB]                      # target muscle only
+  select:                                # filters on task meta (lists of values; null keeps all)
+    subject: null
+    condition: null
+    channel: null
+  max_tasks: null                        # first N tasks in task-id order (a declared slice), or null
+data_root: ./data
+output_root: output/bed_reconstruction
+cells_root: output/cells
+tag: apb
+seed: 42
+device: cpu
+n_reps: 5                                # P2 repetitions (initial design and tie-breaks)
+held_out:
+  fraction: 0.0                          # no held-out set (user, 2026-11-27)
+requery: true
+online_y_scaler: none                    # 2026-11-27 (user): TabPFN invariant to affine y scaling, GP-MLL median unchanged
+budget: 30                               # total pulses queried including n_init
+n_init: 5                                 # = Boltzmann min_points, so its first scored prefix is a real fit (user, 2026-11-26)
+model_params: {}                         # per-model overrides of configs/model/<key>.yaml params
+reconstructors: [tabpfn_v2_5, gp_mll, boltzmann, observed_mean]
+designs:
+  - {name: random, kind: active, acquisition: random, params: {}, models: null}
+  - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5, gp_mll, boltzmann]}
+  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5, gp_mll, boltzmann]}
+  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5, gp_mll]}
+run_designs: [random, max_variance]      # eig / imse / epig listed, not run until their per-step cost is sized (Step 11 pilot)
+cross: true                              # every design x every reconstructor (separates design and reconstruction effects)
+readouts:
+  names: [rmse_norm, r2, sigma_spearman]
+  min_sites: 4                           # fewest sites for sigma_spearman (every level is scored)
+figures:
+  formats: [svg]
+  readout: rmse_norm_all                 # primary: every site, queried ones included (user, 2026-11-26)
+  curves_exclude: [observed_mean]         # left out of the error-curve figure (user, 2026-11-27); kept in the tables
+  illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
+    designs: [random, max_variance]      # design names or name:model labels; [] = none
+    reps: [0]
+    max_tasks: 2                         # first N tasks of the run, or null
+    snapshots: [n_init, mid, budget]     # first scored prefix, rounded midpoint, full sequence (or integers)
+    reconstructors: [tabpfn_v2_5, gp_mll, boltzmann]   # drawn (observed_mean, a flat line, is left out); null = all
+    interval: 0.8                        # central coverage of the bands (mean +/- z SD), null = no band
+    bands_2d: false                      # bands on 2-D tasks
+    dense_points: 120                    # prediction grid points per curve
+    check_atol: 1.0e-9                   # refitted vs stored all-site nRMSE

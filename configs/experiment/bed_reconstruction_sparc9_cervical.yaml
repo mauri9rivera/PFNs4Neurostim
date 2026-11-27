@@ -1,0 +1,81 @@
+# BED reconstruction on SPARC 9, left cervical VNS (Hyp D, task plan Step 10; written 2026-11-26).
+#
+# Hyp D is EXPLORATORY. Nothing in this file is pre-registered as a gate: there is no margin, no tie rule and no verdict.
+# The run reports the computed endpoint and readouts for every (design, reconstructor) cell; the reading is descriptive.
+#
+# Estimand: for one task (one subject record x one measure x the cervical site x one frequency; 7 currents x 4 pulse
+#   widths = 28 sites, ONE recorded trial per site), the error of a surrogate's reconstruction of the recorded
+#   responses on EVERY site (queried ones included), as a function of how many sites have been queried and of which design chose them.
+#   Ground truth = the raw recorded value per site (user, 2026-11-26), i.e. a single noisy trial, not a mean: on this
+#   dataset the error floor is the single-trial noise (README, "Noise floor").
+# Endpoint (primary): area under the all-site RMSE-vs-queries curve over n_init .. budget (trapezoid), divided by the
+#   span, RMSE normalised by the task's target range over all 28 sites. Fixed designs (P1) have no query order: they
+#   are scored at their full size (final error), AUC not applicable.
+# No held-out set (user, 2026-11-27, as NINDS and hbMEP): all 28 sites are in the pool; the score records how the
+#   reconstruction of the whole grid changes as the queries accumulate (held_out.fraction: 0; heldout readouts NaN).
+#   Secondary: the same readouts on the unqueried sites.
+# Designs: P2 = sequential, 2 uniform initial sites (shared by every P2 design of a task and rep), then one acquisition
+#   per step up to 21 queries (user, 2026-11-27: was 8, the README's budget; 21 = 75 % of the grid, the old pool size).
+#   P1 = response-blind 'structured' rules (README: 2 current levels, the 3rd and 5th of 7, x k pulse widths, k = 2
+#   and 4), drawn as a single point at their size (4 and 8 queries) on the P2 curves.
+# requery: false (single-trial data: a site is queried at most once). y scaling: none (raw responses; 2026-11-27).
+#   X: MinMax of the task's site grid.
+# Declared, not tuned: every value below; models from configs/model/, acquisitions from configs/acquisition/.
+# EIG / IMSE refit TabPFN once per stratum and candidate (K = 64 x up to 26 candidates ~ minutes per step on CPU): run them
+#   with run_designs on GPU, not in a CPU smoke run.
+experiment: bed_reconstruction
+tasks:
+  builder: sparc9                        # key of experiments/bed_reconstruction.py::TASK_BUILDERS
+  args:
+    screening_config: configs/experiment/bed_screening_sparc9_cervical.yaml   # its loader block selects the sessions
+    task_axes: [current, pulse_width]    # frequency is constant per session -> meta and task id
+    expected_sites: 28                   # 7 currents x 4 pulse widths, asserted per task
+    channels: null                       # all six measures (EMG, CNAP_Ab, _Ag, _Ad, _B, _C)
+  select:                                # filters on task meta (lists of values; null keeps all)
+    subject: null
+    channel: null
+    frequency: null
+  max_tasks: null                        # first N tasks in task-id order (a declared slice), or null
+data_root: ./data
+output_root: output/bed_reconstruction
+cells_root: output/cells
+tag: cervical
+seed: 42
+device: cpu
+n_reps: 5                                # P2 repetitions (initial design and tie-breaks); P1 is deterministic
+held_out:
+  fraction: 0.0                          # no held-out set (user, 2026-11-27)
+requery: false
+online_y_scaler: none                    # 2026-11-27 (user): TabPFN invariant to affine y scaling, GP-MLL median unchanged
+budget: 21                               # total queries including n_init (user, 2026-11-27; was 8)
+n_init: 2
+model_params: {}                         # per-model overrides of configs/model/<key>.yaml params
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean]
+designs:
+  - {name: random, kind: active, acquisition: random, params: {}, models: null}
+  - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}   # = max_variance for a homoscedastic GP
+  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: p1_k2, kind: fixed, rule: {name: structured, fixed_axis: current, levels: [2, 4], k_other: 2}}
+  - {name: p1_k4, kind: fixed, rule: {name: structured, fixed_axis: current, levels: [2, 4], k_other: 4}}
+run_designs: null                        # subset of design names computed this run; null = all
+cross: true                              # every design x every reconstructor (separates design and reconstruction effects)
+readouts:
+  names: [rmse_norm, r2, sigma_spearman]
+  min_sites: 5                           # fewest sites for sigma_spearman
+figures:
+  formats: [svg]
+  readout: rmse_norm_all                 # primary: every site, queried ones included (user, 2026-11-26)
+  curves_exclude: [observed_mean]         # left out of the error-curve figure (user, 2026-11-27); kept in the tables
+  illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
+    designs: [random, max_variance, p1_k4]   # design names or name:model labels; [] = none
+    reps: [0]
+    max_tasks: 2                         # first N tasks of the run, or null
+    snapshots: [n_init, mid, budget]     # first scored prefix, rounded midpoint, full sequence (or integers)
+    reconstructors: [tabpfn_v2_5, gp_mll]   # drawn (observed_mean, a flat line, is left out); null = all
+    interval: 0.8                        # central coverage of the bands (mean +/- z SD), null = no band
+    bands_2d: false                      # bands on 2-D tasks (4 pulse widths per panel: off by default)
+    dense_points: 120                    # prediction grid points per curve
+    check_atol: 1.0e-9                   # refitted vs stored all-site nRMSE

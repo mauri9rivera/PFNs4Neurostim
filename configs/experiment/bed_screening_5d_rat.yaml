@@ -1,0 +1,27 @@
+# BED screening, Wave 0 smoke run (task plan Step 12a; plan: docs/ideas/bed-dataset-screening-views.md).
+# 5d_rat is EXCLUDED from the BED candidate pool (research log 2026-11-24): this run tests the screening code end to
+# end on a fixed-electrode 4 x 4 x 4 x 8 waveform slice already on disk. Nothing here is a BED result.
+# Declared choices (not picked from responses): subject 0 (rCer1.5, the first of the cohort), electrode_index 0 (first electrode in (x, y) order), focus = first subject / condition / channel in sorted order.
+experiment: bed_screening
+loader:
+  name: 5d_rat_slice
+  args:
+    subjects: [0]
+    electrode_index: 0
+data_root: ./data
+output_root: output/bed_screening
+tag: baseline
+seed: 42
+analysis:
+  n_splits: 50                 # split-half draws (data.ground_truth default order of magnitude)
+  min_repeated_fraction: 0.5   # SNR "not applicable" below half the sites repeated
+  min_sites: 5                 # fewest sites for a mean-SD slope or a channel correlation
+  min_order_trials: 10         # fewest ordered trials for a drift trend
+  population_grid_points: 50   # D3 population curves: common grid of the first axis (pooled levels if fewer)
+  population_min_subject_fraction: 0.5   # D3 population curves: a level needs half of the curve's subjects
+figures:
+  focus:
+    subject: null
+    condition: null
+    channel: null
+  formats: [svg]

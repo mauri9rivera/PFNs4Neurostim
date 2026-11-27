@@ -1,0 +1,24 @@
+id: sparc349
+title: "SPARC 349 - Influence of vagus nerve stimulation on cardiac activity in pigs (BIOS)"
+tier: C
+repository: pennsieve
+record: "349"
+version: 1
+landing_url: https://sparc.science/datasets/349
+licence: CC BY
+human_data: false
+stages:
+  metadata:
+    paths: [readme.md, manifest.json, metadata]
+  primary:
+    paths: [files]
+notes: >-
+  2.18 GB in total, HDF5 per subject; two pigs.
+axes:
+  - {name: current, kind: metric, unit: mA, levels: null, values: "0.05-2.5 mA", provenance: readme}
+  - {name: frequency, kind: metric, unit: Hz, levels: null, values: "2-30 Hz; 20+ conditions per pig in total", provenance: readme}
+extraction:
+  access: "SPARC open-data S3, file by file over HTTPS (2.2 GB, under the 10 GB direct-download limit)"
+  format: "HDF5 per subject (needs h5py); code/data_helper.py provided"
+  effort: medium
+  notes: "Heart-rate change per 30 s window must be computed from ECG; the helper script reduces the work."

@@ -22,12 +22,14 @@ O(n³) complexity hinders real-time and large-scale use.
   task). R² of the surrogate's final prediction (after the BO loop) is reported
   as a secondary metric inside the same run; there is no standalone "fit task"
   (random-subset R² evaluation was removed on 2026-04-27).
-- **Headline acquisition function is `ts_marginal`** (since 2026-09-20; **settled 2026-10-08**):
-  independent per-site Thompson draws from each model's predictive marginals, symmetric for GP and PFN.
-  The choice rests on the NHP acquisition core (`hyp0_acq_core_nhp`: TS vs EI vs UCB) and the TabPFN
-  fixed-kappa grid (`hyp0_ucb_kappa_nhp`); the formal 11-acquisition table (`hyp0_acq_table_*`,
-  `ts_joint`, `greedy`) is retired. The legacy name `acq_fn: ts` no longer exists; `kappa_*` keys apply
-  to `ucb` only.
+- **Headline acquisition is Thompson sampling, per family** (TS settled 2026-10-08; per-family form **decided
+  2026-11-24**): PFNs use **`ts_marginal`** (independent per-site draws from the predictive marginals — a TFM exposes no
+  cross-site covariance); GP-MLL and GP-fixed use **`ts_joint`** (one draw from the joint GP posterior, the standard GP
+  TS), via `acquisition_overrides: {gp_mll: ts_joint, gp_naive: ts_joint}` (since 2026-11-19, `499d8bd`; the workshop
+  submission used it). Because the rule differs by family, a PFN-vs-GP gap mixes surrogate and acquisition: **captions name
+  each row's acquisition.** TS itself rests on the NHP acquisition core (`hyp0_acq_core_nhp`: TS vs EI vs UCB) and the
+  TabPFN fixed-kappa grid (`hyp0_ucb_kappa_nhp`); the formal 11-acquisition table (`hyp0_acq_table_*`, `greedy`) is
+  retired. The legacy name `acq_fn: ts` no longer exists; `kappa_*` keys apply to `ucb` only.
 
 **ID/OOD reference policy:** the in-distribution reference is the TabPFN prior *bag*
 (`prior_source: prior_bag`/`tabpfn_prior` — the GP+MLP mixture the network is pretrained
@@ -39,7 +41,14 @@ on), NOT the GP-only `gp_bag`. Noise is always retained as the OOD anchor.
 pretraining distribution using entropy, MMD, Mahalanobis, CKA, and Wasserstein divergence
 metrics.
 
-**Conference target:** TBD
+**Conference target (reset 2026-11-24):** the AAAI-27 NeuroAI workshop short paper (non-archival) was **submitted
+2026-11-20** (notification 2026-12-02 / 05); its reviews feed the **archival paper** (venue open: JNE, a Nature-family
+journal or an ML conference). Outline: *NHP exploration and reconstruction*, *Multi-PFN benchmark table*, *Spinal and
+rat-cortical exploration and reconstruction*, *NHP stress regimes (in vivo)*, *How TabPFN updates*, and two exploratory
+figures, *Active reconstruction (BED)* (Hyp D) and *Within-session drift tracking* (Hyp E, rat3). **Figures are named by
+title, never by number.** Scope and figure plan in `.research_assistant/research_design.md` §0; the sprint is task-plan
+Sprint #6.
+Design decisions are logged one file each in `.research_assistant/research_logs/`; `research_design.md` §4 is their index.
 
 ---
 
@@ -74,7 +83,9 @@ benchmark models whose pins cannot coexist with the main ones: `pfns4neurostim-b
 verified 2026-10-04, see `docs/mila_runbook.md` §3a). `ExternalSpec.env` in
 `models/pfn/external.py` is the single record of which model runs where.
 
-**Experiment tracking:** Local CSV + pickle files under `output/runs/<tag>/`. No W&B or MLflow.
+**Experiment tracking:** Local CSV + pickle run directories, `output/benchmark/<ds>/<tag>` and `output/stress/<knob>/<ds>/<tag>`
+(tag = `baseline` | `ei` | `ucb_sweep` | ...; the folder never repeats its parent's name, 2026-11-19) and `output/mechanism/<analysis>/<ds>/baseline` (one run per analysis, 2026-11-22), assembled from the cell
+cache `output/cells/`. `output/README.md` is the map; `output/archive/` is the single archive. No W&B or MLflow.
 
 ---
 
@@ -180,8 +191,8 @@ PFNs4Neurostim/
 ├── configs/
 │   ├── dataset/                 ← nhp · 5d_rat · spinal
 │   ├── model/                   ← tabpfn_v2_5 · gp_mll · gp_naive · random
-│   ├── acquisition/             ← ei · ucb · pi · ts_marginal · ts_joint · greedy · random
-│   ├── experiment/              ← hyp_a_* · hyp0_* · stress_* · mechanism_{bayes_update,representation,placement,cka}_*
+│   ├── acquisition/             ← ei · ucb · pi · ts_marginal · ts_joint · greedy · random · max_variance · max_entropy · eig · imse (BED)
+│   ├── experiment/              ← hyp_a_* · hyp0_* · stress_* · mechanism_{bayes_update,representation,placement}_nhp (one per analysis)
 │   └── legacy/                  ← the 24 pre-restructure YAMLs
 ├── data/  output/  logs/        ← gitignored; symlinks into $SCRATCH on the cluster
 ├── libs/                        ← git submodules, READ-ONLY (PFNs, PFNs4BO, tabpfn-v1-prior)
@@ -198,10 +209,14 @@ PFNs4Neurostim/
     │   ├── snr.py               ← achieved SNR (dB) — the canonical K2 x-axis
     │   ├── synthetic_neurostim.py ← synthetic generator: fitted, SNR-matched synthetic twins (S0)
     │   ├── ground_truth.py      ← full_mean | split_half GT instances + reliability (P0.7)
+    │   ├── bed_tasks.py         ← ReconTask: one BED reconstruction grid (sites, trials in delivery order; GT = raw values)
+    │   ├── bed_tasks_sparc9.py  ← SPARC 9 ReconTasks: subject x measure x site x frequency, (current, pulse width), 28 sites
     │   ├── references/          ← prior bag + noise banks, on-grid interpolation (grid.py) for placement
     │   └── legacy_io.py         ← frozen pre-restructure loader (nhp · rat · spinal; spinal per-electrode trials 2026-11-18); 5d_rat carved out 2026-09-25
     ├── models/
     │   ├── protocol.py          ← SurrogateModel + SurrogateAdapter (+ LegacySurrogateModel)
+    │   ├── predictive.py        ← per-site predictives (Gaussian, bars): variance, raw-y entropy, equal-mass strata
+    │   ├── fantasy.py           ← BED fantasy engines (GP frozen, PFN refit) + EIG / IMSE estimators (Step 9)
     │   ├── registry.py          ← name → constructor + version string (P0.1)
     │   ├── gp/                  ← exact_gp.py · surrogates.py (MLL, naive, deep-kernel)
     │   ├── pfn/                 ← tabpfn.py · bar_distribution.py · external.py · wrappers.py
@@ -210,15 +225,17 @@ PFNs4Neurostim/
     ├── evaluation/
     │   ├── bo_loop.py           ← model- and acquisition-agnostic loop
     │   ├── bo_runner.py         ← one instrumented repetition → tidy metrics
+    │   ├── reconstruction.py    ← BED (Hyp D): held-out split, P2 active / P1 fixed designs, requery, prefix replay, AUC
     │   ├── metrics.py           ← range-normalized regrets, R², top-k, calibration
     │   ├── robustness.py        ← breakdown point, degradation AUC, CVaR, relative robustness
     │   ├── stats.py             ← TOST, equivalence margins, bootstrap
     │   └── results.py           ← tidy schema + run-dir I/O
     ├── experiments/             ← bo_benchmark.py (Hyp 0/A) · stress_sweep.py (Hyp B) · mechanism.py (Hyp C: bayes_update,
     │                               representation, placement, cka)
+    │                               · bed_reconstruction.py (Hyp D: (design, reconstructor) cells; TASK_BUILDERS)
     ├── analysis/                ← bayes_update.py (OMEGA: C1 / C2 output) · representation.py · cka.py · procrustes.py (BETA)
     │                               · embeddings.py · context.py · placement.py · predictive_link.py (M8) (Hyp C)
-    ├── visualization/           ← style.py (single source of style) · bo · stress · mechanism
+    ├── visualization/           ← style.py (single source of style) · bo · stress · mechanism · bed_reconstruction
     └── legacy_code/             ← superseded CLIs, finetuning/LoRA, old loop and plotting
 ```
 
@@ -275,6 +292,7 @@ defaults:
   dataset: nhp
   model: [tabpfn_v2_5, gp_mll, gp_naive]
   acquisition: ei          # or a list, to sweep types (bo_benchmark)
+  acquisition_overrides: {gp_mll: ts_joint}   # optional: per-model acquisition (the baselines' GPs run ts_joint)
 
 knob:                      # stress sweeps only
   type: k2_channel         # k2_channel | k2_global | k5_outliers | k6_failure
@@ -321,7 +339,10 @@ model labels and axis strings from it (`figure`, `save_figure`, `model_palette`,
 `axis_label`, `KNOB_LABELS`) and must never hardcode a colour, figsize, font size, model name
 or axis string. Settled with the user on 2026-09-18 for the JNE/IOP target:
 
-- **Format:** SVG only by default (`save_figure(..., formats=("svg",))`); PNG at 600 dpi and PDF opt-in
+- **Format:** **SVG only, always, unless the user asks for another format** (user, 2026-11-25):
+  `save_figure(..., formats=("svg",))`. Never write a PNG or PDF anywhere in the repository or `output/` on your own
+  initiative, review previews included (inspect an SVG by opening it in the browser pane). PNG (600 dpi) and PDF only
+  on an explicit request
 - **Geometry:** single-column default (3.27 in / 8.3 cm); width tokens `single` / `onehalf` / `double`
 - **Typography:** Arial → Helvetica → DejaVu Sans; base 9 pt, ticks 8 pt, panel letters 10 pt bold;
   TrueType/Type-42 (`pdf.fonttype=42`, `svg.fonttype="none"`)
