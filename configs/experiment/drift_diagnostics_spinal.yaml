@@ -1,0 +1,31 @@
+# Drift diagnostics of the spinal sessions (Hyp E, task-plan Step 2): descriptive only, no criterion, null or
+# decision (log 2026-11-25, "pure diagnosis"). Tables and figures of analysis/drift_diagnostics.py.
+# Declared choices (not picked from responses): the four rat3 implants (the experimenter's drift label, 2026-11-22);
+# the evoked response (the drift headline); n_extreme = 10, the drift package's top-electrode count, used for both the
+# gain (strongest) and floor (weakest) sets; min_common = 8, the package's minimum for a map correlation.
+# Added 2026-11-27 (user: look for a second animal with drift): the rat1 and rat2 sessions. They have no sweeps (one
+# shuffle of 15 copies of each electrode), so they are read in consecutive blocks of 64 stimulations (block_implants;
+# the drift package's own fallback); an electrode hit several times in a block is averaged in its map. rat0 C5 500 uA
+# (a paired ordered scan of ~3.5 passes) is left out (user).
+experiment: drift_diagnostics
+implants: [rat3_C4_300uA, rat3_C5_200uA, rat3_C5_350uA, rat3_C6_300uA, rat1_C5_500uA, rat1_C5_700uA, rat1_midC4_500uA,
+           rat2_C4_300uA, rat2_C5_300uA, rat2_C6_300uA]
+block_implants: [rat1_C5_500uA, rat1_C5_700uA, rat1_midC4_500uA, rat2_C4_300uA, rat2_C5_300uA, rat2_C6_300uA]
+response: evoked
+data_root: ./data
+output_root: output/drift_diagnostics
+tag: baseline
+seed: 42
+analysis:
+  n_extreme: 10
+  min_common: 8
+figures:
+  formats: [svg]
+  # Sweep-mean heatmap rows per animal (user, 2026-11-25): the three short rat3 sessions side by side, rat3 C6
+  # (40 sweeps, ~3-4x the others) on a row of its own so each panel is closer to square. An animal not listed gets one
+  # row. Summary figures are written once per animal as <view>_<animal>.svg, and per_channel_drift/ holds one figure
+  # per EMG channel (user, 2026-11-27).
+  sweep_means_rows:
+    rat3:
+      - [rat3_C4_300uA, rat3_C5_200uA, rat3_C5_350uA]
+      - [rat3_C6_300uA]

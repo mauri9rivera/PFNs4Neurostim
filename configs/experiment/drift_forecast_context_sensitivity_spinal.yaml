@@ -1,0 +1,75 @@
+# Context-size sensitivity of the drift forecast (Hyp E side analysis, user 2026-11-26). DESCRIPTIVE HEADER: written
+# before any result of this run was read; it fixes which quantities are computed and gates nothing (no margin, no tie
+# rule, no verdict).
+#
+# Question. How do the forecast scores of each model change when only n electrodes of the 8 x 8 array are queried per
+# sweep instead of all 64? One implant: rat3 C6 300 uA (40 sweeps, 8 EMG channels), the longest session.
+#
+# Sampling (context only). For each n in context_sampling.n_per_sweep and each draw d < context_sampling.n_draws, one
+# scrambled Sobol stream (seeded from the implant, n and d) serves the session: sweep s takes the stream's next n points,
+# and each is snapped, in order, to the nearest electrode measured in that sweep and not yet taken (MinMax-scaled grid).
+# The subset is shared by the 8 EMG channels (they record the same stimulations) and by every model, and never depends
+# on later sweeps. At origin k a model is fitted on the queried electrodes of sweeps <= k only. Everything scored is
+# unchanged from the baseline run: the target is EVERY stimulation of sweep k + 1, the electrode choice is the argmax over
+# all 64 electrodes, and the ground truth is the +-1-sweep window mean over every stimulation. So summed CRPS, regret and
+# PIT are directly comparable across n, and include_full_array adds the whole-array cells (n = 64; the same cell
+# identities as output/drift/spinal/baseline, so they are cache hits, not refits).
+#
+# Draws. n_draws Sobol draws per n: the draw-to-draw spread is real sampling variance here (unlike the whole-array run,
+# where the fits are nearly deterministic). More draws can be added later without recomputing the existing ones.
+#
+# Known confounds, stated before reading. (1) The GP rows subsample their context to max_context = 1,500 points: at
+# n = 50 that binds from origin k >= 30, at n = 40 from k >= 37, and on every late origin of the whole array, so at
+# large n the GP sees fewer points than TabPFN. (2) Above about half the array the snapping removes most of the Sobol
+# balance (n = 50 of 64 is nearly the whole sweep). (3) The GP subsample seed differs between GP rows (it includes the
+# model key), so GP-vs-GP differences carry subsample noise wherever the cap binds.
+#
+# Outputs. The tables of the baseline run (see drift_forecast_spinal.yaml), stacked over samplings with three more
+# columns: sampling (sobol | full), n_per_sweep (64 for full) and draw (0 for full); contrasts are computed per
+# (n_per_sweep, draw). Figure: figures/context_sensitivity.svg (per model and n: summed-CRPS log ratio to the same
+# model's whole-array run, the named contrast, mean relative regret and central PIT coverage; mean over channels and
+# draws).
+#
+# Models, scores, origins and response: identical to drift_forecast_spinal.yaml (same params, so the same model_version).
+experiment: drift_forecast
+implants: [rat3_C6_300uA]
+muscles: null
+response: evoked
+data_root: ./data
+output_root: output/drift
+cells_root: output/cells
+tag: context_sensitivity
+seed: 42
+device: cuda
+origins:
+  first: 2
+  stride: 1
+gt_window_sweeps: 1
+context_sampling:
+  method: sobol
+  n_per_sweep: [10, 20, 30, 40, 50]
+  n_draws: 3
+  include_full_array: true
+run_models: null
+models:
+  tabpfn_v2_5_t: {n_estimators: 8}
+  tabpfn_v2_5: {n_estimators: 8}
+  recency: {n_estimators: 8, window_sweeps: 5}
+  gp_static: {adam_steps: 100, lr: 0.08, max_context: 1500}
+  gp_drift: {adam_steps: 100, lr: 0.08, max_context: 1500}
+  gp_forget: {adam_steps: 100, lr: 0.08, max_context: 1500}
+  persistence: {window_sweeps: 5, shrinkage: 1.0}
+contrasts:
+  - {a: tabpfn_v2_5_t, b: gp_static, role: named}
+  - {a: tabpfn_v2_5_t, b: tabpfn_v2_5, role: beside}
+  - {a: gp_drift, b: gp_static, role: extra}
+  - {a: gp_forget, b: gp_static, role: extra}
+scores:
+  crps_levels: 1000
+  log_score_bins: 10
+  log_score_floor: 1.0e-12
+  pit_bins: 10
+  pit_coverage: 0.8
+bootstrap:
+  n_boot: 10000
+  ci_level: 0.95

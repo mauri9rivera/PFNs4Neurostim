@@ -1,0 +1,414 @@
+"""Drift-forecast figures (Hyp E) on small synthetic tables: every figure renders, one illustration per channel, the
+candidates table has one row per channel, and the drift model identities in ``style.py`` hold.
+
+The end-to-end replot of a (fake-model) run is in ``tests/experiments/test_drift_forecast_replot.py``.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+import pandas as pd
+import pytest
+
+matplotlib.use("Agg")
+
+from pfns4neurostim.analysis import drift_forecast as df_an  # noqa: E402
+from pfns4neurostim.visualization import drift_forecast as viz  # noqa: E402
+from pfns4neurostim.visualization import style  # noqa: E402
+
+GRID = np.array([[i, j] for i in range(2) for j in range(3)], dtype=int)      # 6 electrodes on a 2 x 3 grid
+N_E, N_S = GRID.shape[0], 8
+ORIGINS = np.arange(2, N_S - 1)
+MODELS = ("tabpfn_v2_5_t", "gp_static", "gp_drift", "persistence")
+
+
+def make_cf(implant: str = "rat3_C5_200uA", muscle: str = "Left Biceps", models: tuple[str, ...] = MODELS,
+            seed: int = 0) -> viz.ChannelForecast:
+    """A channel with a rising response, a model-specific forecast bias and a few out-of-axis measurements."""
+    rng = np.random.default_rng(seed)
+    sweeps = np.arange(N_S)
+    base = 1.0 + 0.5 * np.arange(N_E)[None, :] + 0.2 * sweeps[:, None]          # [S, E]
+    measured = base + rng.normal(0, 0.05, base.shape)
+    measured[3, N_E - 1] += 5.0                                                 # above the axis (best electrode)
+    measured[4, :] = np.nan                                                     # a sweep nobody stimulated
+    gt = base.copy()
+    mean = {m: base[ORIGINS + 1] + 0.1 * i for i, m in enumerate(models)}
+    lo = {m: v - 0.25 for m, v in mean.items()}
+    hi = {m: v + 0.3 for m, v in mean.items()}
+    pick = {m: np.full(ORIGINS.size, N_E - 1 - (i % 2)) for i, m in enumerate(models)}
+    regret = {m: np.linspace(0.0, 0.3, ORIGINS.size) for m in models}
+    log_score = {m: np.full(ORIGINS.size, -1.0 - i) for i, m in enumerate(models)}
+    seen = np.stack([base[: k + 1].mean(axis=0) for k in ORIGINS])               # [K, E]
+    return viz.ChannelForecast(implant, muscle, GRID, sweeps, measured, gt, ORIGINS, mean, lo, hi, pick, regret,
+                               log_score, seen, 1, 0.8)
+
+
+def make_tables(implants: tuple[str, ...] = ("imp_a", "imp_b"), muscles: tuple[str, ...] = ("m0", "m1", "m2"),
+                models: tuple[str, ...] = MODELS, with_nan_regret: bool = True) -> dict[str, pd.DataFrame]:
+    """Score, origin, contrast and PIT tables with the columns of the experiment's tables."""
+    rng = np.random.default_rng(1)
+    rows, orows, hist = [], [], []
+    for implant in implants:
+        for muscle in muscles:
+            for i, m in enumerate(models):
+                rows.append(dict(implant=implant, muscle=muscle, model=m, n_targets=N_E * ORIGINS.size,
+                                 crps_sum=float(rng.uniform(0.5, 2.0)) * (1 + 0.1 * i),
+                                 mean_log_score=float(-1 - i - rng.random()), mean_regret_rel=float(rng.random() * 0.3),
+                                 pit_coverage=float(0.7 + 0.2 * rng.random())))
+                for k in ORIGINS:
+                    orows.append(dict(implant=implant, muscle=muscle, model=m, origin=int(k), pick=int(k) % N_E,
+                                      regret_rel=float(rng.random() * 0.2), n_targets=N_E,
+                                      crps_sum=float(rng.uniform(0.1, 0.5)) * (1 + 0.1 * i)))
+        for m in models:
+            counts = rng.integers(5, 20, size=10)
+            hist += [dict(implant=implant, model=m, bin=b, count=int(c), n=int(counts.sum())) for b, c in enumerate(counts)]
+    origins = pd.DataFrame(orows)
+    if with_nan_regret:
+        origins.loc[0, "regret_rel"] = np.nan
+    scores = pd.DataFrame(rows)
+    c_rows, cc_rows = [], []
+    pairs = [("named", "tabpfn_v2_5_t", "gp_static"), ("extra", "gp_drift", "gp_static")]
+    for role, a, b in pairs:
+        if a not in models or b not in models:
+            continue
+        for implant in implants:
+            piv = scores[scores["implant"] == implant].pivot(index="muscle", columns="model", values="crps_sum")
+            lr = np.log(piv[a] / piv[b])
+            cc_rows += [dict(implant=implant, role=role, a=a, b=b, muscle=mu, log_ratio=float(v)) for mu, v in lr.items()]
+            c_rows.append(dict(implant=implant, role=role, a=a, b=b, n_channels=len(lr), mean_log_ratio=float(lr.mean()),
+                               ci_low=float(lr.min()), ci_high=float(lr.max()), ci_level=0.95, n_boot=10))
+    return {"channel_scores": scores, "origins": origins, "pit_hist": pd.DataFrame(hist),
+            "contrasts": pd.DataFrame(c_rows, columns=["implant", "role", "a", "b", "n_channels", "mean_log_ratio", "ci_low",
+                                                       "ci_high", "ci_level", "n_boot"]),
+            "channel_contrasts": pd.DataFrame(cc_rows, columns=["implant", "role", "a", "b", "muscle", "log_ratio"])}
+
+
+def save(fig: matplotlib.figure.Figure, tmp_path: Path, name: str) -> list[str]:
+    paths = style.save_figure(fig, str(tmp_path), name)
+    assert paths == [str(tmp_path / f"{name}.svg")] and os.path.getsize(paths[0]) > 1000
+    assert [p.suffix for p in tmp_path.iterdir()] == [".svg"] or all(p.suffix == ".svg" for p in tmp_path.iterdir())
+    return paths
+
+
+# ------------------------------------------------------------------------------------------- illustration
+class TestIllustration:
+    def test_renders_one_svg_with_the_package_layout(self, tmp_path: Path) -> None:
+        fig = viz.plot_channel_illustration(make_cf())
+        titles = [ax.get_title() for ax in fig.axes if ax.get_title()]
+        assert titles[:4] == ["best electrode (#5)", "2nd best (#4)", "3rd best (#3)", "mean of the 3 best"]
+        # 4 top panels, 2 rows x (measured, ground truth, 3 models, data seen) maps, a colorbar and the footer
+        assert len(fig.axes) == 4 + 2 * (2 + 3 + 1) + 1 + 1
+        text = " ".join(t.get_text() for ax in fig.axes for t in ax.texts)
+        assert "not causal" in text and "central 80 % interval" in text and "quantiles of its bar distribution" in text
+        save(fig, tmp_path, "ill")
+
+    def test_model_labels_and_colours_come_from_style(self) -> None:
+        fig = viz.plot_channel_illustration(make_cf())
+        labels = {t.get_text() for t in fig.axes[-1].get_legend().get_texts()}
+        for m in style.DRIFT_ILLUSTRATION_MODELS:
+            assert any(style.model_label(m) in lab for lab in labels), m
+        assert not any("80 % interval" in lab and "band" in lab for lab in labels)   # an SD band, never an "interval"
+        line_colors = {ln.get_color() for ax in fig.axes[:4] for ln in ax.lines}
+        assert {style.model_color(m) for m in style.DRIFT_ILLUSTRATION_MODELS} <= line_colors
+
+    def test_only_present_models_are_drawn(self) -> None:
+        cf = make_cf(models=("gp_static", "gp_drift"))
+        fig = viz.plot_channel_illustration(cf)
+        assert len(fig.axes) == 4 + 2 * (2 + 2 + 1) + 1 + 1
+        with pytest.raises(ValueError, match="none of"):
+            viz.plot_channel_illustration(cf, models=("tabpfn_v2_5_t",))
+
+    def test_map_origins_and_n_top(self) -> None:
+        cf = make_cf()
+        fig = viz.plot_channel_illustration(cf, map_origins=[3], n_top=2)
+        assert [ax.get_title() for ax in fig.axes[:3]] == ["best electrode (#5)", "2nd best (#4)", "mean of the 2 best"]
+        with pytest.raises(ValueError, match="not in the channel"):
+            viz.plot_channel_illustration(cf, map_origins=[99])
+        with pytest.raises(ValueError, match="n_top"):
+            viz.plot_channel_illustration(cf, n_top=0)
+
+    def test_ring_sits_on_the_models_pick_and_star_on_the_ground_truth_best(self) -> None:
+        cf = make_cf()
+        fig = viz.plot_channel_illustration(cf, map_origins=[ORIGINS[-1]])
+        maps = [ax for ax in fig.axes if len(ax.collections) == 3
+                and isinstance(ax.collections[0], matplotlib.collections.QuadMesh)]   # mesh + star + ring
+        assert len(maps) == 3
+        star = maps[0].collections[1].get_offsets()[0]
+        np.testing.assert_allclose(star, GRID[int(np.nanargmax(cf.gt[ORIGINS[-1] + 1]))])
+        ring = maps[0].collections[2].get_offsets()[0]
+        np.testing.assert_allclose(ring, GRID[int(cf.pick["tabpfn_v2_5_t"][-1])])
+
+    def test_off_axis_measurements_are_drawn_as_triangles(self) -> None:
+        fig = viz.plot_channel_illustration(make_cf())
+        markers = {ln.get_marker() for ax in fig.axes[:4] for ln in ax.lines}
+        assert style.DRIFT_OFFSCALE_MARKERS[1] in markers
+
+    def test_undefined_ground_truth_everywhere_raises(self) -> None:
+        cf = make_cf()
+        bad = viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, np.full_like(cf.gt, np.nan),
+                                  cf.origins, cf.mean, cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+        with pytest.raises(ValueError, match="undefined everywhere"):
+            viz.plot_channel_illustration(bad)
+
+    @pytest.mark.parametrize("unit_scale", [False, True])
+    def test_band_is_the_stored_interval(self, unit_scale: bool) -> None:
+        """The top-row band of the best electrode spans the model's stored lo / hi bounds (on the drawn scale)."""
+        cf = make_cf(models=("gp_static",))
+        fig = viz.plot_channel_illustration(cf, models=["gp_static"], unit_scale=unit_scale)
+        band = fig.axes[0].collections[0].get_paths()[0].vertices                       # fill_between polygon
+        best = int(np.argmax(np.nanmean(cf.gt, 0)))
+        a, b = (np.nanmin(cf.measured), np.nanmax(cf.measured)) if unit_scale else (0.0, 1.0)
+        span = b - a if unit_scale else 1.0
+        assert band[:, 1].min() == pytest.approx((cf.lo["gp_static"][:, best].min() - a) / span)
+        assert band[:, 1].max() == pytest.approx((cf.hi["gp_static"][:, best].max() - a) / span)
+        assert fig.axes[0].get_ylabel() == style.axis_label("emg_response_unit" if unit_scale else "emg_response")
+
+    def test_unit_scaled_maps_measured_to_0_1_and_keeps_scores(self) -> None:
+        cf = make_cf()
+        u = viz.unit_scaled(cf)
+        assert np.nanmin(u.measured) == pytest.approx(0.0) and np.nanmax(u.measured) == pytest.approx(1.0)
+        span = np.nanmax(cf.measured) - np.nanmin(cf.measured)
+        for m in cf.mean:
+            np.testing.assert_allclose(u.hi[m] - u.lo[m], (cf.hi[m] - cf.lo[m]) / span)
+            np.testing.assert_array_equal(u.pick[m], cf.pick[m])
+            np.testing.assert_array_equal(u.log_score[m], cf.log_score[m])
+        flat = viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, np.full_like(cf.measured, 2.0), cf.gt,
+                                   cf.origins, cf.mean, cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+        with pytest.raises(ValueError, match="no spread"):
+            viz.unit_scaled(flat)
+
+    def test_unordered_interval_and_bad_coverage_raise(self) -> None:
+        cf = make_cf()
+        with pytest.raises(ValueError, match="lo > hi"):
+            viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, cf.gt, cf.origins, cf.mean,
+                                cf.hi, cf.lo, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+        with pytest.raises(ValueError, match="coverage"):
+            viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, cf.gt, cf.origins, cf.mean,
+                                cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 1.0)
+
+    def test_channel_forecast_validates_shapes(self) -> None:
+        cf = make_cf()
+        with pytest.raises(ValueError, match="measured has shape"):
+            viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured[:-1], cf.gt, cf.origins, cf.mean,
+                                cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+
+    def test_cells_without_a_forecast_are_grey_and_the_pick_ring_is_still_drawn(self, tmp_path: Path) -> None:
+        """A partial target sweep leaves electrodes without a forecast: NaN cells, grey, and a pick that may sit on one."""
+        cf = make_cf()
+        mean = {m: v.copy() for m, v in cf.mean.items()}
+        mean["gp_static"][-1, [0, int(cf.pick["gp_static"][-1])]] = np.nan          # last origin: the pick itself is NaN
+        cf = viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, cf.gt, cf.origins, mean, cf.lo,
+                                 cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+        fig = viz.plot_channel_illustration(cf, map_origins=[ORIGINS[-1]])
+        maps = [ax for ax in fig.axes if len(ax.collections) == 3
+                and isinstance(ax.collections[0], matplotlib.collections.QuadMesh)]
+        gp = [ax for ax in maps if ax.get_title().startswith("GP static")][0]
+        assert gp.collections[0].get_array().mask.sum() == 2                         # the two NaN cells are masked
+        assert gp.collections[0].get_cmap()(np.ma.masked)[:3] == matplotlib.colors.to_rgb(style.NEUTRAL_GREY)
+        np.testing.assert_allclose(gp.collections[2].get_offsets()[0], GRID[int(cf.pick["gp_static"][-1])])   # ring drawn
+        save(fig, tmp_path, "nan_cells")
+
+    def test_one_illustration_per_channel(self, tmp_path: Path) -> None:
+        channels = [make_cf("imp_a", m, seed=i) for i, m in enumerate(("m0", "m1", "m2"))]
+        for cf in channels:
+            style.save_figure(viz.plot_channel_illustration(cf), str(tmp_path), f"{cf.implant}__{cf.muscle}")
+        assert sorted(p.name for p in tmp_path.iterdir()) == [f"imp_a__m{i}.svg" for i in range(3)]
+
+
+# ------------------------------------------------------------------------------------------- summary figures
+class TestSummaries:
+    def test_score_strip_renders_without_a_crps_ratio(self, tmp_path: Path) -> None:
+        t = make_tables()
+        fig = viz.plot_forecast_scores(t["channel_scores"], nominal_coverage=0.8)
+        assert len(fig.axes) == len(style.DRIFT_SCORE_PANELS)
+        assert not any("CRPS" in ax.get_xlabel() for ax in fig.axes)
+        ylabels = [tl.get_text() for tl in fig.axes[0].get_yticklabels()]
+        assert ylabels == [style.model_label(m) for m in MODELS]
+        save(fig, tmp_path, "scores")
+
+    def test_response_ranges_match_the_display_scale(self) -> None:
+        trials = pd.DataFrame(dict(implant="i", muscle="m", sweep=[0, 0, 0, 1, 1], electrode=[0, 0, 1, 0, 1],
+                                   y=[1.0, 3.0, 5.0, 4.0, 10.0]))
+        r = viz.response_ranges(trials)
+        # (sweep, electrode) means: 2, 5, 4, 10 -> span 8
+        assert r.to_dict("records") == [dict(implant="i", muscle="m", response_range=8.0)]
+        with pytest.raises(ValueError, match="non-finite"):
+            viz.response_ranges(trials.assign(y=[1.0, np.nan, 5.0, 4.0, 10.0]))
+
+    def test_crps_per_range_is_absolute_and_refuses_a_missing_range(self) -> None:
+        t = make_tables()["channel_scores"]
+        ranges = t[["implant", "muscle"]].drop_duplicates().assign(response_range=2.0)
+        out = viz.crps_per_range(t, ranges)
+        np.testing.assert_allclose(out["crps_per_range"], t["crps_sum"] / t["n_targets"] / 2.0)
+        with pytest.raises(ValueError, match="response range"):
+            viz.crps_per_range(t, ranges.iloc[1:])
+
+    def test_crps_over_session_one_panel_per_implant(self, tmp_path: Path) -> None:
+        t = make_tables()
+        ranges = t["channel_scores"][["implant", "muscle"]].drop_duplicates().assign(response_range=2.0)
+        fig = viz.plot_crps_over_session(t["origins"], ranges, models=("tabpfn_v2_5_t", "gp_static", "absent"))
+        assert len(fig.axes) == 2
+        x = fig.axes[0].lines[0].get_xdata()
+        np.testing.assert_array_equal(x, ORIGINS + 1)                          # the forecast sweep
+        assert [ln.get_label() for ln in fig.axes[0].lines] == [style.model_label(m) for m in ("tabpfn_v2_5_t", "gp_static")]
+        save(fig, tmp_path, "session")
+        with pytest.raises(ValueError, match="none of"):
+            viz.plot_crps_over_session(t["origins"], ranges, models=("absent",))
+
+    def test_pit_histograms_one_panel_per_implant_and_model(self, tmp_path: Path) -> None:
+        t = make_tables()
+        fig = viz.plot_pit_histograms(t["pit_hist"])
+        assert len(fig.axes) == 2 * len(MODELS)
+        first = fig.axes[0].patches
+        assert len(first) == 10                                              # the histogram bars (10 PIT bins)
+        save(fig, tmp_path, "pit")
+
+    def test_cumulative_regret_counts_the_undefined_picks(self, tmp_path: Path) -> None:
+        t = make_tables(with_nan_regret=True)
+        fig = viz.plot_cumulative_regret(t["origins"])
+        notes = [tx.get_text() for ax in fig.axes for tx in ax.texts]
+        assert notes == [style.DRIFT_REGRET_UNDEFINED_NOTE.format(n=1)] * 2              # its implant + the pooled panel
+        assert len(fig.axes) == t["origins"]["implant"].nunique() + 1
+        # the running sum of a model line ends at the mean over channels of its total relative regret
+        d = t["origins"][(t["origins"]["implant"] == "imp_a") & (t["origins"]["model"] == MODELS[0])]
+        want = d.assign(r=d["regret_rel"].fillna(style.DRIFT_REGRET_UNDEFINED_VALUE)).groupby("muscle")["r"].sum().mean()
+        line = [ln for ln in fig.axes[0].lines if ln.get_label() == style.model_label(MODELS[0])][0]
+        assert line.get_ydata()[-1] == pytest.approx(want)
+        save(fig, tmp_path, "regret")
+
+    def test_cumulative_regret_one_channel_has_no_band(self) -> None:
+        t = make_tables(implants=("imp_a",), muscles=("m0",), with_nan_regret=False)
+        fig = viz.plot_cumulative_regret(t["origins"])
+        assert not [c for c in fig.axes[0].collections]
+
+    def test_cumulative_regret_pooled_panel_and_band_free_models(self) -> None:
+        """The pooled panel's line at forecast number k is the mean over every channel of its running sum after k
+        forecasts; GP static has a line but no band."""
+        t = make_tables(with_nan_regret=False)
+        o = t["origins"]
+        model = [m for m in MODELS if m not in style.DRIFT_REGRET_NO_BAND_MODELS][0]
+        fig = viz.plot_cumulative_regret(o, models=[model, "gp_static"] if "gp_static" in set(o["model"]) else [model])
+        pooled = fig.axes[-1]
+        line = pooled.lines[0]
+        d = o[o["model"] == model].sort_values("origin")
+        per_channel = d.groupby(["implant", "muscle"])["regret_rel"].apply(lambda r: r.cumsum().to_numpy())
+        k_max = min(len(v) for v in per_channel)
+        want = np.mean([v[k_max - 1] for v in per_channel])
+        assert line.get_xdata()[k_max - 1] == k_max and line.get_ydata()[k_max - 1] == pytest.approx(want)
+        if "gp_static" in set(o["model"]):
+            for ax in fig.axes:
+                assert len(ax.collections) == 1                                          # only the other model's band
+
+
+# ------------------------------------------------------------------------------------------- candidates
+def make_trials(implants: tuple[str, ...] = ("imp_a", "imp_b"), muscles: tuple[str, ...] = ("m0", "m1", "m2")) -> pd.DataFrame:
+    rows = []
+    for ii, implant in enumerate(implants):
+        for mi, muscle in enumerate(muscles):
+            for s in range(N_S):
+                for e in range(N_E):
+                    # m0 rises monotonically, m1 falls, m2 is flat: |rho| = 1, 1, undefined
+                    y = (1.0 + 0.3 * s) * (e + 1) if mi == 0 else (3.0 - 0.2 * s) * (e + 1) if mi == 1 else float(e + 1)
+                    rows.append(dict(implant=implant, muscle=muscle, sweep=s, electrode=e, y=y))
+    return pd.DataFrame(rows)
+
+
+class TestCandidates:
+    def _table(self, **kw: object) -> pd.DataFrame:
+        t = make_tables()
+        return df_an.candidates_table(make_trials(), t["channel_scores"], t["origins"], a="tabpfn_v2_5_t", b="gp_static",
+                                      gp_models=("gp_static", "gp_drift"), n_top=3, quarter_fraction=0.25, **kw)
+
+    def test_one_row_per_channel_sorted_by_score(self) -> None:
+        c = self._table()
+        assert len(c) == 6 and set(zip(c["implant"], c["muscle"])) == {(i, m) for i in ("imp_a", "imp_b") for m in ("m0", "m1", "m2")}
+        assert c["score"].is_monotonic_decreasing and list(c["rank_overall"]) == list(range(1, 7))
+        assert sorted(c.groupby("implant")["rank_in_implant"].apply(list).iloc[0]) == [1, 2, 3]
+
+    def test_drift_magnitude_columns(self) -> None:
+        c = self._table().set_index(["implant", "muscle"])
+        assert c.loc[("imp_a", "m0"), "rho_top"] == pytest.approx(1.0) and c.loc[("imp_a", "m1"), "rho_top"] == pytest.approx(-1.0)
+        assert np.isnan(c.loc[("imp_a", "m2"), "rho_top"])                     # a flat channel has no monotonicity
+        assert c.loc[("imp_a", "m0"), "fold_last_first"] > 1.0 > c.loc[("imp_a", "m1"), "fold_last_first"]
+        assert c.loc[("imp_a", "m2"), "fold_last_first"] == pytest.approx(1.0)
+
+    def test_named_contrast_columns_match_the_tables(self) -> None:
+        t = make_tables()
+        c = self._table().set_index(["implant", "muscle"])
+        s = t["channel_scores"].set_index(["implant", "muscle", "model"])
+        key = ("imp_b", "m1")
+        want = s.loc[(*key, "tabpfn_v2_5_t"), "mean_log_score"] - s.loc[(*key, "gp_static"), "mean_log_score"]
+        assert c.loc[key, "logscore_gap"] == pytest.approx(want)
+        cc = t["channel_contrasts"]
+        lr = cc[(cc["implant"] == "imp_b") & (cc["muscle"] == "m1") & (cc["role"] == "named")]["log_ratio"].iloc[0]
+        assert c.loc[key, "crps_log_ratio"] == pytest.approx(lr)
+        best_gp = max(s.loc[(*key, m), "mean_log_score"] for m in ("gp_static", "gp_drift"))
+        assert c.loc[key, "logscore_gap_vs_best_gp"] == pytest.approx(
+            s.loc[(*key, "tabpfn_v2_5_t"), "mean_log_score"] - best_gp)
+        assert 0.0 <= c.loc[key, "pick_disagreement"] <= 1.0
+
+    def test_held_implants_keep_their_numbers_but_are_not_ranked(self) -> None:
+        t = make_tables()
+        kw = dict(a="tabpfn_v2_5_t", b="gp_static", gp_models=("gp_static", "gp_drift"), n_top=3, quarter_fraction=0.25)
+        free = df_an.candidates_table(make_trials(), t["channel_scores"], t["origins"], **kw)
+        held = df_an.candidates_table(make_trials(), t["channel_scores"], t["origins"], held_implants=("imp_a",), **kw)
+        assert len(held) == len(free) == 6 and not free["held"].any()
+        h = held[held["held"]]
+        assert set(h["implant"]) == {"imp_a"} and h["score"].isna().all() and h["rank_overall"].isna().all()
+        assert h["rank_in_implant"].isna().all() and h["rho_top"].notna().sum() >= 2           # numbers kept
+        assert list(held["held"]) == [False] * 3 + [True] * 3                                # held rows sort last
+        live = held[~held["held"]]
+        assert list(live["rank_overall"]) == [1, 2, 3] and live["score"].is_monotonic_decreasing
+        assert set(live["implant"]) == {"imp_b"}
+
+    def test_missing_models_give_nan_not_an_error(self) -> None:
+        t = make_tables(models=("gp_static", "gp_drift"))
+        c = df_an.candidates_table(make_trials(), t["channel_scores"], t["origins"], a="tabpfn_v2_5_t", b="gp_static",
+                                   gp_models=("gp_static", "gp_drift"), n_top=3, quarter_fraction=0.25)
+        assert len(c) == 6 and c["logscore_gap"].isna().all() and c["crps_log_ratio"].isna().all()
+        flat = c["muscle"] == "m2"                                             # no monotonicity, no gap: unranked
+        assert c.loc[~flat, "score"].notna().all() and c.loc[flat, "score"].isna().all()
+
+    def test_argument_validation(self) -> None:
+        with pytest.raises(ValueError, match="n_top"):
+            df_an.drift_magnitude(make_trials(), 0, 0.25)
+        with pytest.raises(ValueError, match="quarter_fraction"):
+            df_an.drift_magnitude(make_trials(), 3, 0.9)
+
+
+# ------------------------------------------------------------------------------------------- style identities
+class TestDriftModelStyle:
+    EXPECTED = {"tabpfn_v2_5_t": "TabPFN-2.5 + t", "tabpfn_v2_5": "TabPFN-2.5", "recency": "Recency", "gp_static": "GP static",
+                "gp_drift": "GP drift", "gp_forget": "GP forget", "persistence": "Persistence"}
+
+    def test_labels_families_and_order(self) -> None:
+        for key, label in self.EXPECTED.items():
+            assert style.model_label(key) == label
+        fam = {k: style.model_style(k).family for k in self.EXPECTED}
+        assert fam == {"tabpfn_v2_5_t": "pfn", "tabpfn_v2_5": "pfn", "recency": "pfn", "gp_static": "gp", "gp_drift": "gp",
+                       "gp_forget": "gp", "persistence": "baseline"}
+        assert set(style.DRIFT_MODEL_ORDER) == set(self.EXPECTED)
+        assert style.model_color("persistence") == style.NEUTRAL_GREY
+        assert style.model_style("tabpfn_v2_5_t").linestyle == "-" and style.model_style("gp_static").linestyle != "-"
+
+    def test_adding_the_drift_models_moved_no_existing_colour(self) -> None:
+        pinned = {"tabpfn_v2_5": "#0072B2", "gp_mll": "#D55E00", "gp_naive": "#7B970C", "gp_bayes": "#F15555",
+                  "gp_oracle": "#943838", "gp_mll_frozen": "#DF9068", "gp_deep_kernel": "#5C5923", "gp_mll_lbfgs": "#CA982B"}
+        for key, color in pinned.items():
+            assert style.model_color(key) == color, key
+
+    def test_drift_gps_are_distinct_from_each_other_and_from_the_gp_anchor(self) -> None:
+        drift_gps = ("gp_static", "gp_drift", "gp_forget")
+        cols = [style.model_color(k) for k in drift_gps]
+        for i in range(3):
+            for j in range(i + 1, 3):
+                assert style.perceptual_distance(cols[i], cols[j]) >= 25.0
+            assert style.perceptual_distance(cols[i], style.ANCHOR_GP) >= 25.0
+
+    def test_implant_colours_are_an_ordered_series(self) -> None:
+        c = style.implant_colors(["a", "b", "c", "d"])
+        assert len(set(c.values())) == 4 and list(c) == ["a", "b", "c", "d"]
+        assert style.implant_colors(["only"]) == {"only": style.implant_colors(["only", "x"])["only"]}

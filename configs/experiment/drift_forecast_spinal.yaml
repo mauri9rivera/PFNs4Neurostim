@@ -9,7 +9,8 @@
 # every trial of sweeps <= k and forecasts every stimulation of sweep k + 1 (the predictive of a new observation, raw-EMG
 # scale). Origins: k = 2, 3, ..., S - 1 (origins.first = 2, origins.stride = 1; S = the session's last sweep); ONE
 # origin set is shared by every model row of a channel. Inputs: electrode position (p0, p1) MinMax-scaled over the full
-# electrode grid, the raw sweep index t (never rescaled), and the response y. Response: `evoked`, the unfiltered per-trial
+# electrode grid, the raw sweep index t (each model owns its time encoding: TabPFN reads raw t, the GP rows scale it
+# to [0, 1] over the context window), and the response y. Response: `evoked`, the unfiltered per-trial
 # evoked peak, no isvalid filter, raw-EMG scale (not log-transformed).
 #
 # Estimand (per implant). For each channel c, the log ratio of the summed CRPS of two models over ALL rolling origins and
@@ -47,17 +48,26 @@
 # counts per implant x model.
 #
 # Data. The four rat3 implants (the experimenter's drift label, 2026-11-22). rat3 C4 300 uA: its first 96 stimulations
-# (one complete sweep, then a 32-electrode partial sweep) await a question to the collaborator (gain and floor drop ~100x
-# and ~40x there with flat baseline noise); the C4 rows are read ONLY after the answer.
+# (one complete sweep, then a 32-electrode partial sweep) show gain and floor drops of ~100x and ~40x with flat baseline
+# noise, which may be stimulation not delivered. Amended 2026-11-26 (user): they stay in the data and the C4 rows are read
+# now; the question to the collaborator is still open, and the text flags C4 as provisional until it is answered.
 #
 # Disclosure. The distributional headline (next-sweep predictive scored by CRPS and the causal-bin log score) was chosen
 # after the drift package's rat3 forecasts were read; the text states this.
 #
 # Models. Every model's params go verbatim to build_drift_model (models/drift.py, task-plan Step 3), which rejects an
-# unknown one. time_lengthscale_floor = 0.2 sweeps (Step 3: below it adjacent sweeps are uncorrelated, so it binds only on
-# "no temporal correlation" fits; a numerical guard, not a prior); the cell cache
-# keys it and the model version, so a change never reuses a stale cell. The GP rows are the converged L-BFGS GP (no
-# hyperparameter prior, a floor only), so no Adam-100 number is reused.
+# unknown one; the cell cache keys them and the model version, so a change never reuses a stale cell. GP rows (amended
+# 2026-11-25, user): the neural_drift package's GP (docs/neural_drift/code/drpfn_neurostim/gp.py with stage_models.py's
+# settings), replacing the converged multi-start L-BFGS GP whose restarts often disagreed on rat3: Matern-5/2 ARD in
+# space, type-II ML by Adam from gpytorch defaults, 100 steps at lr 0.08, one start, no priors, context subsampled to
+# 1,500 points, t scaled to [0, 1] over the context window inside the model, y standardised on the context. Two declared
+# deviations toward the exact GP: exact Cholesky up to 1,500 rows (the package used CG above 800) and the exact predictive
+# variance (package: fast_pred_var). The fits are fresh; no number cached by the package is reused. A fixed 100-step budget
+# is not checked for convergence (P0.10 found Adam-100 unconverged for gp_mll): every GP cell records the loss change over
+# its last 10 steps and the final gradient.
+#
+# Amendment disclosure. The GP block above was changed after the first reading of rat3 C5 200 uA (all seven rows); the
+# estimand, contrasts, scores and origins are unchanged.
 experiment: drift_forecast
 implants: [rat3_C4_300uA, rat3_C5_200uA, rat3_C5_350uA, rat3_C6_300uA]
 muscles: null            # null = every EMG channel of the implant; a list of muscle names splits a run
@@ -72,14 +82,15 @@ origins:
   first: 2
   stride: 1
 gt_window_sweeps: 1      # electrode-choice ground truth: sweeps k + 1 -/+ 1
+context_sampling: null   # whole array (every stimulation of sweeps <= k); see drift_forecast_context_sensitivity_spinal.yaml
 run_models: null         # null = every model below; a list computes only those (tables then hold only those rows)
 models:
   tabpfn_v2_5_t: {n_estimators: 8}
   tabpfn_v2_5: {n_estimators: 8}
   recency: {n_estimators: 8, window_sweeps: 5}
-  gp_static: {n_restarts: 5, max_cholesky_size: 4096}
-  gp_drift: {n_restarts: 5, max_cholesky_size: 4096, time_lengthscale_floor: 0.2}    # Step 3: 0.2 sweeps, adjacent-sweep corr. < 1e-2 below it (guard, not a prior)
-  gp_forget: {n_restarts: 5, max_cholesky_size: 4096, time_lengthscale_floor: 0.2}   # Step 3: same guard
+  gp_static: {adam_steps: 100, lr: 0.08, max_context: 1500}     # neural_drift package GP (amended 2026-11-25)
+  gp_drift: {adam_steps: 100, lr: 0.08, max_context: 1500}
+  gp_forget: {adam_steps: 100, lr: 0.08, max_context: 1500}
   persistence: {window_sweeps: 5, shrinkage: 1.0}
 contrasts:
   - {a: tabpfn_v2_5_t, b: gp_static, role: named}

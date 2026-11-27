@@ -1,0 +1,22 @@
+# *Within-session drift tracking* (archival paper, Hyp E; task-plan Step 7). Inputs and layout only: every number is
+# read from the runs below; nothing is fitted. Figure plan: research_design section 0.
+#
+#   python scripts/drift_tracking_figure.py --config configs/paper/within_session_drift_tracking.yaml
+#
+# Layout (user, 2026-11-26): row 1 = (a) per-channel normalized sweep means of rat3 C6 300 uA (drift_diagnostics run)
+# beside (b) the mean rank of the score models over the 32 channels (drift_forecast baseline run; recency and
+# persistence left out); row 2 = (c) the example forecast, C6 Right Wrist Flexor (kept by the user), mean of its
+# strongest electrodes on the 0-1 display scale.
+diagnostics_run: output/drift_diagnostics/spinal/baseline
+forecast_run: output/drift/spinal/baseline
+sweep_mean_implants: [rat3_C6_300uA]
+example: {implant: rat3_C6_300uA, muscle: Right Wrist Flexor}
+example_models: [tabpfn_v2_5_t, gp_static, gp_drift]
+example_n_top: 3
+score_models: [tabpfn_v2_5_t, tabpfn_v2_5, gp_static, gp_drift, gp_forget]   # (c) ranks are among these models only
+provisional_implants: [rat3_C4_300uA]   # the C4 question to the experimenter is still open (task plan Step 2)
+data_root: null              # null = the forecast run's data_root
+out_dir: output/paper-draft
+name: within_session_drift_tracking
+formats: [svg]
+panel_letters: true
