@@ -22,7 +22,7 @@
 #SBATCH --time=12:00:00
 set -euo pipefail
 
-EXPERIMENT="${1:?usage: sbatch scripts/run_single.sh <mechanism> <config.yaml> [key=value ...]}"
+EXPERIMENT="${1:?usage: sbatch scripts/run_single.sh <mechanism|bed_reconstruction> <config.yaml> [key=value ...]}"
 CONFIG="${2:?missing config.yaml}"
 shift 2 || true
 
@@ -36,5 +36,5 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 
 job_activate
 job_stage_data "${CONFIG}"
-srun python -m pfns4neurostim "${EXPERIMENT}" --config "${CONFIG}" --set "dataset.data_root=${STAGED_ROOT}" "$@"
+srun python -m pfns4neurostim "${EXPERIMENT}" --config "${CONFIG}" --set "${DATA_ROOT_KEY:-dataset.data_root}=${STAGED_ROOT}" "$@"
 echo "[run_single] done: ${EXPERIMENT} ${CONFIG}"
