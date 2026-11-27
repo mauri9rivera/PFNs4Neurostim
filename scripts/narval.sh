@@ -7,7 +7,7 @@
 # appends the exact remote command and its outcome to a local audit log, so every state change is reviewable afterwards.
 #
 #   bash scripts/narval.sh open | status | close
-#   bash scripts/narval.sh queue | logs <jobid> [--tail N] | sacct <jobid> | eff <jobid> | share | avail | quota
+#   bash scripts/narval.sh queue | logs <jobid> [--tail N] | sacct <jobid> | eff <jobid> | share | avail | quota | watch [s]
 #   bash scripts/narval.sh run -- <read-only cmd>
 #   bash scripts/narval.sh pull [subpath under output/]              # results Narval -> local (scripts/export_results.sh)
 #   bash scripts/narval.sh do pull                                   # git pull --ff-only + submodule update in the cluster checkout

@@ -16,6 +16,7 @@
 #                                             # the per-lane CLUSTER DIAGNOSTICS block (the only GPU source)
 #   bash scripts/mila.sh share                # your fairshare and the priority of your pending jobs
 #   bash scripts/mila.sh report [YYYY-MM-DD]  # raw rows for the per-job efficiency table: pipe into scripts/cluster_report.py
+#   bash scripts/mila.sh watch [seconds] | watch --once   # terminal dashboard (default 60 s, floor 30 s), read-only
 #   bash scripts/mila.sh submit <script> <config> [extra args]   # prints only
 set -euo pipefail
 
@@ -114,6 +115,95 @@ cmd_report() {
   remote "echo '##CLUSTER ${MILA_HOST}'; sacct -S ${since} -P -n -o JobID,JobName,State,Elapsed,Timelimit,AllocCPUS,ReqMem,TotalCPU,CPUTime,MaxRSS,AllocTRES%80,ExitCode; echo '##DIAG'; cd ${MILA_REMOTE_REPO}/logs && find . -maxdepth 1 -name '*.out' -newermt '${since}' -exec grep -H -E 'EFFICIENCY GRADE|GPU Mem|GPU Util|Throughput' {} +"
 }
 
+#: Dashboard refresh (s): default and floor. Every poll hits slurmctld, which every user of the cluster shares.
+WATCH_DEFAULT_S=60
+WATCH_MIN_S=30
+#: Columns of the dashboard's last-log-line field.
+WATCH_LOG_CHARS=70
+
+# One read-only round trip: one line per job, '|'-separated:
+#   id|name|state|elapsed|limit|cpus|mem|reason|AveCPU|MaxRSS|lanes_done/lanes|last log line
+# AveCPU / MaxRSS come from sstat: step .0 when the job launched its work with srun (run_single.sh), else the .batch
+# step (lanes run inside it, so its cgroup counts them all); a pending job has none. "lanes done" counts lane logs that printed their final compute-only line.
+watch_snapshot() {
+  remote "cd ${MILA_REMOTE_REPO} && squeue --me -h -o '%i|%j|%T|%M|%l|%C|%m|%R' | while IFS='|' read -r id rest; do
+    st=''; ld=''; last=''
+    case \"\${rest}\" in *'|RUNNING|'*)
+      st=\$(sstat -n -P -j \${id}.0 -o AveCPU,MaxRSS 2>/dev/null | head -n 1)
+      [ -n \"\${st}\" ] || st=\$(sstat -n -P -j \${id}.batch -o AveCPU,MaxRSS 2>/dev/null | head -n 1)
+      n=\$(ls logs/lane*_\${id}.out 2>/dev/null | wc -l)
+      if [ \"\${n}\" -gt 0 ]; then ld=\"\$(grep -l 'compute-only (' logs/lane*_\${id}.out 2>/dev/null | wc -l)/\${n}\"; fi
+      f=\$(ls -t logs/*_\${id}.out 2>/dev/null | head -n 1)
+      [ -n \"\${f}\" ] && last=\$(grep -v -i -e 'warn' -e '^[[:space:]]*\$' \"\${f}\" | tail -n 1 | cut -c1-${WATCH_LOG_CHARS} | tr '|' '/')
+    ;; esac
+    echo \"\${id}|\${rest}|\${st:-|}|\${ld}|\${last}\"
+  done"
+}
+
+# Format the snapshot: elapsed / limit, live CPU efficiency (AveCPU / (cores x elapsed): the share of reserved cores
+# that worked), MaxRSS / requested memory, the pending reason in words. Pure awk on the local side.
+watch_format() {
+  awk -F'|' -v now="$(date '+%Y-%m-%d %H:%M:%S')" -v host="${MILA_HOST}" '
+    function secs(t,   d, n, a, s) {           # [D-]HH:MM:SS, MM:SS or MM:SS.sss -> seconds; "" -> -1
+      if (t == "" || t == "INVALID" || t == "UNLIMITED") return -1
+      d = 0; if (index(t, "-")) { split(t, a, "-"); d = a[1]; t = a[2] }
+      n = split(t, a, ":"); s = 0
+      for (i = 1; i <= n; i++) s = s * 60 + a[i]
+      return d * 86400 + s
+    }
+    function bytes(m,   u, v) {                # 5280044K / 32G / 12000M -> bytes
+      if (m == "") return -1
+      u = substr(m, length(m)); v = substr(m, 1, length(m) - 1) + 0
+      if (u == "K") return v * 1024; if (u == "M") return v * 1048576
+      if (u == "G") return v * 1073741824; if (u == "T") return v * 1099511627776
+      return m + 0
+    }
+    function why(r) {
+      if (r ~ /Priority/) return "waiting its turn (fairshare)"
+      if (r ~ /Dependency/) return "waits for another job"
+      if (r ~ /Resources/) return "next in line, no free node"
+      if (r ~ /QOSMax|AssocGrp|AssocMax/) return "a per-user / group cap: " r
+      if (r ~ /BeginTime/) return "requeued, starts later"
+      return r
+    }
+    BEGIN { printf "%s  %s  (GPU utilisation is not in Slurm accounting: see W&B or the CLUSTER DIAGNOSTICS block)\n\n", host, now
+            printf "%-9s %-16s %-3s %-17s %5s %5s %-12s %s\n", "JOBID", "NAME", "ST", "ELAPSED/LIMIT", "CPU%", "MEM%", "LANES", "LAST LOG LINE / REASON" }
+    {
+      id = $1; name = substr($2, 1, 16); state = $3; el = $4; lim = $5; cpus = $6; mem = $7; reason = $8
+      avecpu = $9; maxrss = $10; lanes = $11; last = $12
+      st = (state == "RUNNING") ? "R" : (state == "PENDING") ? "PD" : substr(state, 1, 3)
+      cpu = "-"; m = "-"
+      e = secs(el); a = secs(avecpu)
+      if (state == "RUNNING" && e > 0 && a >= 0) cpu = sprintf("%d", 100 * a / (e * cpus))
+      if (state == "RUNNING" && maxrss != "") m = sprintf("%d", 100 * bytes(maxrss) / bytes(mem))
+      tail_txt = (state == "RUNNING") ? last : why(reason)
+      printf "%-9s %-16s %-3s %-17s %5s %5s %-12s %s\n", id, name, st, el "/" lim, cpu, m, lanes, tail_txt
+      n++
+    }
+    END { if (n == 0) print "(no jobs in the queue)" }'
+}
+
+cmd_watch() {
+  # Terminal dashboard: `watch [seconds]` refreshes in place; `watch --once` prints one snapshot. Read-only.
+  local interval="${1:-${WATCH_DEFAULT_S}}" out
+  if [ "${interval}" = "--once" ]; then
+    out=$(watch_snapshot) || { log "socket down or query failed; run 'status'."; exit 1; }
+    printf '%s\n' "${out}" | watch_format
+    return 0
+  fi
+  [[ "${interval}" =~ ^[0-9]+$ ]] || { log "usage: watch [seconds >= ${WATCH_MIN_S}] | watch --once"; exit 2; }
+  if [ "${interval}" -lt "${WATCH_MIN_S}" ]; then
+    log "refresh raised to ${WATCH_MIN_S} s: every poll hits the shared scheduler."; interval="${WATCH_MIN_S}"
+  fi
+  while true; do
+    out=$(watch_snapshot) || { log "socket down or query failed; stopping (reopen it, then rerun watch)."; exit 1; }
+    [ -t 1 ] && printf '\033[H\033[2J'
+    printf '%s\n' "${out}" | watch_format
+    printf '\nrefresh every %ss, Ctrl-C to quit\n' "${interval}"
+    sleep "${interval}"
+  done
+}
+
 cmd_avail() { remote 'sinfo -o "%P %a %l %D %G" | head -20; savail 2>/dev/null || true'; }
 cmd_quota() { remote "${REMOTE_QUOTA_CMD}"; }
 
@@ -138,8 +228,9 @@ case "${sub}" in
   eff) cmd_eff "$@" ;;
   share) cmd_share ;;
   report) cmd_report "$@" ;;
+  watch) cmd_watch "$@" ;;
   avail) cmd_avail ;;
   quota) cmd_quota ;;
   submit) cmd_submit "$@" ;;
-  *) sed -n 2,18p "$0"; exit 2 ;;
+  *) sed -n 2,19p "$0"; exit 2 ;;
 esac
