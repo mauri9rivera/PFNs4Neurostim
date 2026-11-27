@@ -79,6 +79,9 @@ _DESIGN_KEYS: dict[str, set[str]] = {
     "fixed": {"name", "kind", "rule"},
 }
 _TABLES: tuple[str, ...] = ("steps", "cells", "sequences", "held_out")
+#: Concurrent cache reads of :meth:`CellStore.prefetch` (``--read-workers``; 0 or 1 = serial). Reads are latency-bound
+#: on a cluster filesystem (~200 ms per file open measured on Narval scratch, 2026-11-27), so threads, not cores.
+DEFAULT_READ_WORKERS: int = 32
 
 
 @dataclass(frozen=True)
@@ -423,8 +426,26 @@ def shard_tasks(tasks: Sequence[ReconTask], shard: tuple[int, int] | None) -> li
     return ordered if shard is None else ordered[shard[0]::shard[1]]
 
 
+def _cell_requests(cfg: BedReconstructionConfig, tasks: Sequence[ReconTask],
+                   plan: Sequence[tuple[Any, Sequence[str]]]) -> list[tuple[str, str, dict[str, Any]]]:
+    """``(dataset, experiment, identity)`` of every design and reconstruction cell of the run (for the prefetch).
+
+    Every identity is known before any cell is read: a reconstruction cell's identity is its design's identity plus the
+    reconstructor, never the design's result.
+    """
+    requests: list[tuple[str, str, dict[str, Any]]] = []
+    for task in tasks:
+        protected = sorted({int(s) for r in cfg.fixed_rules() for s in rc.fixed_rule_sites(task, r)})
+        split = rc.split_task(task, float(cfg.raw["held_out"]["fraction"]), cfg.seed, protected)
+        for cell, recons in plan:
+            d_id = _design_identity(cfg, task, split, cell)
+            requests.append((task.dataset, _DESIGN_EXPERIMENT, d_id))
+            requests.extend((task.dataset, _RECON_EXPERIMENT, _recon_identity(cfg, d_id, r)) for r in recons)
+    return requests
+
+
 def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: tuple[int, int] | None = None,
-        compute_only: bool = False) -> str:
+        compute_only: bool = False, read_workers: int = DEFAULT_READ_WORKERS) -> str:
     """Build the tasks, compute (or harvest) every cell, write the tables and figures.
 
     Cluster use (2026-11-27), as ``bo_benchmark``: lanes run ``--shard i/n`` (compute only: cells go to the cache and
@@ -436,6 +457,7 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
         store: Cell cache; default = ``cells_root`` with caching on.
         shard: ``(i, n)``: only every n-th task (in task-id order) from ``i``. Implies ``compute_only``.
         compute_only: Compute and cache cells; write no tables or figures, only a shard record.
+        read_workers: Concurrent cache reads before the loop (:meth:`CellStore.prefetch`); ``<= 1`` reads serially.
 
     Returns:
         The run directory.
@@ -452,6 +474,11 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
     held_rows: list[dict[str, Any]] = []
     plan = enumerate_cells(cfg)
     print(f"[bed_reconstruction] {len(tasks)} task(s) x {len(plan)} design cell(s)", flush=True)
+    if store.enabled and int(read_workers) > 1:
+        t0 = time.time()
+        n_pre = store.prefetch(_cell_requests(cfg, tasks, plan), int(read_workers))
+        print(f"[bed_reconstruction] prefetched {n_pre} cached cell(s) with {int(read_workers)} reader(s) in "
+              f"{time.time() - t0:.0f} s", flush=True)
     for task in tasks:
         protected = sorted({int(s) for r in cfg.fixed_rules() for s in rc.fixed_rule_sites(task, r)})
         split = rc.split_task(task, float(cfg.raw["held_out"]["fraction"]), cfg.seed, protected)
@@ -564,6 +591,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="run only every N-th task from I (compute-only; cluster lanes)")
     p.add_argument("--compute-only", action="store_true", help="cache cells, write only a shard record")
     p.add_argument("--only-cached", action="store_true", help="assemble tables and figures from cached cells only")
+    p.add_argument("--read-workers", type=int, default=DEFAULT_READ_WORKERS,
+                   help=f"concurrent cache reads before the run (default {DEFAULT_READ_WORKERS}; 0 or 1 = serial)")
     args = p.parse_args(list(argv) if argv is not None else None)
     if args.only_cached and (args.shard is not None or args.compute_only or args.no_cache):
         p.error("--only-cached assembles everything: it excludes --shard, --compute-only and --no-cache.")
@@ -573,5 +602,5 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(path)
         return 0
     store = CellStore(str(cfg.raw["cells_root"]), enabled=not args.no_cache, only_cached=args.only_cached)
-    print(run(cfg, store, shard=args.shard, compute_only=args.compute_only))
+    print(run(cfg, store, shard=args.shard, compute_only=args.compute_only, read_workers=args.read_workers))
     return 0

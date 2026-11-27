@@ -379,3 +379,15 @@ def test_shard_lanes_then_only_cached_assembly(tmp_path: Any, toy_builder: None)
 def test_cli_rejects_only_cached_with_shard(tmp_path: Any, toy_builder: None) -> None:
     with pytest.raises(SystemExit):
         br.main(["--config", _write_config(tmp_path), "--only-cached", "--shard", "0/2"])
+
+
+def test_parallel_prefetch_assembles_identical_tables(tmp_path: Any, toy_builder: None) -> None:
+    """The threaded prefetch serves every cell of an assembly and changes nothing in the tables."""
+    cfg = br.load_bed_reconstruction_config(_write_config(tmp_path))
+    br.run(cfg, read_workers=0)
+    serial = pd.read_csv(os.path.join(cfg.run_dir, "tables", "cells.csv"))
+    store = CellStore(str(cfg.raw["cells_root"]), only_cached=True)
+    br.run(cfg, store, read_workers=8)
+    assert store.hits == len(serial) + 2 * (2 * 2 + 1) and store.not_cached == 0 and not store.preloaded
+    parallel = pd.read_csv(os.path.join(cfg.run_dir, "tables", "cells.csv"))
+    pd.testing.assert_frame_equal(serial, parallel)

@@ -36,8 +36,9 @@ import os
 import pickle
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from . import pickle_compat as _pickle_compat
 
@@ -179,19 +180,44 @@ def claim_cell(cell_json: str, ttl_s: float) -> bool:
     if _claim_is_live(path, ttl_s, me):
         return False
     # stale: remove it and race for a fresh link, so at most one lane wins the takeover too
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+    if not _remove_claim_file(path):
+        return False                        # another lane holds it open (Windows): leave the cell to that lane
     return _link_claim(path, me)
 
 
+#: Attempts and pause (s) of a claim removal that another process holds open. Windows refuses to delete a file another
+#: lane is reading (``WinError 32``); the reader closes it within milliseconds. Found 2026-11-27 with three local lanes.
+_REMOVE_ATTEMPTS: int = 20
+_REMOVE_PAUSE_S: float = 0.05
+
+
+def _remove_claim_file(path: str) -> bool:
+    """Delete a claim file, retrying while another process holds it open.
+
+    Args:
+        path: Claim file.
+
+    Returns:
+        ``True`` if the file is gone (removed here or already missing); ``False`` if it stayed locked through every
+        attempt (it then expires after the claim lifetime, so a cell is delayed, never lost).
+    """
+    for _ in range(_REMOVE_ATTEMPTS):
+        try:
+            os.remove(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            time.sleep(_REMOVE_PAUSE_S)
+    return False
+
+
 def release_claim(cell_json: str) -> None:
-    """Remove this cell's claim (after the cell was saved or failed); a missing claim is not an error."""
-    try:
-        os.remove(cell_json + CLAIM_SUFFIX)
-    except FileNotFoundError:
-        pass
+    """Remove this cell's claim (after the cell was saved or failed); a missing claim is not an error.
+
+    A claim another process holds open past every retry is left in place and expires after its lifetime.
+    """
+    _remove_claim_file(cell_json + CLAIM_SUFFIX)
 
 
 def _write_json_file(path: str, obj: Mapping[str, Any]) -> None:
@@ -300,6 +326,7 @@ class CellStore:
         claimed_elsewhere: Misses skipped because another lane held the claim (work-pool mode).
         not_cached: Misses skipped by ``only_cached``: a non-zero count means the assembly is partial.
         failures: Cells that raised.
+        preloaded: Hits loaded ahead by :meth:`prefetch`, served (and removed) by :meth:`run`.
     """
 
     root: str
@@ -313,6 +340,7 @@ class CellStore:
     not_cached: int = 0
     failures: list[CellFailure] = field(default_factory=list)
     host: dict[str, Any] = field(default_factory=dict)
+    preloaded: dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, Any]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Record the machine once; cells computed here carry it in their payload."""
@@ -344,7 +372,9 @@ class CellStore:
         """
         key = cell_key(identity)
         if self.enabled:
-            hit = load_cell(self.root, dataset, experiment, key, identity)
+            hit = self.preloaded.pop((dataset, experiment, key), None)
+            if hit is None:
+                hit = load_cell(self.root, dataset, experiment, key, identity)
             if hit is not None:
                 self.hits += 1
                 print(f"[cache] hit {label}", flush=True)
@@ -388,6 +418,35 @@ class CellStore:
             release_claim(path)
         self._served()
         return payload, trajectory
+
+    def prefetch(self, requests: Sequence[tuple[str, str, Mapping[str, Any]]], workers: int) -> int:
+        """Load many cells concurrently, so :meth:`run` serves them from memory.
+
+        Why (2026-11-27): a cell is two small files, and on a shared cluster filesystem (Narval scratch, Lustre) each
+        file open waited ~200 ms, so a one-core ``--only-cached`` assembly reading 54,000 cells one by one needed ~6 h
+        and timed out. The reads are latency-bound, not CPU-bound, so threads overlap the waits; results are identical
+        (the same :func:`load_cell`, identity checked). A miss is simply not preloaded; :meth:`run` handles it as usual.
+
+        Args:
+            requests: ``(dataset, experiment, identity)`` of every cell to load.
+            workers: Concurrent reads; ``<= 1`` loads nothing (the serial path stays in :meth:`run`).
+
+        Returns:
+            Number of cells preloaded.
+        """
+        if not self.enabled or int(workers) <= 1 or not requests:
+            return 0
+        keyed = {(d, e, cell_key(i)): i for d, e, i in requests}
+
+        def load(item: tuple[tuple[str, str, str], Mapping[str, Any]]) -> tuple[tuple[str, str, str], Any]:
+            (dataset, experiment, key), identity = item
+            return (dataset, experiment, key), load_cell(self.root, dataset, experiment, key, identity)
+
+        with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+            for k, hit in pool.map(load, keyed.items()):
+                if hit is not None:
+                    self.preloaded[k] = hit
+        return len(self.preloaded)
 
     def not_cached_note(self) -> str:
         """The tally fragment for ``--only-cached`` misses, empty when there were none.
