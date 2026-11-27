@@ -26,6 +26,9 @@
 # project loads (NHP, rat, the five 5d_rat noOutliers animals), `check-data` fails if any differs, and `stage` copies only
 # those datasets and re-verifies the copy. Spinal joined the manifest on 2026-10-04: the shared_data/ copy and the local one
 # have identical sha256 for all 11 .pkl files (the 1.6 GB vs 3.9 GB of the plan was `du` disk usage against file size).
+# The BED datasets joined on 2026-11-27 under shared_data/external/{hbmep_rat,ninds_tms,sparc9}/ (the same relative layout
+# as data/external/ locally), uploaded by `narval.sh do push-data <dataset>`: only the files the loaders read (395 MB).
+# Some SPARC 9 paths contain spaces, so manifest paths are parsed line by line, never word-split.
 #
 # Env: CODE_DIR, SCRATCH_ROOT, DATA_MASTER, plus everything scripts/cluster.sh reads (VENV_ROOT, NARVAL_STDENV,
 # PY_MAIN, PY_BENCH). Nothing in this script deletes anything.
@@ -109,13 +112,13 @@ cmd_check_data() { verify_manifest "${DATA_MASTER}"; }
 cmd_stage() {
   # Copy only the datasets this project loads, never the whole of shared_data/ (it also holds other projects' data), then verify.
   verify_manifest "${DATA_MASTER}"
-  local dirs; dirs=$(awk -F'[ *]+' '{print $NF}' "${MANIFEST}" | xargs -n1 dirname | sort -u)
+  # Manifest lines are "<sha256> *<path>"; a path may contain spaces (SPARC 9), so strip the hash prefix, never split.
   local d
-  for d in ${dirs}; do
+  while IFS= read -r d; do
     mkdir -p "${SCRATCH_ROOT}/data/${d}"
     log "staging ${d}"
     rsync -a "${DATA_MASTER}/${d}/" "${SCRATCH_ROOT}/data/${d}/"
-  done
+  done < <(sed -E 's/^[0-9a-f]{64} [ *]//' "${MANIFEST}" | while IFS= read -r p; do dirname "${p}"; done | sort -u)
   verify_manifest "${SCRATCH_ROOT}/data"
 }
 

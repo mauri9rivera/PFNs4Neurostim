@@ -15,12 +15,15 @@
 #   bash scripts/narval.sh do sbatch <gpu|cpu> [--lanes N] [--conda-env E] [--gpu-type T] [--mem M] [--cpus C] [--time T]
 #                                    [--dependency afterany:ID[:ID]] [--job-name N] -- <scripts/run_*.sh> <args...>
 #   bash scripts/narval.sh do cancel <jobid> [<jobid> ...]          # scancel, own jobs only; only on the user's explicit request
+#   bash scripts/narval.sh do push-data <dataset>                    # upload data/external/<dataset>/ files of the manifest
+#                                                                    # into shared_data/ (never overwrites); only on request
 #
 # Add NARVAL_DRY_RUN=1 to any `do` call to print the exact remote command and log it as a dry run without touching the cluster.
 # Env: NARVAL_HOST (default narval), NARVAL_SOCKET (default ~/.ssh/cm-narval.sock),
 #      NARVAL_CODE_DIR (default ~/projects/def-bonizzat/mauriv/my-projects/PFNs4Neurostim),
 #      NARVAL_SCRATCH_ROOT (default ~/scratch/pfns4neurostim; data/ output/ logs/ live there),
-#      NARVAL_AUDIT_LOG (default output/logs/narval_audit.log, local and gitignored).
+#      NARVAL_AUDIT_LOG (default output/logs/narval_audit.log, local and gitignored),
+#      NARVAL_DATA_MASTER (default ~/projects/def-bonizzat/mauriv/my-projects/shared_data; push-data's destination).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
@@ -101,6 +104,38 @@ do_cancel() {   # do_cancel <jobid> [<jobid> ...]
   remote_do "cancel" "scancel -u \$(whoami)${ids} && sleep 2 && sacct -X -n -o JobID,JobName%20,State -j $(printf '%s' "${ids# }" | tr ' ' ',')"
 }
 
+do_push_data() {   # do_push_data <dataset>
+  # Upload the files of ONE external dataset that scripts/data_manifest.sha256 lists (and only those: the loaders' inputs,
+  # never the local extracted/ copies or duplicate archives) into shared_data/, keeping the data/ layout, so the manifest
+  # verifies them there (`do setup check-data`) and `do setup stage` copies them to scratch. Upload towards the cluster:
+  # only on the user's explicit request (2026-11-27). --ignore-existing: a file already in shared_data/ is never
+  # overwritten (other projects read that folder); a different file there fails check-data instead. -rlt without -p/-g:
+  # the remote umask and the setgid group of shared_data/ set modes and group. --partial resumes an interrupted upload.
+  local ds="${1:?usage: do push-data <dataset>}"
+  need dataset "${ds}" '^[a-z0-9_]+$'
+  local manifest="${HERE}/data_manifest.sha256" list
+  list=$(mktemp)
+  sed -E 's/^[0-9a-f]{64} [ *]//' "${manifest}" | grep -F "external/${ds}/" > "${list}" || true
+  [ -s "${list}" ] || { rm -f "${list}"; die "no file under external/${ds}/ in scripts/data_manifest.sha256"; }
+  local dest="${NARVAL_DATA_MASTER:-~/projects/def-bonizzat/mauriv/my-projects/shared_data}"
+  local n; n=$(wc -l < "${list}")
+  mkdir -p "$(dirname "${AUDIT_LOG}")"
+  if [ "${NARVAL_DRY_RUN:-0}" = "1" ]; then
+    printf '%s | DRY-RUN | push-data %s | %s files -> %s
+' "$(date -Is)" "${ds}" "${n}" "${dest}" >> "${AUDIT_LOG}"
+    printf 'would upload %s files of external/%s/ to %s:%s
+' "${n}" "${ds}" "${MILA_HOST}" "${dest}"; cat "${list}"
+    rm -f "${list}"; return 0
+  fi
+  local rc=0
+  local ssh_cmd="ssh -S ${MILA_SOCKET} -o ControlMaster=no -o BatchMode=yes"
+  rsync -rlt --partial --ignore-existing --itemize-changes --files-from="${list}" -e "${ssh_cmd}" "${HERE}/../data/" "${MILA_HOST}:${dest}/" || rc=$?
+  printf '%s | rc=%s | push-data %s | %s files -> %s
+' "$(date -Is)" "${rc}" "${ds}" "${n}" "${dest}" >> "${AUDIT_LOG}"
+  rm -f "${list}"
+  return "${rc}"
+}
+
 case "${1:-}" in
   pull)
     shift
@@ -113,7 +148,8 @@ case "${1:-}" in
       setup) shift; do_setup "$@" ;;
       sbatch) shift; do_sbatch "$@" ;;
       cancel) shift; do_cancel "$@" ;;
-      *) die "usage: do pull | do setup <subcommand> ... | do sbatch <gpu|cpu> ... -- <script> <args> | do cancel <jobid>..." ;;
+      push-data) shift; do_push_data "$@" ;;
+      *) die "usage: do pull | do setup <subcommand> ... | do sbatch <gpu|cpu> ... -- <script> <args> | do cancel <jobid>... | do push-data <dataset>" ;;
     esac
     exit $? ;;
 esac
