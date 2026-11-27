@@ -6,14 +6,14 @@ defaults:
   dataset: spinal
   model: [tabpfn_v2_5, gp_mll, gp_naive]
   acquisition: ts_marginal   # headline (2026-09-20); settled 2026-10-08 (research_design §4)
+  acquisition_overrides: {gp_mll: ts_joint, gp_naive: ts_joint}
 
 experiment: stress_sweep
 family: stress-k2-channel-synthetic
-tag: spinal
+tag: synthetic
 
 # synthetic: fit the synthetic generator (K hotspots) to each selected channel and sweep the fitted maps.
-# The draws twin is stress_k2_channel_draws_spinal.yaml; together they feed the S10 bridge:
-#   python -m pfns4neurostim stress_sweep --config configs/experiment/stress_k2_channel_synthetic_spinal.yaml --replot --bridge output/stress/k2_channel/spinal/stress-k2-channel-draws-spinal
+# The draws twin is stress_k2_channel_draws_spinal.yaml (the synthetic<->real bridge, S10, was pruned 2026-10-29: research_logs).
 dataset:
   # subject 5 excluded: one trial per site on all its EMGs, so no noise floor -> no achieved SNR,
   # no K2/K5 noise scale, no synthetic SNR match (it stays in the Hyp A / Hyp 0 benchmarks).

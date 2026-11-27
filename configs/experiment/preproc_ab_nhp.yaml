@@ -13,7 +13,7 @@ defaults:
 
 experiment: bo_benchmark
 family: preproc-ab
-tag: ab
+tag: preproc_ab
 
 budget: 50
 n_init: 5

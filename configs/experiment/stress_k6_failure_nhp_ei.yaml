@@ -20,7 +20,7 @@ defaults:
 
 experiment: stress_sweep
 family: stress-k6-failure
-tag: nhp-ei
+tag: ei
 
 knob:
   type: k6_failure

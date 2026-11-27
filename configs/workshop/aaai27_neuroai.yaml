@@ -13,25 +13,60 @@
 # channels, or at another t than requested, are stamped DRAFT automatically.
 out_dir: output/workshop-draft
 formats: [svg, pdf]
+panel_letters: false        # no (a), (b), ... on any figure (user, 2026-11-11: added by hand in Inkscape); the
+                            # blocks' letter_* positions apply again when this is true
 
 # Multi-PFN benchmark table (Hyp 0 / A): 6 PFNs + GP-MLL / GP-fixed under ts_marginal (user, 2026-11-05).
 # PFNs4BO runs its native EI policy (G3 footnote). Rows shared by two runs of a dataset must agree cell for cell.
 benchmark:
   datasets: [nhp, spinal, 5d_rat]
   runs:
-    nhp: [output/benchmark/nhp/hyp0-pfn-bench-nhp, output/benchmark/nhp/hyp-a-nhp]
-    spinal: [output/benchmark/spinal/hyp0-pfn-bench-spinal, output/benchmark/spinal/hyp-a-spinal]
-    5d_rat: [output/benchmark/5d_rat/hyp0-pfn-bench-5d_rat, output/benchmark/5d_rat/hyp-a-5d_rat]
+    nhp: [output/benchmark/nhp/baseline]
+    spinal: [output/benchmark/spinal/baseline]
+    5d_rat: [output/benchmark/5d_rat/baseline]
   models: [tabpfn_v2_5, tabpfn_v3_5, tabicl, tabfm, causilo, pfns4bo, gp_mll, gp_naive]
   metrics: [r2, exploration_score]
   dataset_titles: {nhp: NHP cortical, spinal: Rat spinal, 5d_rat: Rat cortical}   # column-group titles (user, 2026-11-06)
+  # Summary over channels per metric (user, 2026-11-11: R^2 as mean +- SE, no IQR; exploration follows, one convention
+  # per table). Values: mean_se | mean_ci95 | median_iqr. Repetitions are always reduced within a channel first.
+  summaries: {r2: mean_se, exploration_score: mean_se}
+  # Per-channel floor applied before the summary (user, 2026-11-11): ~13 of the 100 spinal channels are flat (R^2 < -1
+  # for every model, Random included; one at -1000), so an unfloored spinal mean reads -15 +- 11 for all eight models.
+  # -1 is the floor of every R^2 axis (style.R2_AXIS_FLOOR); the caption states it.
+  floors: {r2: -1.0}
+  bold_best: true           # bold the highest printed centre per (dataset, metric) among current rows; ties all bold
+  # Self-contained LaTeX of the table (<name>.tex, user 2026-11-14): compiles on Overleaf as is. One column at the
+  # AAAI-27 text width (7 in) with its Times body font, so table* sets as it will in the paper.
+  standalone_preamble:
+    - \documentclass[10pt,letterpaper]{article}
+    - \usepackage[letterpaper,textwidth=7in,textheight=9.25in,top=0.75in]{geometry}
+    - \usepackage{times}
+    - \usepackage{booktabs}
+    - \pagestyle{empty}
+    - \makeatletter\setlength{\@fptop}{0pt}\makeatother   # a float-only page starts at the top, not centred
+  # Parameter column (user, 2026-11-11), written by scripts/count_model_params.py. PFNs: tensor elements of the
+  # released checkpoint the benchmark ran (frozen); GPs: kernel hyperparameters per task (D + 3: ARD lengthscales,
+  # outputscale, noise, constant mean), fitted by GP-MLL, set by GP-fixed. Kinds: tabpfn_cache (tabpfn's own cache
+  # dir), external_weights (ExternalSpec.weights under libs/), hf (Hugging Face repo file: local cache, else the
+  # safetensors header only), gp.
+  param_counts:
+    file: output/benchmark/model_param_counts.csv
+    sources:
+      tabpfn_v2_5: {kind: tabpfn_cache, file: tabpfn-v2.5-regressor-v2.5_default.ckpt}
+      tabpfn_v3_5: {kind: hf, repo: Prior-Labs/tabpfn_3_5, file: tabpfn-v3.5-20260909.safetensors}
+      tabicl: {kind: hf, repo: jingang/TabICL, file: tabicl-regressor-v2-20260212.ckpt}
+      tabfm: {kind: hf, repo: google/tabfm-1.0.0-pytorch, file: regression/model.safetensors}
+      causilo: {kind: hf, repo: nums-ai/causilo, file: regressor/model.safetensors}
+      pfns4bo: {kind: external_weights}
+      gp_mll: {kind: gp}
+      gp_naive: {kind: gp}
 
 # NHP stress regimes (in vivo) (Hyp B): one row per metric, one column per knob (user, 2026-11-06).
 stress:
   knobs:
-    k2_channel: output/stress/k2_channel/nhp/stress-k2-channel-draws-nhp
-    k5_outliers: output/stress/k5_outliers/nhp/stress-k5-nhp
-    k6_failure: output/stress/k6_failure/nhp/stress-k6-failure-nhp
+    k2_channel: output/stress/k2_channel/nhp/baseline
+    k5_outliers: output/stress/k5_outliers/nhp/baseline
+    k6_failure: output/stress/k6_failure/nhp/baseline
   knob_titles: {k2_channel: Noise amplification, k5_outliers: Outliers, k6_failure: Electrode failure}
   models: [tabpfn_v2_5, gp_mll, gp_naive]
   metrics: [exploration_score, r2]
@@ -39,8 +74,16 @@ stress:
   show_channels: false      # per-channel traces are unreadable at this width
   default_marker_knobs: [k2_channel]   # knobs whose panels mark the default regime (K5 / K6 levels start at it: no marker)
   annotate_clip: false      # the R^2 axis is still clipped (style.R2_AXIS_FLOOR); the caption says so
-  width: double
-  panel_aspect: 0.8
+  # One AAAI column (user, 2026-11-11): one row per knob (titled above it), one column per metric; at double width use
+  # layout: metrics_as_rows, width: double, panel_aspect: 0.8, legend_ncol: 3, letter_x: [-0.30, -0.08].
+  layout: knobs_as_rows
+  width: single
+  panel_aspect: 0.58        # panel height / width
+  row_extra_height: 0.42    # per row, inches: knob title + two-line x label
+  label_suffix: _compact    # style.AXIS_LABELS variant: short y labels ("Exploration", "R^2"); the caption names them
+  letter_x: [-0.22, -0.22]  # panel letters, axes fraction: first column, other columns
+  letter_y: 1.20
+  legend_ncol: 2
   # Breakdown metric OPEN (user, 2026-11-05): results are read first, then the claim is made per metric. To mark one:
   # breakdown: {metric: recommended_regret, margin: 0.05, reference: gp_mll}
   breakdown: null
@@ -52,7 +95,7 @@ stress:
 # 22 channels; it also holds the exemplar): the pre-registered headline. The grid run (t 10 / 25) is left out because
 # it has 2 draws per channel, so its points are not comparable with the refinement's (user, 2026-11-07).
 gp_like:
-  runs: [output/mechanism/bayes_update/nhp/phase1-refine]
+  runs: [output/mechanism/bayes_update/nhp/baseline]   # phase1-refine until 2026-11-22; every panel reads t = 40
   engines: [tabpfn_v2_5, gp_fixed, gp_mll_refit]   # lines of (b) and (c)
   map_engines: [tabpfn_v2_5, gp_fixed]             # maps of (a)
   t: 40                     # every t-specific panel (user, 2026-11-07: at t = 60 GP-fixed's change is too small to see)
@@ -79,16 +122,85 @@ gp_like:
 #   since GP-fixed (~1e-7) and GP-MLL refit (~1e-3) sit orders of magnitude below TabPFN (~1e-2).
 # Same runs as gp_like: the refinement only, t 30-80 (user, 2026-11-07).
 coherence:
-  # phase1-long-t: Part A at t 100-160 (the t = 80 sites + 20-80 revisits, revisits.max_distinct 80; user 2026-11-07)
-  runs: [output/mechanism/bayes_update/nhp/phase1-refine, output/mechanism/bayes_update/nhp/phase1-long-t]
+  # baseline = phase1-refine (t 30-80) + phase1-long-t (t 100-160: the t = 80 sites + 20-80 revisits), folded 2026-11-22
+  runs: [output/mechanism/bayes_update/nhp/baseline]
   engines: [tabpfn_v2_5, gp_fixed, gp_mll_refit]
   expected_channels: 22
   xticks: [40, 80, 120, 160]   # one tick per t collides at 30-60 once t reaches 160
   variants:
-    - {suffix: "", metrics: [drift_abs, total_var_ratio, cov_asymmetry], yscale: linear, width: double,
-       panel_aspect: 0.8, letter_x: -0.22,
+  # One AAAI column each (user, 2026-11-11); the moments variant is also row 2 of *How TabPFN updates* (update block).
+    - {suffix: "", metrics: [drift_abs, total_var_ratio, cov_asymmetry], yscale: linear, width: single,
+       nrows: 2, ncols: 2, panel_aspect: 0.8, letter_x: -0.40, letter_y: 1.16, xlabel: context_t_compact, legend_in_empty: true,
        ylim: {drift_abs: [0.0, 0.5], total_var_ratio: [0.75, 1.25], cov_asymmetry: [0.0, 0.5]}}   # user, 2026-11-07
-    - {suffix: _cdf, metrics: [ks, tv_grid], yscale: log, width: onehalf, panel_aspect: 0.8, letter_x: -0.28}
+    - {suffix: _cdf, metrics: [ks, tv_grid], yscale: log, width: single, panel_aspect: 0.9, letter_x: -0.42,
+       xlabel: context_t_compact, legend_ncol: 2}
+
+# How TabPFN updates (user, 2026-11-11): Is the update GP-like? and Is the update coherent? as ONE double-column figure,
+# the page-saving layout (a one-column 2 x 2 costs ~3.6 in of one column; this costs ~3.3 in across both, for both items).
+# Row 1: the maps (a) in the left map_fraction of the width, (b) surprise and (c) update vs distance in the rest;
+# row 2: the coherence variant named by coherence_variant (its suffix). Data and panel settings: gp_like / coherence.
+update:
+  width: double
+  height_ratio: 0.52        # figure height / width; was 0.58 before the second row was shortened (user, 2026-11-14)
+  row_heights: [1.0, 0.864] # second row 20 % shorter than [1.0, 1.08], first row's absolute height kept
+  map_fraction: 0.48
+  coherence_variant: ""     # the moments readouts; "_cdf" swaps in KS / grid TV
+  gp_like_overrides:        # every panel is at t = 40: the map titles say so, the caption too
+    readout_titles: false
+    # (b) 'Surprise (SD)' / 'Δμ(x′)', (c) 'Distance' (user, 2026-11-11); the caption gives the units (ladder-reference SD
+    # at x' for both axes of (b), electrode pitches for (c))
+    axis_labels: {ladder_c: surprise_short, update_anchor_sd: dmu_anchor_short, distance_pitch: distance_short}
+  # (d)-(f) single-line labels (user, 2026-11-11); the caption gives the units and the Bayes values (0 / 1 / 0)
+  # Row 2 only (user, 2026-11-13): add TabPFN-2.5 with n_estimators = 8 (nhp-e8: Part A, t 30-160, draws 0-9, level 1,
+  # Narval CPU; research log 2026-11-13). The single-item coherence figure keeps the coherence block's engines.
+  coherence_block_overrides:
+    runs: [output/mechanism/bayes_update/nhp/baseline,
+           output/archive/cleanup_2026-11-22/mechanism/bayes_update/nhp/nhp-e8]   # nhp-e8 archived 2026-11-22
+    # TabPFN-2.5 (8 est.) removed from the figure (user, 2026-11-17); the version with it is kept as
+    # how_tabpfn_updates_with_n_estimators.{svg,pdf} (re-make it with tabpfn_v2_5_e8 after tabpfn_v2_5, legend_ncol 6)
+    engines: [tabpfn_v2_5, gp_fixed, gp_mll_refit]
+  coherence_overrides:
+    xlabel: context_t_compact
+    ylabels: {drift_abs: drift_abs_short, total_var_ratio: total_var_ratio_short, cov_asymmetry: cov_asymmetry_short}
+  font_scale: 1.25          # every font size x 1.25 (user, 2026-11-11: the lead figures' text larger still)
+  panel_letters: true      # this figure only (user, 2026-11-16): capital letters A (both maps), B-C (surprise,
+  letter_template: "{}"     # distance), D-F (coherence); overrides the top-level switch
+  letter_uppercase: true
+  map_letter_xy: [-0.14, 1.30]       # (a): above the map title
+  letter_xy: [-0.24, 1.06]           # (b), (c): over the tick labels, clear of the y label
+  coherence_letter_xy: [-0.22, 1.06]  # (d)-(f): over the tick labels, clear of the y label
+  legend_ncol: 5            # 6 while TabPFN-2.5 (8 est.) was in row 2 (2026-11-13 to 2026-11-17)
+
+# BO on one NHP channel (user, 2026-11-11): what the task is. Ground-truth map, then TabPFN-2.5's and GP-MLL's posterior
+# mean after t = 40 BO queries, each model on its own benchmark repetition (its own initial design and queries; only the
+# recommendation is drawn). Every BO setting is read from benchmark_run's resolved config.yaml (acquisition, n_init,
+# seed, online_y_scaler, model_params); the per-cell seed is the benchmark's seed_for(channel, acq, model, rep), so the
+# first t queries are that repetition's (its budget is 96).
+# Channel CHOSEN FOR DISPLAY (user, 2026-11-11), not by a pre-declared rule: nhp-s1-e2, rep 3, picked from 10
+# candidates where TabPFN-2.5's t = 40 recommendation is the best electrode (lowest such rep per channel, among reps run
+# on this host so the re-run is bitwise the benchmark's, G5). Here GP-MLL recommends a neighbour (regret 0.07 of range);
+# R^2 is at TabPFN-2.5's 90th / GP-MLL's 60th percentile of the 440 benchmark runs at t = 40. Across those runs GP-MLL
+# hits the best electrode more often (133 vs 91), so the caption must call this an illustrative example.
+# (Earlier on 2026-11-11: the C1 exemplar's channel nhp-s0-e0, rep 0, at t = 40 / 60 / 50.)
+# The BO runs once into `cache` (with model_version and host); delete the file to re-run it.
+task:
+  benchmark_run: output/archive/cleanup_2026-11-19/benchmark/nhp/hyp-a-nhp   # the ts_marginal run whose settings produced the published figure (archived 2026-11-19)
+  subject: 1
+  emg: 2
+  rep: 3
+  t: 40
+  models: [tabpfn_v2_5, gp_mll]
+  cache: output/archive/cleanup_2026-11-19/workshop-draft/cache/bo_on_one_nhp_channel_s1_e2_r3_t40.npz   # published-figure input, archived 2026-11-19
+  gt_title: "Ground truth\n"
+  model_title: "{label}\n$R^2$ = {r2:.2f}"   # R^2 of the mean map over every electrode, at t
+  width: single
+  panel_aspect: 1.0
+  colorbar_shrink: 0.8
+  letter_x: -0.12
+  letter_y: 1.52            # above the two-line titles
+  legend: {best: Best electrode, recommended: Recommendation}   # queries not drawn (user, 2026-11-11)
+  font_scale: 1.25          # every font size x 1.25 (user, 2026-11-11)
+  legend_spacing: {handletextpad: 0.2, columnspacing: 0.6, handlelength: 1.0}   # keeps the PDF within 3.3 in
 
 # Supplement: what the representation encodes (BETA; template, user 2026-11-09). One panel per BETA readout, each read
 # from the amended run's summary CSVs (nothing recomputed): (a) β2 label-token alignment with one belief target vs block
@@ -97,7 +209,7 @@ coherence:
 # (c) β1b deconfounded CKA of TabPFN's implied covariance with each reference covariance (the β1b headline, user
 # 2026-11-07), (d) zero-parameter vs tuned lens across blocks (a view, not analysed yet; user 2026-11-07).
 beta_supplement:
-  run: output/mechanism/representation/nhp/nhp-amended
+  run: output/mechanism/representation/nhp/baseline
   width: double
   panel_aspect: 0.62
   letter_x: -0.16
@@ -106,7 +218,7 @@ beta_supplement:
   beta1a: {value: w2, site_pool: all, xscale: log, yscale: log, yticks: [0.3, 0.4, 0.5]}   # log-log: a power law is a line
   beta1b: {engine: tabpfn_v2_5, value: cka_deconf, references: [gp_fixed, gp_mll_refit], ylabel: cka_deconfounded}
   lens:
-    dir: output/diagnostics/tuned_lens_amended
+    dir: output/mechanism/tuned_lens/nhp/baseline
     metric: lens_kl
     t: 40
     yscale: log

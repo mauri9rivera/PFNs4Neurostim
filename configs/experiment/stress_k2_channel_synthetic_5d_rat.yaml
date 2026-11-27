@@ -11,14 +11,14 @@ defaults:
   dataset: 5d_rat
   model: [tabpfn_v2_5, gp_mll, gp_naive]
   acquisition: ts_marginal   # headline (2026-09-20); settled 2026-10-08 (research_design §4)
+  acquisition_overrides: {gp_mll: ts_joint, gp_naive: ts_joint}
 
 experiment: stress_sweep
 family: stress-k2-channel-synthetic
-tag: 5drat
+tag: synthetic
 
 # synthetic: fit the synthetic generator (K hotspots) to each selected channel and sweep the fitted maps.
-# The draws twin is stress_k2_channel_draws_5d_rat.yaml; together they feed the S10 bridge:
-#   python -m pfns4neurostim stress_sweep --config configs/experiment/stress_k2_channel_synthetic_5d_rat.yaml --replot --bridge output/stress/k2_channel/5d_rat/stress-k2-channel-draws-5drat
+# The draws twin is stress_k2_channel_draws_5d_rat.yaml (the synthetic<->real bridge, S10, was pruned 2026-10-29: research_logs).
 dataset:
   demo: synthetic
   generator_hotspots: 2

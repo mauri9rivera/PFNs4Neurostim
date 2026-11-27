@@ -78,6 +78,19 @@
 #   for consistency. For the belief-map targets the removal moves the label-token score by 0.03-0.06 only
 #   (pre-amendment runs, blocks 8 / 17: mean_own 0.88 vs 0.85, sd_own 0.84 vs 0.79); it mostly lowers the chance level
 #   (surrogate 95th percentile ~0.47 without, ~0.25 with). The raw score stays a secondary column.
+#
+# ============================== AMENDMENT 2026-11-25 (user; research_logs/2026-11-25_supplementary-figures-...) ==============================
+# SCOPE. β2 becomes the supplementary figure *What the representation encodes (supplement)*: targets (R1) mean_own,
+#   (R2) sd_own, (R4) mean_mll only. Retired (code and options stay; computed runs stay citable): sd_mll, cov_mll,
+#   quant_own, quant_mll, K_X, K_GT and the belief ceiling (target_relations); β1a site matching (site_match references
+#   and pairs emptied); β1b implied covariance (posterior_cov.enabled false). gp_fixed stays in belief_engines only
+#   because it is the layout_confound the validator requires (it enters no kept target).
+# STATISTIC. Plain linear CKA, not debiased (REPRESENTATION_STATS_VERSION 2): deconfounded = Frobenius cosine of the
+#   off-diagonal geometry residuals, read against the smooth-field surrogate floor under the same estimator. Validated
+#   on all 1,100 cells (Spearman 1.000 vs the debiased deconfounded statistic, floors unchanged to two decimals).
+# CELLS. targets, target_relations and site_match are in the cell identity, so this config does not reuse the full-target
+#   plain cells of 2026-11-25 (run plain_cka, --set overrides); its cells are recomputed on first run (~1 h, local GPU:
+#   --set device=cuda). The debiased run (tag baseline) is kept as it is; this config writes tag plain_cka.
 defaults:
   dataset: nhp
   context: nhp
@@ -85,7 +98,7 @@ defaults:
 context: {sizes: [30, 40, 50, 60, 80]}   # amendment 2026-11-07
 
 analysis: representation
-tag: nhp-amended
+tag: plain_cka   # amendment 2026-11-25 (the debiased run stays under baseline)
 device: cpu
 seed: 42
 output_root: output
@@ -98,7 +111,7 @@ representation:
   n_context_draws: 10   # amendment 2026-11-07 (was 2)
   layers: null
   readouts: [label, feature_mean, lens]
-  targets: [mean_own, sd_own, mean_mll, sd_mll, cov_mll, quant_own, quant_mll, K_X, K_GT]
+  targets: [mean_own, sd_own, mean_mll]   # amendment 2026-11-25: R1, R2, R4 (was + sd_mll, cov_mll, quant_own, quant_mll, K_X, K_GT)
   belief_engines: [gp_mll_refit, gp_fixed]
   layout_confound: gp_fixed
   n_quantiles: 32
@@ -111,12 +124,12 @@ representation:
   surrogate: {lengthscales: [0.10, 0.15, 0.30], n_fields: 192, n_replicates: 20, jitter: 1.0e-8, quantile: 0.95}
   permutation: {n_perm: 200}
   ceiling: {enabled: true, trial_draw_offset: 100}
-  target_relations: [[quant_mll, K_GT], [mean_mll, K_GT]]
-  site_match: {references: [gp_mll_refit, gp_fixed], pairs: [[gp_fixed, gp_mll_refit]]}   # pairs: β1a yardstick (2026-11-07)
+  target_relations: []   # amendment 2026-11-25: belief ceiling retired (was [[quant_mll, K_GT], [mean_mll, K_GT]])
+  site_match: {references: [], pairs: []}   # amendment 2026-11-25: β1a retired (was references [gp_mll_refit, gp_fixed], pairs [[gp_fixed, gp_mll_refit]])
   headline: {statistic: deconfounded_vs_surrogate, readout: label}   # geometry removed in every CKA reading (user, 2026-11-07)
   inference: {n_boot: 2000, ci: 0.95}
   posterior_cov:
-    enabled: true
+    enabled: false   # amendment 2026-11-25: β1b retired
     engine: tabpfn_v2_5
     references: [gp_mll_refit, gp_fixed]
     coverage: {levels: [1.0], context_ts: null, draws: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], channels_per_subject: 2}   # amendment 2026-11-07: draws 0-9 (was [0])

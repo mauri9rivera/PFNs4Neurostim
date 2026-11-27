@@ -13,7 +13,7 @@ defaults:
 
 experiment: bo_benchmark
 family: hyp0-acq-core
-tag: nhp
+tag: acquisition_sweep
 
 budget: 96
 n_init: 5

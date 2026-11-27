@@ -1,0 +1,28 @@
+# Thompson-sampling copies of two workshop items with the GPs on joint TS (user, 2026-11-18): the *Multi-PFN benchmark
+# table* and *NHP stress regimes (in vivo)* take every tabular foundation model from its ts_marginal run (independent
+# per-site draws from the predictive marginals) and GP-MLL / GP-fixed from their ts_joint runs (one draw from the joint
+# GP posterior over the candidate sites, configs/acquisition/ts_joint.yaml). The supplement states the split: TS-marginal
+# for the tabular foundation models, TS-joint for the GPs. PFNs4BO keeps its native EI policy, as in the base table.
+# Only the keys that change are listed; its own folder and suffix, so the ts_marginal figures are never overwritten:
+#
+#   python scripts/workshop_figures.py --config configs/workshop/aaai27_neuroai_tsj.yaml --only benchmark stress
+#
+# A run entry is a run directory (every model) or {run, models} (only those models); see workshop._read_tidy_runs.
+extends: aaai27_neuroai_kit.yaml
+out_dir: output/workshop-draft/tsj
+
+benchmark:
+  name_suffix: _tsj
+  # One baseline run per dataset since 2026-11-19 (output cleanup): it holds the PFNs on ts_marginal and the GPs on
+  # ts_joint (defaults.acquisition_overrides in configs/experiment/hyp_a_<ds>.yaml), the split the two-run lists made.
+  runs:
+    nhp: [output/benchmark/nhp/baseline]
+    spinal: [output/benchmark/spinal/baseline]
+    5d_rat: [output/benchmark/5d_rat/baseline]
+
+stress:
+  name_suffix: _tsj
+  knobs:
+    k2_channel: output/stress/k2_channel/nhp/baseline
+    k5_outliers: output/stress/k5_outliers/nhp/baseline
+    k6_failure: output/stress/k6_failure/nhp/baseline

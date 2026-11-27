@@ -1,3 +1,9 @@
+# BASELINE (2026-11-19, output cleanup): this config is the benchmark baseline of its dataset, written to
+# output/benchmark/<dataset>/baseline. It absorbed hyp0_pfn_bench_<ds>.yaml (the PFN rows) and hyp_a_<ds>_tsj.yaml (the GP
+# rows), both deleted: every model of the workshop table + Random in one run. PFNs run ts_marginal (PFNs4BO its native
+# EI), GP-MLL / GP-fixed run ts_joint (defaults.acquisition_overrides), Random runs random. Every cell-identity key
+# equals the three old configs', so the run assembles from cached cells (--only-cached) with nothing recomputed.
+#
 # Hypothesis A - on-par-but-cheaper, 5D rat held-out subject.
 #
 # Headline acquisition: ts_marginal (independent per-site Thompson draws from each model's
@@ -12,12 +18,13 @@ defaults:
   # tabicl added 2026-10-22 (user): shown beside TabPFN-2.5 in the Hyp A figures and its own TOST family;
   # TabPFN-2.5 stays the pre-registered model and the only PFN of Hyp B / C. Its cells are the PFN-bench ones
   # (same settings and model group), so nothing is recomputed.
-  model: [tabpfn_v2_5, tabicl, gp_mll, gp_naive, random]
-  acquisition: [ts_marginal, random]
+  model: [tabpfn_v2_5, tabicl, tabfm, pfns4bo, tabpfn_v3_5, causilo, gp_mll, gp_naive, random]
+  acquisition: [ts_marginal, native, random]
+  acquisition_overrides: {gp_mll: ts_joint, gp_naive: ts_joint}
 
 experiment: bo_benchmark
 family: hyp-a
-tag: 5d_rat
+tag: baseline
 
 budget: 100
 n_init: 5

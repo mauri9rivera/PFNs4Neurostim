@@ -12,7 +12,7 @@ defaults:
   context: nhp
 
 analysis: placement
-tag: nhp
+tag: baseline
 device: cpu
 seed: 42
 output_root: output

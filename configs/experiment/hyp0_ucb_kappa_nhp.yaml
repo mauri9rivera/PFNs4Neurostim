@@ -8,7 +8,7 @@ defaults:
 
 experiment: bo_benchmark
 family: hyp0-ucb-kappa
-tag: nhp
+tag: ucb_sweep
 
 budget: 96
 n_init: 5
@@ -25,3 +25,8 @@ device: cuda
 seed: 42
 output_root: output
 equivalence_margin: 0.05
+
+# Gaussian-form TabPFN acquisition (task plan 2026-10-28, "Not needed"): the cached UCB cells were scored on the
+# predictive moments, so this key keeps their identity; the rows are labelled "Gaussian form" (added 2026-11-19).
+model_params:
+  tabpfn_v2_5: {acquisition_form: moments}

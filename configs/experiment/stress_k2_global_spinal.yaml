@@ -1,3 +1,6 @@
+# BASELINE (2026-11-19, output cleanup): written to output/stress/<knob>/<dataset>/baseline. TabPFN-2.5 runs
+# ts_marginal, GP-MLL / GP-fixed run ts_joint (defaults.acquisition_overrides), as in the workshop paper.
+#
 # Hyp B K2-global noise, spinal (draws).
 #
 # Derived from the NHP config of the same name (2026-09-25); differences: dataset/tag spinal, budget 64
@@ -6,10 +9,11 @@ defaults:
   dataset: spinal
   model: [tabpfn_v2_5, gp_mll, gp_naive]
   acquisition: ts_marginal   # headline (2026-09-20); settled 2026-10-08 (research_design §4)
+  acquisition_overrides: {gp_mll: ts_joint, gp_naive: ts_joint}
 
 experiment: stress_sweep
 family: stress-k2-global
-tag: spinal
+tag: baseline
 
 dataset:
   # subject 5 excluded: one trial per site on all its EMGs, so no noise floor -> no achieved SNR,

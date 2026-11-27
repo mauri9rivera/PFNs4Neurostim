@@ -1,7 +1,7 @@
 # EI variant (user, 2026-11-17): the same experiment with Expected Improvement (configs/acquisition/ei.yaml:
 # incumbent best_observed, xi 0; TabPFN-2.5 scores it over its bar distribution, acq_form 'bars') in place of
 # ts_marginal, for the _ei copies of the workshop table / stress figure. Its own tag, so its run directory never
-# overwrites the ts_marginal deliverable. Everything else is identical to hyp0_pfn_bench_nhp.yaml.
+# overwrites the ts_marginal deliverable. Everything else is identical to hyp_a_nhp.yaml.
 # Hypothesis 0 - PFN benchmark, nhp: TabPFN-2.5 vs TabICL v2.2.0 vs TabFM vs PFNs4BO vs TabPFN-3.5 vs Causilo vs GP-MLL.
 #
 # Every model runs its own policy: `_supported` pairs PFNs4BO (an end-to-end BO model) with `native` only and
@@ -20,9 +20,9 @@
 # model in its env against this ONE config, so every cell lands in this run and one assemble job (main env)
 # builds the tables and figures. Latency is descriptive only (guardrail G1).
 #
-#   CONDA_ENV=pfns4neurostim-bench LANES=4 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml "models=[tabpfn_v2_5,tabicl]"
-#   CONDA_ENV=pfns4neurostim LANES=2 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml "models=[pfns4bo]"
-#   CONDA_ENV=pfns4neurostim-latest LANES=2 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp0_pfn_bench_nhp.yaml "models=[tabpfn_v3_5,causilo]"
+#   CONDA_ENV=pfns4neurostim-bench LANES=4 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml "models=[tabpfn_v2_5,tabicl]"
+#   CONDA_ENV=pfns4neurostim LANES=2 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml "models=[pfns4bo]"
+#   CONDA_ENV=pfns4neurostim-latest LANES=2 sbatch scripts/run_bo_benchmark.sh configs/experiment/hyp_a_nhp.yaml "models=[tabpfn_v3_5,causilo]"
 defaults:
   dataset: nhp
   model: [tabpfn_v2_5, tabicl, tabfm, pfns4bo, tabpfn_v3_5, causilo, gp_mll, gp_naive]
@@ -30,7 +30,7 @@ defaults:
 
 experiment: bo_benchmark
 family: hyp0-pfn-bench
-tag: nhp-ei
+tag: ei
 
 budget: 96
 n_init: 5
@@ -54,8 +54,9 @@ model_params:
   # every cell's identity: flipping it would orphan the cached GP-fixed EI and PFNs4BO native cells. One rep of TabPFN-2.5
   # on one CPU thread: 0.31 s per query, ~28 s per NHP rep (local probe 2026-11-17). TabFM stays on the GPU (top-level
   # cuda): on CPU it needs ~340 s per prediction (wrappers.py).
+  # TabICL also stays on the GPU (local RTX 3060; user, 2026-11-17): its Narval CPU smoke did not finish one NHP rep in
+  # 25 min, against ~30 s per rep on a GPU lane.
   tabpfn_v2_5: {device: cpu}
-  tabicl: {device: cpu}
   tabpfn_v3_5: {device: cpu}
   causilo: {device: cpu}
   gp_mll: {device: cpu}

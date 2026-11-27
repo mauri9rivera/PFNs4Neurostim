@@ -21,7 +21,7 @@ defaults:
 
 experiment: stress_sweep
 family: stress-k5
-tag: nhp-ei
+tag: ei
 
 knob:
   type: k5_outliers

@@ -1,3 +1,7 @@
+# SPINAL: --replot ONLY until sessions 0/2/5/7 are recomputed (2026-11-19). output/benchmark/spinal/* holds the published
+# rows from before the per-electrode-trials loader fix (e584764); those sessions have no cells under the current loader, so
+# --only-cached would assemble a partial run and overwrite tidy.csv with it.
+#
 # Hyp 0 UCB kappa grid, spinal: TabPFN-2.5.
 #
 # Derived from the NHP config of the same name (2026-09-25); differences: dataset/tag spinal, budget 64
@@ -9,7 +13,7 @@ defaults:
 
 experiment: bo_benchmark
 family: hyp0-ucb-kappa
-tag: spinal
+tag: ucb_sweep
 
 budget: 64
 n_init: 5
@@ -26,3 +30,8 @@ device: cuda
 seed: 42
 output_root: output
 equivalence_margin: 0.05
+
+# Gaussian-form TabPFN acquisition (task plan 2026-10-28, "Not needed"): the cached UCB cells were scored on the
+# predictive moments, so this key keeps their identity; the rows are labelled "Gaussian form" (added 2026-11-19).
+model_params:
+  tabpfn_v2_5: {acquisition_form: moments}

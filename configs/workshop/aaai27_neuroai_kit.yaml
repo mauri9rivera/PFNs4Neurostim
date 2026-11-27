@@ -1,0 +1,31 @@
+# AAAI-27 kit-compliant copies of two workshop figures (2026-11-17, after the editorial compliance review).
+# Only the keys that change are listed; everything else comes from the base config through `extends`.
+# New copies go to their own folder, so the figures of the base config are never overwritten:
+#
+#   python scripts/workshop_figures.py --config configs/workshop/aaai27_neuroai_kit.yaml --only stress update
+#
+# Review findings addressed (AuthorKit27):
+# - "Figure Captions": text inside a figure must be at least 9 pt. NHP stress regimes set ticks and legend at 8 pt;
+#   font_sizes raises them to 9 pt (labels and titles were already 9 pt). How TabPFN updates is already >= 10 pt.
+# - "Using Color": the diverging change maps of How TabPFN updates (A) printed both signs dark in grayscale; negative
+#   cells are now hatched (style.SIGN_HATCH), with a legend entry. The caption must say "hatched: negative update".
+# - "Drawings": strokes >= 0.5 pt. Reference lines are style.REFERENCE_LINE_WIDTH = 0.5 pt for every figure now.
+# - Panel letter E collided with its y label "Total-variance ratio": the label now breaks over two lines.
+extends: aaai27_neuroai.yaml
+out_dir: output/workshop-draft/kit_compliant
+
+stress:
+  # ticks / legend 8 -> 9 pt, the kit minimum; labels and titles stay at 9 pt (a uniform font_scale 1.125 pushed the
+  # right column's x labels past the 3.27 in figure edge)
+  font_sizes: {tick: 9.0, legend: 9.0}
+
+update:
+  gp_like_overrides:
+    # The Delta-mu < 0 sign hatch (negative_hatch_min_frac: 0.1, legend entry "$\\Delta\\mu < 0$") was removed on
+    # 2026-11-21 (user): the diverging colour map alone carries the sign.
+    map_legend: {observed: Context sites, anchor: "Anchor $x'$"}
+  coherence_overrides:      # replaces the base block's coherence_overrides as a whole (render_update merges shallowly)
+    xlabel: context_t_compact
+    ylabels: {drift_abs: drift_abs_short, total_var_ratio: total_var_ratio_two_line, cov_asymmetry: cov_asymmetry_short}
+  legend_ncol: 3            # 3 engines + context sites + anchor, in two rows: one row widened
+                            # the figure past the 7 in text width

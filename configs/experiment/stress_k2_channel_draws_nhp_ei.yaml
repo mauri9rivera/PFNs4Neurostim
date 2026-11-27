@@ -18,7 +18,7 @@ defaults:
 
 experiment: stress_sweep
 family: stress-k2-channel-draws
-tag: nhp-ei
+tag: ei
 
 knob:
   type: k2_channel

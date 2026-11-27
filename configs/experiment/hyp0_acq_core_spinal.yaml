@@ -1,3 +1,7 @@
+# SPINAL: --replot ONLY until sessions 0/2/5/7 are recomputed (2026-11-19). output/benchmark/spinal/* holds the published
+# rows from before the per-electrode-trials loader fix (e584764); those sessions have no cells under the current loader, so
+# --only-cached would assemble a partial run and overwrite tidy.csv with it.
+#
 # Hyp 0 acquisition core, spinal: ts_marginal / EI / UCB for TabPFN-2.5, GP-MLL, GP-fixed.
 #
 # Derived from the NHP config of the same name (2026-09-25); differences: dataset/tag spinal, budget 64
@@ -9,7 +13,7 @@ defaults:
 
 experiment: bo_benchmark
 family: hyp0-acq-core
-tag: spinal
+tag: acquisition_sweep
 
 budget: 64
 n_init: 5

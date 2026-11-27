@@ -11,14 +11,14 @@ defaults:
   dataset: nhp
   model: [tabpfn_v2_5, gp_mll, gp_naive]
   acquisition: ts_marginal   # headline (2026-09-20); settled 2026-10-08 (research_design §4)
+  acquisition_overrides: {gp_mll: ts_joint, gp_naive: ts_joint}
 
 experiment: stress_sweep
 family: stress-k2-channel-synthetic
-tag: nhp
+tag: synthetic
 
 # synthetic: fit the synthetic generator (K hotspots) to each selected channel and sweep the fitted maps.
-# The draws twin is stress_k2_channel_draws_nhp.yaml; together they feed the S10 bridge:
-#   python -m pfns4neurostim stress_sweep --config configs/experiment/stress_k2_channel_synthetic_nhp.yaml --replot --bridge output/stress/k2_channel/nhp/stress-k2-channel-draws-nhp
+# The draws twin is stress_k2_channel_draws_nhp.yaml (the synthetic<->real bridge, S10, was pruned 2026-10-29: research_logs).
 dataset:
   demo: synthetic
   generator_hotspots: 2

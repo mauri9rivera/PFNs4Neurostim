@@ -1,0 +1,28 @@
+# Expected Improvement copies of two workshop items (user, 2026-11-17): the *Multi-PFN benchmark table* and *NHP stress
+# regimes (in vivo)* re-run with `ei` (configs/acquisition/ei.yaml: incumbent best_observed, xi 0; TabPFN-2.5 scores it
+# over its bar distribution) in place of ts_marginal. The ts_marginal versions stay the deliverables; these files carry
+# the `_ei` suffix next to them, so nothing of the base config is overwritten. Only the keys that change are listed.
+#
+#   python scripts/workshop_figures.py --config configs/workshop/aaai27_neuroai_ei.yaml --only benchmark stress
+#
+# Extends the kit-compliant config (9 pt ticks / legend on the stress figure). Its own folder as well as the suffix: this
+# config inherits every block of the base, so a run without --only would otherwise re-render the TS figures in place.
+# PFNs4BO keeps its native EI policy (as in the ts_marginal table), so its row is the same cells in both tables.
+extends: aaai27_neuroai_kit.yaml
+out_dir: output/benchmark   # cross-dataset EI table beside the per-dataset runs; stress item: --only stress --out-dir output/stress
+
+benchmark:
+  name_suffix: _ei
+  # One run per dataset: the EI configs put all eight table models in the PFN-bench run (GP-fixed came from hyp_a under
+  # ts_marginal), so no second run has to agree with it cell for cell.
+  runs:
+    nhp: [output/benchmark/nhp/ei]
+    spinal: [output/benchmark/spinal/ei]
+    5d_rat: [output/benchmark/5d_rat/ei]
+
+stress:
+  name_suffix: _ei
+  knobs:
+    k2_channel: output/stress/k2_channel/nhp/ei
+    k5_outliers: output/stress/k5_outliers/nhp/ei
+    k6_failure: output/stress/k6_failure/nhp/ei

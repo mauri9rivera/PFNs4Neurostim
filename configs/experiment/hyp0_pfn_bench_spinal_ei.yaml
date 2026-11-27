@@ -1,9 +1,13 @@
+# SPINAL: --replot ONLY until sessions 0/2/5/7 are recomputed (2026-11-19). output/benchmark/spinal/* holds the published
+# rows from before the per-electrode-trials loader fix (e584764); those sessions have no cells under the current loader, so
+# --only-cached would assemble a partial run and overwrite tidy.csv with it.
+#
 # EI variant (user, 2026-11-17): the same experiment with Expected Improvement (configs/acquisition/ei.yaml:
 # incumbent best_observed, xi 0; TabPFN-2.5 scores it over its bar distribution, acq_form 'bars') in place of
 # ts_marginal, for the _ei copies of the workshop table / stress figure. Its own tag, so its run directory never
-# overwrites the ts_marginal deliverable. Everything else is identical to hyp0_pfn_bench_spinal.yaml.
+# overwrites the ts_marginal deliverable. Everything else is identical to hyp_a_spinal.yaml.
 # Hyp 0 PFN benchmark, spinal: TabPFN-2.5, TabICL, TabFM, PFNs4BO, TabPFN-3.5, Causilo, GP-MLL.
-# Same design as hyp0_pfn_bench_nhp.yaml (see its header: envs, constructed TabFM sigma, G1/G3).
+# Same design as hyp_a_nhp.yaml (see its header: envs, constructed TabFM sigma, G1/G3).
 #
 # Derived from the NHP config of the same name (2026-09-25); differences: dataset/tag spinal, budget 64
 # = the 8x8 grid (legacy spinal benchmark; NHP also uses budget = grid).
@@ -14,7 +18,7 @@ defaults:
 
 experiment: bo_benchmark
 family: hyp0-pfn-bench
-tag: spinal-ei
+tag: ei
 
 budget: 64
 n_init: 5
@@ -38,8 +42,9 @@ model_params:
   # every cell's identity: flipping it would orphan the cached GP-fixed EI and PFNs4BO native cells. One rep of TabPFN-2.5
   # on one CPU thread: 0.31 s per query, ~28 s per NHP rep (local probe 2026-11-17). TabFM stays on the GPU (top-level
   # cuda): on CPU it needs ~340 s per prediction (wrappers.py).
+  # TabICL also stays on the GPU (local RTX 3060; user, 2026-11-17): its Narval CPU smoke did not finish one NHP rep in
+  # 25 min, against ~30 s per rep on a GPU lane.
   tabpfn_v2_5: {device: cpu}
-  tabicl: {device: cpu}
   tabpfn_v3_5: {device: cpu}
   causilo: {device: cpu}
   gp_mll: {device: cpu}
