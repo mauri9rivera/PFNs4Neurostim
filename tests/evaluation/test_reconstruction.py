@@ -358,3 +358,24 @@ def test_end_to_end_tiny(tmp_path: Any, toy_builder: None) -> None:
     again = pd.read_csv(os.path.join(run_dir, "tables", "cells.csv"))
     pd.testing.assert_frame_equal(cells.drop(columns=["recon_fit_time_s", "design_step_time_s"]),
                                   again.drop(columns=["recon_fit_time_s", "design_step_time_s"]))
+
+
+def test_shard_lanes_then_only_cached_assembly(tmp_path: Any, toy_builder: None) -> None:
+    """Cluster path: two compute-only lanes split the tasks, then one --only-cached run assembles everything."""
+    cfg = br.load_bed_reconstruction_config(_write_config(tmp_path))
+    owned = [[t.task_id for t in br.shard_tasks(toy_tasks(""), (i, 2))] for i in range(2)]
+    assert owned == [["toy/t0"], ["toy/t1"]]                             # disjoint, together every task
+    for i in range(2):
+        br.run(cfg, CellStore(str(cfg.raw["cells_root"])), shard=(i, 2))
+    assert not os.path.isdir(os.path.join(cfg.run_dir, "tables"))        # lanes write no tables
+    assert len(os.listdir(os.path.join(cfg.run_dir, "shards"))) == 2      # one provenance record per lane
+    store = CellStore(str(cfg.raw["cells_root"]), only_cached=True)
+    br.run(cfg, store)
+    assert store.computed == 0 and store.not_cached == 0
+    cells = pd.read_csv(os.path.join(cfg.run_dir, "tables", "cells.csv"))
+    assert len(cells) == 2 * (2 * 2 + 1) * 2 and set(cells["task_id"]) == {"toy/t0", "toy/t1"}
+
+
+def test_cli_rejects_only_cached_with_shard(tmp_path: Any, toy_builder: None) -> None:
+    with pytest.raises(SystemExit):
+        br.main(["--config", _write_config(tmp_path), "--only-cached", "--shard", "0/2"])

@@ -34,6 +34,7 @@ import argparse
 import copy
 import importlib
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -45,7 +46,9 @@ from ..acquisition.registry import build_acquisition
 from ..config import _load_group, apply_overrides
 from ..data.bed_tasks import ReconTask
 from ..data.preprocessing import RECON_Y_MODES
+from ..data.channels import parse_shard
 from ..evaluation import reconstruction as rc
+from ..evaluation import shards as _shards
 from ..evaluation.cache import CellStore, cell_key
 from ..models.registry import MODEL_REGISTRY, build_surrogate, model_version
 from ..seeding import rng_for, set_seed
@@ -414,19 +417,34 @@ def _summary(steps: list[dict[str, Any]], kind: str, readout_cols: Sequence[str]
     return out
 
 
-def run(cfg: BedReconstructionConfig, store: CellStore | None = None) -> str:
+def shard_tasks(tasks: Sequence[ReconTask], shard: tuple[int, int] | None) -> list[ReconTask]:
+    """The tasks a ``--shard i/n`` lane owns: every n-th task in task-id order, starting at ``i`` (all when ``None``)."""
+    ordered = sorted(tasks, key=lambda t: t.task_id)
+    return ordered if shard is None else ordered[shard[0]::shard[1]]
+
+
+def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: tuple[int, int] | None = None,
+        compute_only: bool = False) -> str:
     """Build the tasks, compute (or harvest) every cell, write the tables and figures.
+
+    Cluster use (2026-11-27), as ``bo_benchmark``: lanes run ``--shard i/n`` (compute only: cells go to the cache and
+    a provenance record to ``<run_dir>/shards/``), then one ``--only-cached`` run without a shard assembles the tables
+    and figures from the cache.
 
     Args:
         cfg: Resolved config.
         store: Cell cache; default = ``cells_root`` with caching on.
+        shard: ``(i, n)``: only every n-th task (in task-id order) from ``i``. Implies ``compute_only``.
+        compute_only: Compute and cache cells; write no tables or figures, only a shard record.
 
     Returns:
         The run directory.
     """
+    started = time.time()
     set_seed(cfg.seed)
     store = store or CellStore(str(cfg.raw["cells_root"]))
-    tasks = build_tasks(cfg)
+    compute_only = compute_only or shard is not None
+    tasks = shard_tasks(build_tasks(cfg), shard)
     readout_cols = [f"{n}_{s}" for n in cfg.raw["readouts"]["names"] for s in rc.SITE_SETS]
     steps_rows: list[dict[str, Any]] = []
     cell_rows: list[dict[str, Any]] = []
@@ -465,6 +483,18 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None) -> str:
                 steps_rows.extend({**cols, **r} for r in rows)
                 cell_rows.append({**cols, **_summary(rows, cell.design["kind"], readout_cols),
                                   "design_step_time_s": d_payload["design_step_time_s"]})
+    if compute_only:
+        record = _shards.write_shard_record(
+            cfg.run_dir, shard=shard, host=store.host, models=list(cfg.raw["reconstructors"]),
+            device=str(cfg.raw["device"]), model_devices={}, cells_computed=store.computed, cells_cached=store.hits,
+            cells_failed=len(store.failures), started=started, status="failed" if store.failures else "ok")
+        print(f"[bed_reconstruction] compute-only ({len(tasks)} task(s)): {store.computed} computed, {store.hits} "
+              f"cached, {len(store.failures)} failed; shard record -> {record}", flush=True)
+        store.raise_if_failed()
+        return cfg.run_dir
+    if store.only_cached and store.not_cached:
+        print(f"[bed_reconstruction] WARNING: {store.not_cached} cell(s) not in the cache; the assembly is partial.",
+              flush=True)
     tdir = os.path.join(cfg.run_dir, "tables")
     os.makedirs(tdir, exist_ok=True)
     for name, rows in zip(_TABLES, (steps_rows, cell_rows, seq_rows, held_rows)):
@@ -530,11 +560,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--set", nargs="*", default=[], help="dotted key=value overrides")
     p.add_argument("--replot", action="store_true", help="rebuild figures from the run's tables only")
     p.add_argument("--no-cache", action="store_true", help="neither read nor write the cell cache")
+    p.add_argument("--shard", type=parse_shard, default=None, metavar="I/N",
+                   help="run only every N-th task from I (compute-only; cluster lanes)")
+    p.add_argument("--compute-only", action="store_true", help="cache cells, write only a shard record")
+    p.add_argument("--only-cached", action="store_true", help="assemble tables and figures from cached cells only")
     args = p.parse_args(list(argv) if argv is not None else None)
+    if args.only_cached and (args.shard is not None or args.compute_only or args.no_cache):
+        p.error("--only-cached assembles everything: it excludes --shard, --compute-only and --no-cache.")
     cfg = load_bed_reconstruction_config(args.config, args.set)
     if args.replot:
         for path in replot(cfg.run_dir, cfg.raw["figures"]["illustration"]):
             print(path)
         return 0
-    print(run(cfg, CellStore(str(cfg.raw["cells_root"]), enabled=not args.no_cache)))
+    store = CellStore(str(cfg.raw["cells_root"]), enabled=not args.no_cache, only_cached=args.only_cached)
+    print(run(cfg, store, shard=args.shard, compute_only=args.compute_only))
     return 0

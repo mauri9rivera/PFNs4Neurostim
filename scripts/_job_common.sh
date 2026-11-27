@@ -22,15 +22,20 @@ job_activate() {
 }
 
 job_stage_data() {
+  # A config with `defaults: dataset` (bo_benchmark, stress_sweep, mechanism) stages its dataset folder and is pointed at
+  # it with `dataset.data_root`; a BED reconstruction config (no defaults block; 2026-11-27) stages
+  # data/external/<tasks.builder>/ and is pointed at it with the top-level `data_root`. DATA_ROOT_KEY carries the key.
   local config="${1:?config path}"
   local dataset subdir
-  dataset=$(python -c "import sys,yaml; d=yaml.safe_load(open(sys.argv[1])); print(d['defaults']['dataset'])" "${config}")
+  dataset=$(python -c "import sys,yaml; d=yaml.safe_load(open(sys.argv[1])); print(d['defaults']['dataset'] if 'defaults' in d else 'external/' + d['tasks']['builder'])" "${config}")
   declare -A data_dirs=( [nhp]=monkeys [rat]=rat [spinal]=spinal [5d_rat]=5d_rat )
   subdir="${data_dirs[${dataset}]:-${dataset}}"
+  if [[ "${dataset}" == external/* ]]; then DATA_ROOT_KEY=data_root; else DATA_ROOT_KEY=dataset.data_root; fi
+  export DATA_ROOT_KEY
   STAGED_ROOT="${SLURM_TMPDIR:-${REPO_DIR}}/data"
-  mkdir -p "${STAGED_ROOT}"
+  mkdir -p "$(dirname "${STAGED_ROOT}/${subdir}")"
   echo "[job] staging data/${subdir} -> ${STAGED_ROOT}"
-  cp -r "${REPO_DIR}/data/${subdir}" "${STAGED_ROOT}/"
+  cp -r "${REPO_DIR}/data/${subdir}" "$(dirname "${STAGED_ROOT}/${subdir}")/"
   du -sh "${STAGED_ROOT}/${subdir}"
 }
 
@@ -41,7 +46,7 @@ job_run() {
   # Single-threaded BLAS, as in job_run_lanes: synthetic twins are refitted in every process and are not part of the
   # cell key, so a 1-lane job must fit them with the same numerics as the lanes of the other half (A3 Step 15).
   export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-  srun python -m pfns4neurostim "${experiment}" --config "${config}" --compute-only --set "dataset.data_root=${STAGED_ROOT}" "$@" &
+  srun python -m pfns4neurostim "${experiment}" --config "${config}" --compute-only --set "${DATA_ROOT_KEY:-dataset.data_root}=${STAGED_ROOT}" "$@" &
   local pid=$!
   trap 'echo "[job] time-limit warning (USR1): stopping and requeueing"; kill -TERM ${pid} 2>/dev/null || true; wait ${pid} || true; scontrol requeue "${SLURM_JOB_ID}"; exit 0' USR1
   trap 'echo "[job] TERM (scancel or preemption): stopping, NOT requeueing"; kill -TERM ${pid} 2>/dev/null || true; wait ${pid} || true; exit 143' TERM
@@ -62,7 +67,7 @@ job_run_lanes() {
   export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
   local i
   for ((i = 0; i < lanes; i++)); do
-    python -m pfns4neurostim "${experiment}" --config "${config}" --set "dataset.data_root=${STAGED_ROOT}" "$@" --shard "${i}/${lanes}" > "logs/lane${i}_${SLURM_JOB_ID:-local}.out" 2>&1 &
+    python -m pfns4neurostim "${experiment}" --config "${config}" --set "${DATA_ROOT_KEY:-dataset.data_root}=${STAGED_ROOT}" "$@" --shard "${i}/${lanes}" > "logs/lane${i}_${SLURM_JOB_ID:-local}.out" 2>&1 &
     LANE_PIDS+=($!)
   done
   echo "[job] started ${lanes} lanes: logs/lane*_${SLURM_JOB_ID:-local}.out"
