@@ -311,3 +311,54 @@ def test_tabpfn_refit_engine_raw_scale_and_no_mutation() -> None:
     after = pfn.predict_marginals(pool)
     np.testing.assert_allclose(before[0], after[0], rtol=0, atol=1e-6)
     np.testing.assert_allclose(before[1], after[1], rtol=0, atol=1e-6)
+
+
+def _np(a: Any) -> np.ndarray:
+    """A tensor or array as a float64 NumPy array."""
+    return np.asarray(a.detach().cpu() if hasattr(a, "detach") else a, dtype=np.float64)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("y_offset", [0.0, 1000.0])
+def test_batched_refit_engine_reproduces_the_refit(y_offset: float) -> None:
+    """One batched forward per candidate gives the refits' fantasies: bucket probabilities, borders and criteria.
+
+    CPU, fp32 forward on both sides; the batch differs from K separate forwards only by float noise.
+    """
+    pytest.importorskip("tabpfn")
+    from pfns4neurostim.models.fantasy import BatchedRefitEngine, RefitEngine  # noqa: PLC0415
+
+    rng = np.random.default_rng(1)
+    pool = rng.random((14, 2))
+    obs = np.arange(7)
+    y = y_offset + np.exp(rng.normal(size=obs.size))                       # skewed, as recruitment responses are
+    pfn = build_surrogate("tabpfn_v2_5", random_state=0)
+    pfn.fit(pool[obs], y)
+    batched = pfn.fantasy_engine()
+    assert isinstance(batched, BatchedRefitEngine)
+    reference = batched.reference
+    assert isinstance(reference, RefitEngine)
+    batched.fit(pool[obs], y)
+    ys = y_offset + np.array([0.05, 0.8, 2.5, 9.0])                         # inside and far outside the observed range
+    for x in pool[[8, 12]]:
+        got = batched.fantasize(x, ys, pool)
+        want = reference.fantasize(x, ys, pool)
+        for g, w in zip(got, want):
+            np.testing.assert_allclose(g.criterion.borders.numpy(), w.criterion.borders.numpy(), rtol=1e-5, atol=1e-6)
+            pg = _np(P._bar_probs(g.criterion, g.logits, "uniform"))        # [M, bars]
+            pw = _np(P._bar_probs(w.criterion, w.logits, "uniform"))
+            assert np.max(np.abs(pg - pw)) < 1e-4
+            mg, vg = g.moments("central")
+            mw, vw = w.moments("central")
+            np.testing.assert_allclose(mg, mw, rtol=1e-4, atol=1e-4 * (1.0 + abs(y_offset)))
+            np.testing.assert_allclose(vg, vw, rtol=1e-3, atol=1e-6)
+    from pfns4neurostim.models.fantasy import fantasy_eig, fantasy_epig, fantasy_imse  # noqa: PLC0415
+
+    cand = pool[7:]                                                          # the criteria agree as well
+    for eng_a, eng_b in ((batched, reference),):
+        np.testing.assert_allclose(fantasy_eig(eng_a, cand, 4, "central"), fantasy_eig(eng_b, cand, 4, "central"),
+                                   rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose(fantasy_imse(eng_a, cand, pool, 4, "central"),
+                                   fantasy_imse(eng_b, cand, pool, 4, "central"), rtol=1e-3, atol=1e-6)
+        np.testing.assert_allclose(fantasy_epig(eng_a, cand, pool, 4, "central"),
+                                   fantasy_epig(eng_b, cand, pool, 4, "central"), rtol=1e-3, atol=1e-4)

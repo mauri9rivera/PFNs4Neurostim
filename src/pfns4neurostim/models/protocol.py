@@ -168,7 +168,8 @@ class SurrogateAdapter:
 
         Returns:
             :class:`~pfns4neurostim.models.fantasy.GPFrozenEngine` for a fitted stationary GP,
-            :class:`~pfns4neurostim.models.fantasy.RefitEngine` for a bar-predictive PFN.
+            :class:`~pfns4neurostim.models.fantasy.BatchedRefitEngine` for a one-estimator TabPFN (the deployed refit,
+            batched), :class:`~pfns4neurostim.models.fantasy.RefitEngine` for another bar-predictive PFN.
 
         Raises:
             NotImplementedError: For a model without a fantasy engine.

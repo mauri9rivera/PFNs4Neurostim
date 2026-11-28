@@ -381,6 +381,10 @@ class FrozenTabPFN:
             border translation). Default 0.9 is TabPFN's own default and the deployed BO surrogate's
             (``models/registry.py``); 1.0 reads the network's raw PPD. Also passed to the wrapped regressor,
             so :attr:`wrapper` ``.predict`` stays the public-API reference for the same setting.
+        regressor: An unfitted ``TabPFNRegressor`` to use instead of building one (2026-11-27, BED batched fantasies):
+            a clone of the deployed surrogate's, so seed, temperature and precision are the deployed ones. It must
+            have one estimator and ``fit_mode='fit_preprocessors'``; ``device``, ``random_state``, ``precision`` and
+            ``softmax_temperature`` are then read from it.
     """
 
     def __init__(
@@ -390,8 +394,16 @@ class FrozenTabPFN:
         max_batch_tokens: int = 400_000,
         precision: Literal["auto", "fp32"] = "auto",
         softmax_temperature: float = 0.9,
+        regressor: Optional[TabPFNRegressor] = None,
     ) -> None:
         check_tabpfn_version()
+        if regressor is not None:
+            if int(regressor.n_estimators) != 1 or regressor.fit_mode != "fit_preprocessors":
+                raise ValueError("FrozenTabPFN(regressor=...) needs n_estimators=1 and fit_mode='fit_preprocessors', got "
+                                 f"{regressor.n_estimators} / {regressor.fit_mode!r}.")
+            device, random_state = str(regressor.device), regressor.random_state
+            softmax_temperature = float(regressor.softmax_temperature)
+            precision = "fp32" if regressor.inference_precision is torch.float32 else "auto"
         if precision not in ("auto", "fp32"):
             raise ValueError(f"FrozenTabPFN precision must be 'auto' or 'fp32', got {precision!r}.")
         if not (math.isfinite(softmax_temperature) and softmax_temperature > 0):
@@ -401,7 +413,7 @@ class FrozenTabPFN:
         self.random_state = random_state
         self.max_batch_tokens = max_batch_tokens
         self.precision = precision
-        self._reg = TabPFNRegressor(
+        self._reg = regressor if regressor is not None else TabPFNRegressor(
             device=device,
             n_estimators=1,
             softmax_temperature=self.softmax_temperature,
@@ -585,6 +597,7 @@ class FrozenTabPFN:
         X_extra: Optional[torch.Tensor],
         y_extra: Optional[torch.Tensor],
         X_test: torch.Tensor,
+        y_ctx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Batched forward: shared real context + per-batch fantasies -> test logits.
 
@@ -592,6 +605,8 @@ class FrozenTabPFN:
             X_extra: Fantasy inputs in model space, shape [B, r, F] or None (r=0).
             y_extra: Fantasy targets in *model* space, shape [B, r] or None.
             X_test: Test inputs in model space, shape [B, q, F] or [q, F] (broadcast).
+            y_ctx: Per-batch context targets in model space, shape [B, n], replacing the fitted context's own (the
+                features stay shared). ``None`` uses the fitted context's targets for every batch element.
 
         Returns:
             Log-probabilities over the raw-space bar distribution, shape [B, q, bars].
@@ -601,10 +616,12 @@ class FrozenTabPFN:
         """
         self._check_fitted()
         if X_test.dim() == 2:
-            B = 1 if X_extra is None else X_extra.shape[0]
+            B = y_ctx.shape[0] if y_ctx is not None else (1 if X_extra is None else X_extra.shape[0])
             X_test = X_test.unsqueeze(0).expand(B, -1, -1)  # [B, q, F]
         B, q, _ = X_test.shape
         n = self.X_ctx.shape[0]
+        if y_ctx is not None and tuple(y_ctx.shape) != (B, n):
+            raise ValueError(f"FrozenTabPFN.forward: y_ctx has shape {tuple(y_ctx.shape)}, expected ({B}, {n}).")
         r = 0 if X_extra is None else X_extra.shape[1]
         rows = n + r + q
         sub = max(1, self.max_batch_tokens // max(rows, 1))
@@ -613,7 +630,7 @@ class FrozenTabPFN:
             stop = min(B, start + sub)
             b = stop - start
             parts_x = [self.X_ctx.unsqueeze(0).expand(b, -1, -1)]  # [b, n, F]
-            parts_y = [self.y_ctx.unsqueeze(0).expand(b, -1)]      # [b, n]
+            parts_y = [self.y_ctx.unsqueeze(0).expand(b, -1) if y_ctx is None else y_ctx[start:stop]]   # [b, n]
             if r > 0:
                 parts_x.append(X_extra[start:stop])                 # [b, r, F]
                 parts_y.append(y_extra[start:stop])                 # [b, r]

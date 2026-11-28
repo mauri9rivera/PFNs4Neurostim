@@ -52,7 +52,7 @@ import numpy as np
 
 from .predictive import BarSitePredictive, GaussianPredictive, SitePredictive
 
-__all__ = ["FantasyEngine", "GPFrozenEngine", "RefitEngine", "build_engine", "predictive_variance",
+__all__ = ["FantasyEngine", "GPFrozenEngine", "RefitEngine", "BatchedRefitEngine", "build_engine", "predictive_variance",
            "predictive_entropy", "fantasy_eig", "fantasy_imse", "fantasy_epig", "EPIG_GRID_POINTS",
            "EPIG_GRID_HALF_WIDTH_SD"]
 
@@ -159,6 +159,83 @@ class RefitEngine:
         return [self._bars(X, np.append(self._y, float(yk)), Q) for yk in np.atleast_1d(ys)]
 
 
+#: Added to the y SD exactly as ``TabPFNRegressor.fit`` does (``y_train_std_ = std + 1e-20``, tabpfn 6.3.2).
+TABPFN_STD_EPS: float = 1e-20
+
+
+class BatchedRefitEngine:
+    """The deployed TabPFN refit on D + (x, y_k), computed for every k of a candidate in ONE batched forward pass.
+
+    Why it is the same update as :class:`RefitEngine` (2026-11-27). A refit on D + (x, y_k) (i) fits the feature
+    preprocessing on the inputs D + x, which do not depend on y (checked on the deployed config: one estimator, no
+    target transform), so it is the same for every k; (ii) standardises y with its mean and SD over D + y_k (+1e-20); and
+    (iii) maps the bar borders by that affine transform. So the preprocessing is fitted once per candidate on D + x, the
+    K standardised target vectors run as one batch through the network (:class:`~.pfn.tabpfn.FrozenTabPFN`), and each
+    fantasy gets its own raw-scale borders. ``tests/models/test_fantasy.py`` checks it against :class:`RefitEngine`.
+
+    Why it exists: a public-API refit costs ~0.17 s, all per-call overhead (measured 2026-11-27, RTX 3060 and CPU alike),
+    and an EIG / IMSE / EPIG step needs K x candidates of them (1,664 on SPARC 9: ~5 min per step).
+
+    Args:
+        make_regressor: Returns an unfitted ``TabPFNRegressor`` configured exactly like the loop surrogate's.
+        make_refit: Returns a fresh surrogate (``fit`` + ``predict_bars``) for the before-query predictive and for a
+            context whose targets would all be equal (TabPFN fits a constant model there; the batch cannot).
+        name: Engine name.
+    """
+
+    def __init__(self, make_regressor: Callable[[], Any], make_refit: Callable[[], Any],
+                 name: str = "batched_refit") -> None:
+        self.make_regressor = make_regressor
+        self.reference = RefitEngine(make_refit, name="refit")
+        self.name = name
+        self._X: np.ndarray | None = None
+        self._y: np.ndarray | None = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> None:
+        """Store the context D, shapes [t, D] and [t] (no model is fitted here)."""
+        self._X = np.asarray(X, dtype=np.float64)                                  # [t, D]
+        self._y = np.asarray(y, dtype=np.float64)                                  # [t]
+        self.reference.fit(self._X, self._y)
+
+    def predictive(self, Q: np.ndarray) -> BarSitePredictive:
+        """Bar predictive at ``Q`` [M, D] from a public-API fit on D (one per step: no batching needed)."""
+        if self._X is None:
+            raise RuntimeError("BatchedRefitEngine.predictive called before fit.")
+        return self.reference.predictive(Q)
+
+    def fantasize(self, x: np.ndarray, ys: np.ndarray, Q: np.ndarray) -> list[SitePredictive]:
+        """Bar predictive at ``Q`` after adding ``(x, ys[k])`` (fantasy row last), every k in one forward pass.
+
+        Raises:
+            RuntimeError: If called before fit, or if the fitted config has a target transform (then the fantasies would
+                not share their preprocessing, and this engine would not reproduce the refit).
+        """
+        import torch  # noqa: PLC0415 - heavy import
+
+        from .pfn.tabpfn import FrozenTabPFN  # noqa: PLC0415 - heavy import
+
+        if self._X is None or self._y is None:
+            raise RuntimeError("BatchedRefitEngine.fantasize called before fit.")
+        ys = np.atleast_1d(np.asarray(ys, dtype=np.float64))                       # [K]
+        X_aug = np.vstack([self._X, np.asarray(x, dtype=np.float64).reshape(1, -1)])   # [t + 1, D]
+        Y = np.hstack([np.tile(self._y, (ys.size, 1)), ys[:, None]])               # [K, t + 1]
+        if np.any(np.ptp(Y, axis=1) == 0.0):                                       # constant context: TabPFN's own path
+            return self.reference.fantasize(x, ys, Q)
+        frozen = FrozenTabPFN(regressor=self.make_regressor())
+        frozen.fit(X_aug, Y[0])                                                    # features depend on X_aug only
+        if frozen._member.config.target_transform is not None:                     # noqa: SLF001 - pinned internal
+            raise RuntimeError("BatchedRefitEngine needs a config without a target transform; use RefitEngine.")
+        mean = Y.mean(axis=1)                                                      # [K]
+        std = Y.std(axis=1) + TABPFN_STD_EPS                                       # [K]
+        Z = torch.as_tensor((Y - mean[:, None]) / std[:, None], dtype=torch.float32, device=frozen.device)  # [K, t+1]
+        logp = frozen.forward(None, None, frozen.transform_x(np.asarray(Q, dtype=np.float64)), y_ctx=Z)  # [K, M, bars]
+        from tabpfn.architectures.base.bar_distribution import FullSupportBarDistribution  # noqa: PLC0415
+
+        zb = frozen._znorm_borders.detach().cpu().double()                         # noqa: SLF001 - [bars + 1]
+        return [BarSitePredictive(FullSupportBarDistribution(zb * float(sd) + float(mu)).float(), logp[k].detach().cpu())
+                for k, (mu, sd) in enumerate(zip(mean, std))]
+
+
 def build_engine(model: Any, family: str) -> FantasyEngine:
     """The deployed fantasy engine of a surrogate: GP frozen for the GP family, refit for a bar-predictive model.
 
@@ -187,6 +264,12 @@ def build_engine(model: Any, family: str) -> FantasyEngine:
         def make() -> Any:
             return type(template)(clone(template._model), acquisition_form=template.acquisition_form)
 
+        def make_regressor() -> Any:
+            return clone(template._model)
+
+        # The deployed update, batched (2026-11-27); RefitEngine stays its reference (tests/models/test_fantasy.py).
+        if int(getattr(template._model, "n_estimators", 0)) == 1:
+            return BatchedRefitEngine(make_regressor, make)
         return RefitEngine(make)
     raise NotImplementedError(f"No fantasy engine for a {family!r} surrogate of type {type(model).__name__}.")
 
