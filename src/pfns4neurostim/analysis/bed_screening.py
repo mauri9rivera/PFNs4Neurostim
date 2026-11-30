@@ -18,6 +18,9 @@ Views (plan: ``.research_assistant/docs/ideas/bed-dataset-screening-views.md``):
   (``data.snr.bias_corrected_snr``) per subject; :func:`reliability_population` - their distribution over
   subjects per (condition, channel), the level the figure reports (user, 2026-11-25). Stated, never gated.
 * D9 :func:`channel_agreement` - Spearman correlation between the site-mean maps of two channels.
+* D12 :func:`cross_session_sites`, :func:`cross_session_agreement` - the sites two recordings share (same axes,
+  same levels), and the Spearman correlation of every (channel, reference channel) pair over them.
+* D11 :func:`pulse_count` - pulses per train from frequency and train duration (the figure plots ``site_stats``).
 
 D2 (raw trace gallery) needs waveforms, which no loader carries yet; it waits on the first NINDS TMS file read
 (its reader keeps the sweeps, so the hook belongs there once the window and time origin are validated).
@@ -37,18 +40,18 @@ from scipy import stats
 from ..data.external.schema import KEY_COLUMNS, BedTrials
 from ..data.ground_truth import split_half_reliability
 from ..data.snr import bias_corrected_snr
+from ..data.waveform import pulse_count
 from ..seeding import rng_for
 
 __all__ = [
-    "channel_agreement", "coverage", "d5_row_subjects", "marginal_curves", "mean_sd_slopes", "order_residuals",
+    "channel_agreement", "coverage", "cross_session_agreement", "cross_session_sites", "d5_row_subjects", "marginal_curves", "mean_sd_slopes", "order_residuals",
     "order_trend",
-    "pair_surfaces", "population_curves", "reliability", "reliability_population", "screening_summary", "site_stats",
+    "pair_surfaces", "population_curves", "pulse_count", "reliability", "reliability_population", "screening_summary",
+    "site_stats",
     "split_columns", "task_curves",
 ]
 
 _GROUP: list[str] = list(KEY_COLUMNS)
-
-
 def site_stats(bt: BedTrials) -> pd.DataFrame:
     """Per-site trial count, mean and SD.
 
@@ -443,6 +446,69 @@ def channel_agreement(bt: BedTrials, min_sites: int) -> pd.DataFrame:
             rows.append(row)
     cols = ["subject", "condition", "channel_a", "channel_b", "spearman", "n_sites", "status"]
     return pd.DataFrame(rows, columns=cols)
+
+
+def cross_session_sites(bt: BedTrials, ref: BedTrials, decimals: int) -> pd.DataFrame:
+    """D12 points: site means of two recordings at the sites both delivered, for every pair of channels.
+
+    Each table must hold one (subject, condition) and the same metric axes; sites match on axis values rounded to
+    ``decimals``. Means are over each recording's own kept trials, so their scales may differ (another window or day).
+
+    Args:
+        bt: This recording.
+        ref: The reference recording (e.g. an earlier session of the same animal and electrode).
+        decimals: Rounding of axis values before matching.
+
+    Returns:
+        Long table: ``channel, ref_channel``, the axis columns, ``mean``, ``ref_mean``, ``n``, ``ref_n``.
+
+    Raises:
+        ValueError: If the axes differ, a table holds more than one (subject, condition), or no site is shared.
+    """
+    if bt.axis_names != ref.axis_names:
+        raise ValueError(f"Axes differ: {bt.axis_names} vs {ref.axis_names}.")
+    for t in (bt, ref):
+        if t.trials[["subject", "condition"]].drop_duplicates().shape[0] != 1:
+            raise ValueError(f"{t.source_id}: cross-session check needs one (subject, condition).")
+    axes = bt.axis_names
+
+    def means(t: BedTrials) -> pd.DataFrame:
+        df = t.trials.assign(**{a: t.trials[a].round(decimals) for a in axes})
+        return df.groupby(["channel", *axes], sort=True)["response"].agg(mean="mean", n="size").reset_index()
+
+    a, b = means(bt), means(ref).rename(columns={"channel": "ref_channel", "mean": "ref_mean", "n": "ref_n"})
+    out = a.merge(b, on=axes, how="inner")
+    if out.empty:
+        raise ValueError(f"{bt.source_id} and {ref.source_id} share no site.")
+    return out[["channel", "ref_channel", *axes, "mean", "ref_mean", "n", "ref_n"]].reset_index(drop=True)
+
+
+def cross_session_agreement(sites: pd.DataFrame, min_sites: int) -> pd.DataFrame:
+    """D12 summary: Spearman correlation of site means for every (channel, reference channel) pair.
+
+    Args:
+        sites: Output of :func:`cross_session_sites`.
+        min_sites: Fewest shared sites for a correlation.
+
+    Returns:
+        ``channel, ref_channel, spearman, n_sites, median_ratio`` (median of mean / ref_mean, the scale offset),
+        ``best_for_channel`` (the reference channel this channel correlates with most), ``status``.
+    """
+    rows: list[dict[str, Any]] = []
+    for (ch, rc), g in sites.groupby(["channel", "ref_channel"], sort=True):
+        row = {"channel": ch, "ref_channel": rc, "spearman": np.nan, "n_sites": int(len(g)),
+               "median_ratio": np.nan, "status": "ok"}
+        if len(g) < min_sites or g["mean"].nunique() < 2 or g["ref_mean"].nunique() < 2:
+            row["status"] = "too_few_sites"
+        else:
+            row["spearman"] = float(stats.spearmanr(g["mean"], g["ref_mean"])[0])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                row["median_ratio"] = float(np.median(g["mean"] / g["ref_mean"]))
+        rows.append(row)
+    out = pd.DataFrame(rows)
+    best = out.loc[out.groupby("channel")["spearman"].idxmax().dropna().astype(int), ["channel", "ref_channel"]]
+    out["best_for_channel"] = out["ref_channel"] == out["channel"].map(dict(zip(best["channel"], best["ref_channel"])))
+    return out
 
 
 def screening_summary(bt: BedTrials, cov: pd.DataFrame, rel: pd.DataFrame) -> pd.DataFrame:

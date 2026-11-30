@@ -26,6 +26,9 @@ with frozen hyperparameters, a PFN by refitting a fresh copy of itself.
 """
 from __future__ import annotations
 
+import logging
+import sys
+import time
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable
 
@@ -33,7 +36,8 @@ import numpy as np
 from scipy import stats
 
 from ..models.pfn.bar_acquisition import bar_ei, bar_pi, bar_ucb  # tabpfn is imported lazily inside
-from ..models.fantasy import fantasy_eig, fantasy_epig, fantasy_imse, predictive_entropy, predictive_variance
+from ..models.fantasy import (BED_LOGGER_NAME, fantasy_eig, fantasy_epig, fantasy_imse, predictive_entropy,
+                              predictive_variance)
 from ..models.predictive import TAIL_MEASURES
 from ..models.protocol import marginals
 from .base import BOState
@@ -442,6 +446,13 @@ def _bed_score(
     X = X_pool[np.asarray(state.observed_indices, dtype=int)]        # [t, D]
     n = int(params.n_candidates)
     chosen = np.sort(rng.choice(len(X_pool), size=n, replace=False)) if 0 < n < len(X_pool) else np.arange(len(X_pool))
+    log = logging.getLogger(BED_LOGGER_NAME)
+    timed = log.isEnabledFor(logging.INFO)
+    torch = sys.modules.get("torch") if timed else None              # never imported here: only if a model loaded it
+    cuda = torch is not None and torch.cuda.is_available()
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
+    t_start = time.perf_counter()
     engine = surrogate.fantasy_engine()
     engine.fit(X, y)
     cand = X_pool[chosen]                                            # [n, D]
@@ -457,6 +468,12 @@ def _bed_score(
         vals = fantasy_epig(engine, cand, X_pool, int(params.n_strata), params.tail_measure)
     else:
         raise ValueError(f"Unknown BED criterion {criterion!r}.")
+    if timed:
+        peak = f"{torch.cuda.max_memory_allocated() / 2 ** 20:.0f} MiB GPU peak" if cuda else "no CUDA"
+        k = f", K = {int(params.n_strata)}" if criterion in ("eig", "imse", "epig") else ""
+        log.info("%s step %d/%d: t = %d, %d candidate(s)%s, %.2f s on %s (%s), %s", criterion, state.step + 1,
+                 state.n_steps, len(y), len(cand), k, time.perf_counter() - t_start, engine.name,
+                 getattr(engine, "device_used", "n/a"), peak)
     out = np.full(len(X_pool), -np.inf)                              # [N]
     out[chosen] = vals
     return out

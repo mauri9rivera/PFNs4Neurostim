@@ -333,3 +333,99 @@ def test_runner_d5_row_axis_records_rows_and_replots(tmp_path: Any, monkeypatch:
     d5.unlink()
     assert runner.main(["--config", str(path), "--replot"]) == 0
     assert d5.exists()
+
+
+AXES_WAVE = (AxisSpec("pulse_width", "us", "Pulse width (us)"), AxisSpec("frequency", "Hz", "Frequency (Hz)"),
+             AxisSpec("train_duration", "ms", "Train duration (ms)"))
+
+
+def make_waveform_table(reps: int = 3) -> BedTrials:
+    """Two channels on a 3 x 2 x 4 waveform grid (response = pw * f * d, ch_b twice ch_a), ``reps`` noisy trials."""
+    rng = np.random.default_rng(0)
+    rows: list[dict[str, Any]] = []
+    for r in range(reps):
+        for pw in (50.0, 100.0, 200.0):
+            for f in (25.0, 100.0):
+                for d in (20.0, 40.0, 80.0, 100.0):
+                    base = pw * f * d * 1e-6 + rng.normal(0, 0.01)
+                    for ch, scale in (("ch a", 1.0), ("ch b", 2.0)):
+                        rows.append({"subject": "s1", "condition": "e1", "channel": ch, "pulse_width": pw,
+                                     "frequency": f, "train_duration": d, "trial": r, "order": float(r),
+                                     "time_s": np.nan, "response": scale * base})
+    return from_arrays("synthetic", "test-cohort", AXES_WAVE, "Response", "a.u.", rows)
+
+
+def test_interaction_slices_have_a_panel_per_level_of_the_third_axis() -> None:
+    bt = make_waveform_table()
+    site = bs.site_stats(bt)
+    labels = {a.name: a.label for a in bt.axes}
+    fig = viz.plot_interaction_slices(site, bt.axis_names, "pulse_width", "s1", "e1", "ch a", labels, "Response")
+    visible = [ax for ax in fig.axes if ax.get_visible()]
+    # Rows: (series frequency, panels duration: 4) and (series duration, panels frequency: 2) -> 6 panels shown.
+    assert len(visible) == 4 + 2
+    assert visible[0].get_title() == "Train duration: 20 ms" and visible[1].get_title() == "40 ms"
+    assert len(visible[0].get_lines()) >= 2                                   # one series line per frequency
+    assert viz.plot_interaction_slices(site, bt.axis_names[:2], "pulse_width", "s1", "e1", "ch a", labels,
+                                       "Response") is None                   # needs exactly three axes
+    with pytest.raises(ValueError, match="x_axis"):
+        viz.plot_interaction_slices(site, bt.axis_names, "amp", "s1", "e1", "ch a", labels, "Response")
+
+
+def test_pulse_count_figure_checks_its_counts() -> None:
+    bt = make_waveform_table()
+    site = bs.site_stats(bt)
+    labels = {a.name: a.label for a in bt.axes}
+    with pytest.raises(ValueError, match="pulse counts"):
+        viz.plot_pulse_count(site, np.ones(len(site) - 1), "pulse_width", labels, "Response")
+    fig = viz.plot_pulse_count(site, np.ones(len(site)), "pulse_width", labels, "Response")
+    assert [ax.get_title() for ax in fig.axes if ax.get_visible()] == ["ch a", "ch b"]
+
+
+def test_runner_per_channel_writes_one_task_per_channel(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(registry.LOADERS, "synthetic", lambda **kw: make_waveform_table())
+    cfg = {
+        "experiment": "bed_screening", "loader": {"name": "synthetic", "args": {}}, "data_root": str(tmp_path),
+        "output_root": str(tmp_path / "out"), "tag": "baseline", "seed": 42,
+        "analysis": {"n_splits": 10, "min_repeated_fraction": 0.5, "min_sites": 3, "min_order_trials": 10,
+                     "population_grid_points": 50, "population_min_subject_fraction": 0.5,
+                     "pulse_count_axes": {"frequency": "frequency", "duration": "train_duration",
+                                          "series": "pulse_width"}},
+        "figures": {"focus": {"subject": None, "condition": None, "channel": None}, "per_channel": True,
+                    "formats": ["svg"]},
+    }
+    path = tmp_path / "cfg.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    figures = tmp_path / "out" / "synthetic" / "baseline" / "figures"
+    (figures / "D5_interactions").mkdir(parents=True)
+    (figures / "D5_interactions" / "gone_channel.svg").write_text("stale")
+    (figures / "D4_surfaces.svg").write_text("stale")
+    assert runner.main(["--config", str(path)]) == 0
+    for view in ("D4_surfaces", "D5_interactions"):
+        assert sorted(os.listdir(figures / view)) == ["ch_a.svg", "ch_b.svg"]        # stale channel removed
+        assert not (figures / f"{view}.svg").exists()                                # focus figure replaced
+    for ch in ("ch_a", "ch_b"):
+        assert sorted(os.listdir(figures / "D10_interaction_slices" / ch)) == [
+            "frequency.svg", "pulse_width.svg", "train_duration.svg"]
+    assert (figures / "D11_pulse_count.svg").exists()
+    del cfg["figures"]["per_channel"], cfg["analysis"]["pulse_count_axes"]          # absent: unchanged behaviour
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    assert runner.main(["--config", str(path)]) == 0                                # a fresh run: --replot keeps the run's config
+    assert (figures / "D4_surfaces.svg").exists() and not (figures / "D11_pulse_count.svg").exists()
+
+
+def test_cross_session_matches_shared_sites_and_finds_the_best_channel() -> None:
+    bt = make_waveform_table()
+    ref_rows = bt.trials[bt.trials["pulse_width"] != 200.0].copy()                     # reference: a sub-grid
+    ref_rows["channel"] = ref_rows["channel"].map({"ch a": "ch b", "ch b": "ch a"})     # swapped names
+    ref_rows.loc[ref_rows["channel"] == "ch a", "response"] *= -1.0                     # 'ch a' anti-correlated
+    ref = BedTrials("ref", "ref-cohort", bt.axes, "Response", "a.u.", ref_rows.reset_index(drop=True))
+    sites = bs.cross_session_sites(bt, ref, decimals=3)
+    assert len(sites) == 2 * 2 * (2 * 2 * 4)                                           # 2 x 2 pairs, 16 shared sites
+    agree = bs.cross_session_agreement(sites, min_sites=5)
+    best = agree[agree["best_for_channel"]]
+    assert dict(zip(best["channel"], best["ref_channel"])) == {"ch a": "ch b", "ch b": "ch b"}
+    fig = viz.plot_cross_session(agree, sites, "ref", "a.u.", "a.u.")
+    assert fig is not None
+    other = BedTrials("x", "c", AXES, "Response", "a.u.", make_table().trials)
+    with pytest.raises(ValueError, match="Axes differ"):
+        bs.cross_session_sites(bt, other, decimals=3)

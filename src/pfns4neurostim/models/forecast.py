@@ -1,4 +1,4 @@
-"""Next-sweep forecasting interface for the drift track (Hyp E, task-plan Steps 3-4).
+"""Forecasting interface for the drift track (Hyp E, task-plan Steps 3-4).
 
 The shared contract between the drift forecasters (``models/drift.py``, Step 3) and the rolling-origin forecast
 experiment (``experiments/drift_forecast.py``, Step 4). Neither side imports the other's internals; both import only
@@ -8,8 +8,8 @@ Inputs of every forecaster, for one EMG channel (implant x muscle):
 
 - ``X``: electrode positions MinMax-scaled over the **full** electrode grid (known before any trial, so causal),
   shape [N, 2], in [0, 1].
-- ``t``: raw sweep index (0, 1, 2, ...), float, shape [N]. Never rescaled by the caller: each model owns its time
-  encoding (log 2026-11-25: raw k only, no k / K).
+- ``t``: the stimulation delivery index ``j`` (0, 1, 2, ...), float, shape [N] (log 2026-11-28; the sweep index
+  until then). Never rescaled by the caller: each model owns its time encoding.
 - ``y``: the response on the raw-EMG scale, shape [N]. Each model owns its own y transform, which must be causal
   (fitted on the context only) and inverted before the predictive is returned.
 
@@ -33,18 +33,18 @@ __all__ = ["DRIFT_MODEL_KEYS", "DRIFT_PREDICTIVE_KIND", "ForecastPredictive", "D
 
 PredictiveKind = Literal["bars", "gaussian"]
 
-#: Every drift forecaster (log 2026-11-25). ``tabpfn_v2_5_t`` / ``tabpfn_v2_5``: TabPFN-2.5 with / without the sweep
-#: index; ``recency``: TabPFN-2.5 without t on the last 5 sweeps; ``gp_static`` / ``gp_drift`` / ``gp_forget``: the
-#: converged L-BFGS GP with no time / an additive Matern-5/2 time term / a Matern-1/2 forgetting kernel;
-#: ``persistence``: per-electrode mean of the last 5 sweeps (the drift package's reference forecast).
+#: Every drift forecaster (logs 2026-11-25, 2026-11-28). ``tabpfn_v2_5_t`` / ``tabpfn_v2_5``: TabPFN-2.5 with / without
+#: t; ``tabpfn_recency``: TabPFN-2.5 without t on the last stimulations only; ``gp_static`` / ``gp_drift`` /
+#: ``gp_forget``: the neural_drift package GP with no time / an additive Matern-5/2 time term / a Matern-1/2 forgetting
+#: kernel; ``persistence``: each electrode's last hits shrunk to the recent mean (a reference forecast).
 DRIFT_MODEL_KEYS: tuple[str, ...] = (
-    "tabpfn_v2_5_t", "tabpfn_v2_5", "recency", "gp_static", "gp_drift", "gp_forget", "persistence",
+    "tabpfn_v2_5_t", "tabpfn_v2_5", "tabpfn_recency", "gp_static", "gp_drift", "gp_forget", "persistence",
 )
 
 #: Predictive family of each forecaster. A Gaussian predictive is fully described by its mean and SD, so its quantiles
 #: are derived from those; a bar predictive is not, so the experiment stores the quantiles it needs (2026-11-26).
 DRIFT_PREDICTIVE_KIND: dict[str, PredictiveKind] = {
-    "tabpfn_v2_5_t": "bars", "tabpfn_v2_5": "bars", "recency": "bars",
+    "tabpfn_v2_5_t": "bars", "tabpfn_v2_5": "bars", "tabpfn_recency": "bars",
     "gp_static": "gaussian", "gp_drift": "gaussian", "gp_forget": "gaussian", "persistence": "gaussian",
 }
 
@@ -102,7 +102,7 @@ class ForecastPredictive(Protocol):
 
 @runtime_checkable
 class DriftForecaster(Protocol):
-    """A model that forecasts the next sweep of one channel from the sweeps seen so far."""
+    """A model that forecasts the next stimulations of one channel from the stimulations seen so far."""
 
     #: Registry key (e.g. ``'tabpfn_v2_5_t'``), written to every result row.
     key: str
@@ -114,7 +114,7 @@ class DriftForecaster(Protocol):
 
         Args:
             X: Electrode positions in [0, 1], shape [N, 2].
-            t: Raw sweep index, shape [N].
+            t: Stimulation index, shape [N].
             y: Raw-EMG responses, shape [N].
         """
         ...
@@ -124,7 +124,7 @@ class DriftForecaster(Protocol):
 
         Args:
             X: Electrode positions in [0, 1], shape [M, 2].
-            t: Raw sweep index of each query, shape [M].
+            t: Stimulation index of each query, shape [M].
 
         Returns:
             The predictive at the M points.

@@ -49,6 +49,7 @@ from ..data.preprocessing import RECON_Y_MODES
 from ..data.channels import parse_shard
 from ..evaluation import reconstruction as rc
 from ..evaluation import shards as _shards
+from ..evaluation.bed_logging import BED_LOG_MODES, configure_bed_logging, device_banner
 from ..evaluation.cache import CellStore, cell_key
 from ..models.registry import MODEL_REGISTRY, build_surrogate, model_version
 from ..seeding import rng_for, set_seed
@@ -72,7 +73,7 @@ _KEYS: dict[str, set[str]] = {
     "tasks": {"builder", "args", "select", "max_tasks"},
     "held_out": {"fraction"},
     "readouts": {"names", "min_sites"},
-    "figures": {"formats", "readout", "curves_exclude", "illustration"},
+    "figures": {"formats", "readout", "curves_exclude", "fit_summary", "illustration"},
 }
 _DESIGN_KEYS: dict[str, set[str]] = {
     "active": {"name", "kind", "acquisition", "params", "models"},
@@ -545,13 +546,16 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
     return cfg.run_dir
 
 
-def replot(run_dir: str, illustration: dict[str, Any] | None = None) -> list[str]:
+def replot(run_dir: str, illustration: dict[str, Any] | None = None,
+           fit_summary: dict[str, Any] | None = None) -> list[str]:
     """Rebuild the figures from a run's ``tables/`` and ``config.yaml``.
 
     Args:
         run_dir: Run directory.
         illustration: ``figures.illustration`` selection; default the run's own block (a run written before the block
             existed then draws no illustration).
+        fit_summary: ``figures.fit_summary`` block (target error, paired comparison, calibration readout); default the
+            run's own block; none = no fit-summary figures.
 
     Returns:
         Written figure paths (and the illustrations' ``candidates.csv``).
@@ -566,9 +570,29 @@ def replot(run_dir: str, illustration: dict[str, Any] | None = None) -> list[str
     steps = pd.read_csv(os.path.join(tdir, "steps.csv"))
     cells = pd.read_csv(os.path.join(tdir, "cells.csv"))
     readout = str(resolved["figures"]["readout"])
-    fig = viz.plot_error_curves(steps, cells, readout, exclude=list(resolved["figures"]["curves_exclude"] or []))
+    summary = (fit_summary if fit_summary is not None else resolved["figures"].get("fit_summary")) or {}
+    if summary.get("design_view") == "deployment":       # each model on its own design (+ model-free designs)
+        steps_view, cells_view = viz.deployment_view(steps), viz.deployment_view(cells)
+    else:
+        steps_view, cells_view = steps, cells
+    fig = viz.plot_error_curves(steps_view, cells_view, readout,
+                                exclude=list(resolved["figures"]["curves_exclude"] or []))
     formats = tuple(resolved["figures"]["formats"])
     written = style.save_figure(fig, os.path.join(run_dir, "figures"), f"error_curves_{readout}", formats=formats)
+    if summary:
+        excluded = list(resolved["figures"]["curves_exclude"] or [])
+        figdir = os.path.join(run_dir, "figures")
+        target = float(summary["target_error"])
+        written += style.save_figure(viz.plot_target_reach(steps_view, readout, target, excluded), figdir,
+                                     f"target_reach_{readout}", formats=formats)
+        written += style.save_figure(viz.plot_paired_differences(cells, f"auc_{readout}", str(summary["paired_model"]),
+                                                                 list(summary["paired_against"])),
+                                     figdir, f"paired_difference_auc_{readout}", formats=formats)
+        calib = str(summary["calibration_readout"])
+        written += style.save_figure(viz.plot_calibration(steps_view, calib, excluded), figdir, f"calibration_{calib}",
+                                     formats=formats)
+        written += style.save_figure(viz.plot_design_matrix(cells, f"auc_{readout}", excluded), figdir,
+                                     f"design_matrix_auc_{readout}", formats=formats)
     block = illustration if illustration is not None else resolved["figures"].get("illustration")
     return written + write_illustrations(run_dir, resolved, block, formats)
 
@@ -593,12 +617,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--only-cached", action="store_true", help="assemble tables and figures from cached cells only")
     p.add_argument("--read-workers", type=int, default=DEFAULT_READ_WORKERS,
                    help=f"concurrent cache reads before the run (default {DEFAULT_READ_WORKERS}; 0 or 1 = serial)")
+    p.add_argument("--bed-log", choices=sorted(BED_LOG_MODES), default="off",
+                   help="progress lines to stdout: per design step ('step') or also per scored candidate ('candidate')")
     args = p.parse_args(list(argv) if argv is not None else None)
+    configure_bed_logging(args.bed_log)
+    if args.bed_log != "off" and not args.replot:
+        print(f"[bed_reconstruction] {device_banner()}", flush=True)
     if args.only_cached and (args.shard is not None or args.compute_only or args.no_cache):
         p.error("--only-cached assembles everything: it excludes --shard, --compute-only and --no-cache.")
     cfg = load_bed_reconstruction_config(args.config, args.set)
     if args.replot:
-        for path in replot(cfg.run_dir, cfg.raw["figures"]["illustration"]):
+        for path in replot(cfg.run_dir, cfg.raw["figures"]["illustration"], cfg.raw["figures"]["fit_summary"]):
             print(path)
         return 0
     store = CellStore(str(cfg.raw["cells_root"]), enabled=not args.no_cache, only_cached=args.only_cached)

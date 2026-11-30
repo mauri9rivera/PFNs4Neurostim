@@ -3,36 +3,43 @@
 # rule, no verdict).
 #
 # Question. How do the forecast scores of each model change when only n electrodes of the 8 x 8 array are queried per
-# sweep instead of all 64? One implant: rat3 C6 300 uA (40 sweeps, 8 EMG channels), the longest session.
+# 64-stimulation window instead of every stimulation? Implants: rat3 C6 300 uA, rat2 C6 300 uA, rat1 mid-C4 500 uA (the
+# final drift dataset, 2026-11-27; extended to rat2 / rat1 after the rat3 C6 run was read). Time axis: the stimulation
+# index (amended 2026-11-28, after the sweep / block runs were read; log 2026-11-28; old runs in
+# output/archive/drift_pre_stimulation_axis_2026-11-28/). A rat3 window is one sweep (all 64 electrodes); a rat1 / rat2
+# window covers ~41 electrodes, so there n = 40 and n = 50 keep nearly every electrode (a window with n or fewer measured
+# electrodes keeps all of them): their n axis saturates near 41, not 64.
 #
-# Sampling (context only). For each n in context_sampling.n_per_sweep and each draw d < context_sampling.n_draws, one
-# scrambled Sobol stream (seeded from the implant, n and d) serves the session: sweep s takes the stream's next n points,
-# and each is snapped, in order, to the nearest electrode measured in that sweep and not yet taken (MinMax-scaled grid).
-# The subset is shared by the 8 EMG channels (they record the same stimulations) and by every model, and never depends
-# on later sweeps. At origin k a model is fitted on the queried electrodes of sweeps <= k only. Everything scored is
-# unchanged from the baseline run: the target is EVERY stimulation of sweep k + 1, the electrode choice is the argmax over
-# all 64 electrodes, and the ground truth is the +-1-sweep window mean over every stimulation. So summed CRPS, regret and
-# PIT are directly comparable across n, and include_full_array adds the whole-array cells (n = 64; the same cell
-# identities as output/drift/spinal/baseline, so they are cache hits, not refits).
+# Sampling (context only). For each n in context_sampling.n_per_window and each draw d < context_sampling.n_draws, one
+# scrambled Sobol stream (seeded from the implant, n and d) serves the session: window w takes the stream's next n
+# points, and each is snapped, in order, to the nearest electrode measured in that window and not yet taken
+# (MinMax-scaled grid); every hit of a chosen electrode in the window is kept. The subset is shared by the EMG channels
+# of an implant (they record the same stimulations) and by every model, and never depends on later windows. At origin k
+# a model is fitted on the kept stimulations of windows <= k only. Everything scored is unchanged from the baseline run:
+# the target is EVERY stimulation of window k + 1, the electrode choice is the argmax over all 64 electrodes, and the
+# ground truth is the +-128-stimulation hit mean. So summed CRPS, regret and PIT are directly comparable across n, and
+# include_full_array adds the whole-array cells (n = 64; the same cell identities as output/drift/spinal/baseline, so
+# they are cache hits, not refits).
 #
 # Draws. n_draws Sobol draws per n: the draw-to-draw spread is real sampling variance here (unlike the whole-array run,
 # where the fits are nearly deterministic). More draws can be added later without recomputing the existing ones.
 #
-# Known confounds, stated before reading. (1) The GP rows subsample their context to max_context = 1,500 points: at
-# n = 50 that binds from origin k >= 30, at n = 40 from k >= 37, and on every late origin of the whole array, so at
-# large n the GP sees fewer points than TabPFN. (2) Above about half the array the snapping removes most of the Sobol
-# balance (n = 50 of 64 is nearly the whole sweep). (3) The GP subsample seed differs between GP rows (it includes the
-# model key), so GP-vs-GP differences carry subsample noise wherever the cap binds.
+# Known confounds, stated before reading. (1) The GP rows subsample their context to max_context = 1,500 points, which
+# binds on the late rat3 origins at large n and on the whole array, so there the GP sees fewer points than TabPFN.
+# (2) Above about half the array the snapping removes most of the Sobol balance. (3) The GP subsample seed differs
+# between GP rows (it includes the model key), so GP-vs-GP differences carry subsample noise wherever the cap binds.
 #
 # Outputs. The tables of the baseline run (see drift_forecast_spinal.yaml), stacked over samplings with three more
-# columns: sampling (sobol | full), n_per_sweep (64 for full) and draw (0 for full); contrasts are computed per
-# (n_per_sweep, draw). Figure: figures/context_sensitivity.svg (per model and n: summed-CRPS log ratio to the same
-# model's whole-array run, the named contrast, mean relative regret and central PIT coverage; mean over channels and
-# draws).
+# columns: sampling (sobol | full), n_per_window (64 for full) and draw (0 for full); contrasts are computed per
+# (n_per_window, draw). Figures: figures/context_sensitivity.svg pools every channel of every implant, and
+# figures/context_sensitivity_<animal>.svg shows each animal alone (per model and n: mean CRPS per forecast as a
+# fraction of the channel's response range, mean relative regret, central PIT coverage; mean over channels of the mean
+# over draws).
 #
-# Models, scores, origins and response: identical to drift_forecast_spinal.yaml (same params, so the same model_version).
+# Models, scores, origins, window, devices and response: identical to drift_forecast_spinal.yaml (same params, so the
+# same model_version).
 experiment: drift_forecast
-implants: [rat3_C6_300uA]
+implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
 muscles: null
 response: evoked
 data_root: ./data
@@ -41,24 +48,28 @@ cells_root: output/cells
 tag: context_sensitivity
 seed: 42
 device: cuda
+model_devices: {persistence: cpu}
+accept_devices: [cuda, cpu]   # a cell cached on either device is used, not recomputed (2026-11-29: GP rows split
+                              # over GPU and CPU lanes); origins.csv records each cell's device
+window: 64
 origins:
-  first: 2
+  first: 1
   stride: 1
-gt_window_sweeps: 1
+gt_window_stimulations: 128
 context_sampling:
   method: sobol
-  n_per_sweep: [10, 20, 30, 40, 50]
+  n_per_window: [10, 20, 30, 40, 50]   # electrodes kept per 64-stimulation window
   n_draws: 3
   include_full_array: true
 run_models: null
 models:
   tabpfn_v2_5_t: {n_estimators: 8}
   tabpfn_v2_5: {n_estimators: 8}
-  recency: {n_estimators: 8, window_sweeps: 5}
+  tabpfn_recency: {n_estimators: 8, window: 320}
   gp_static: {adam_steps: 100, lr: 0.08, max_context: 1500}
   gp_drift: {adam_steps: 100, lr: 0.08, max_context: 1500}
   gp_forget: {adam_steps: 100, lr: 0.08, max_context: 1500}
-  persistence: {window_sweeps: 5, shrinkage: 1.0}
+  persistence: {n_hits: 3, window: 320, shrinkage: 1.0, residual_horizon: 64}
 contrasts:
   - {a: tabpfn_v2_5_t, b: gp_static, role: named}
   - {a: tabpfn_v2_5_t, b: tabpfn_v2_5, role: beside}

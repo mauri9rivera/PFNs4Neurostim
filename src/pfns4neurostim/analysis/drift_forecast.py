@@ -21,14 +21,14 @@ def drift_magnitude(trials: pd.DataFrame, n_top: int, quarter_fraction: float) -
     """Drift of the strongest electrodes of one channel: monotonicity and size of the change over the session.
 
     Args:
-        trials: One channel's trials (columns ``sweep``, ``electrode``, ``y``).
-        n_top: Number of strongest electrodes (by their mean ``y`` over the session) averaged per sweep.
-        quarter_fraction: Fraction of the sweeps forming the first and the last block of the fold.
+        trials: One channel's trials (columns ``window``, ``electrode``, ``y``).
+        n_top: Number of strongest electrodes (by their mean ``y`` over the session) averaged per window.
+        quarter_fraction: Fraction of the windows forming the first and the last block of the fold.
 
     Returns:
-        ``(rho, fold, n_sweeps)``: the Spearman correlation of the sweep mean of the top electrodes with the sweep
+        ``(rho, fold, n_windows)``: the Spearman correlation of the window mean of the top electrodes with the window
         index (NaN if undefined), the mean of the last block over the mean of the first block (NaN if the first is not
-        positive), and the number of sweeps.
+        positive), and the number of windows.
 
     Raises:
         ValueError: If ``n_top < 1`` or ``quarter_fraction`` is not in (0, 0.5].
@@ -38,15 +38,15 @@ def drift_magnitude(trials: pd.DataFrame, n_top: int, quarter_fraction: float) -
     if not 0.0 < quarter_fraction <= 0.5:
         raise ValueError(f"quarter_fraction must be in (0, 0.5], got {quarter_fraction}")
     top = trials.groupby("electrode")["y"].mean().nlargest(n_top).index                 # [<= n_top]
-    sweep_mean = trials[trials["electrode"].isin(top)].groupby("sweep")["y"].mean()      # [S]
-    n = int(sweep_mean.size)
+    window_mean = trials[trials["electrode"].isin(top)].groupby("window")["y"].mean()      # [S]
+    n = int(window_mean.size)
     if n < 2:
         return float("nan"), float("nan"), n
     rho = float("nan")
-    if n >= 3 and sweep_mean.nunique() >= 2:
-        rho = float(spearmanr(sweep_mean.index.to_numpy(), sweep_mean.to_numpy()).statistic)
+    if n >= 3 and window_mean.nunique() >= 2:
+        rho = float(spearmanr(window_mean.index.to_numpy(), window_mean.to_numpy()).statistic)
     q = max(1, int(round(n * quarter_fraction)))
-    first, last = float(sweep_mean.iloc[:q].mean()), float(sweep_mean.iloc[-q:].mean())
+    first, last = float(window_mean.iloc[:q].mean()), float(window_mean.iloc[-q:].mean())
     return rho, (last / first if first > 0 else float("nan")), n
 
 
@@ -85,7 +85,7 @@ def candidates_table(
     ranks by the other.
 
     Args:
-        trials: Trials of every channel (columns ``implant``, ``muscle``, ``sweep``, ``electrode``, ``y``).
+        trials: Trials of every channel (columns ``implant``, ``muscle``, ``window``, ``electrode``, ``y``).
         channel_scores: ``channel_scores`` table of the run.
         origins: ``origins`` table of the run.
         a: First model of the named gap (TabPFN-2.5 + t in the paper).
@@ -98,20 +98,20 @@ def candidates_table(
             ranks, are left out of the percentile ranks of the others, and sort last.
 
     Returns:
-        Columns ``implant, muscle, n_sweeps, rho_top, fold_last_first, logscore_gap, crps_log_ratio, regret_gap,
+        Columns ``implant, muscle, n_windows, rho_top, fold_last_first, logscore_gap, crps_log_ratio, regret_gap,
         logscore_gap_vs_best_gp, pick_disagreement, held, score, rank_in_implant, rank_overall``; rows sorted by
         ``score`` descending, held rows last (``rank_overall`` is 1 for the first row, NaN for held rows).
     """
     rows = []
     for (implant, muscle), tr in trials.groupby(["implant", "muscle"], sort=False):
-        rho, fold, n_sweeps = drift_magnitude(tr, n_top, quarter_fraction)
+        rho, fold, n_windows = drift_magnitude(tr, n_top, quarter_fraction)
         ls_a, ls_b = (_score(channel_scores, implant, muscle, m, "mean_log_score") for m in (a, b))
         cr_a, cr_b = (_score(channel_scores, implant, muscle, m, "crps_sum") for m in (a, b))
         rg_a, rg_b = (_score(channel_scores, implant, muscle, m, "mean_regret_rel") for m in (a, b))
         gp_ls = [_score(channel_scores, implant, muscle, m, "mean_log_score") for m in gp_models]
         gp_ls = [v for v in gp_ls if np.isfinite(v)]
         rows.append({
-            "implant": implant, "muscle": muscle, "n_sweeps": n_sweeps, "rho_top": rho, "fold_last_first": fold,
+            "implant": implant, "muscle": muscle, "n_windows": n_windows, "rho_top": rho, "fold_last_first": fold,
             "logscore_gap": ls_a - ls_b,
             "crps_log_ratio": float(np.log(cr_a / cr_b)) if np.isfinite(cr_a) and np.isfinite(cr_b) else float("nan"),
             "regret_gap": rg_a - rg_b,

@@ -26,6 +26,7 @@ def _lazy(module: str, function: str) -> Callable[..., BedTrials]:
 #: Registered loaders (name == source_id of the returned table).
 LOADERS: dict[str, Callable[..., BedTrials]] = {
     "5d_rat_slice": _lazy("bed_5d_rat", "load_5d_rat_slice"),
+    "inhouse_7x7x7x10": _lazy("bed_inhouse_waveform", "load_inhouse_7x7x7x10"),
     "hbmep_rat": _lazy("bed_hbmep_rat", "load_hbmep_rat"),
     "sparc9": _lazy("bed_sparc9", "load_sparc9"),
     "ninds_tms": _lazy("bed_ninds_tms", "load_ninds_tms"),

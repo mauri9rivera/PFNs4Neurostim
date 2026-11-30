@@ -118,3 +118,30 @@ def test_interrupted_compute_releases_claim(tmp_path: Any) -> None:
     with pytest.raises(SystemExit):
         store.run("nhp", "x", IDENT, "c", killed)
     assert not os.path.exists(_claim_path(root))
+
+
+def test_release_retries_a_locked_claim_and_gives_up_without_raising(tmp_path, monkeypatch) -> None:
+    """Windows refuses to delete a file another lane is reading (WinError 32): retry, then leave it to expire."""
+    from pfns4neurostim.evaluation import cache as cache_mod
+
+    path = tmp_path / "cell.json"
+    claim = str(path) + cache_mod.CLAIM_SUFFIX
+    open(claim, "w").close()
+    real_remove, calls = os.remove, []
+
+    def locked_twice(p: str) -> None:
+        calls.append(p)
+        if len(calls) <= 2:
+            raise PermissionError(32, "being used by another process")
+        real_remove(p)
+
+    monkeypatch.setattr(cache_mod.os, "remove", locked_twice)
+    monkeypatch.setattr(cache_mod, "_REMOVE_PAUSE_S", 0.0)
+    cache_mod.release_claim(str(path))
+    assert len(calls) == 3 and not os.path.exists(claim)
+
+    open(claim, "w").close()
+    calls.clear()
+    monkeypatch.setattr(cache_mod.os, "remove", lambda p: (_ for _ in ()).throw(PermissionError(32, "locked")))
+    cache_mod.release_claim(str(path))                                  # gives up quietly; the claim expires later
+    assert os.path.exists(claim)

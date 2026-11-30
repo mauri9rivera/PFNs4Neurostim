@@ -1,17 +1,19 @@
-# Within-session drift forecasting on the rat3 spinal sessions (Hyp E, task-plan Step 4). PRE-REGISTERED HEADER: this
+# Within-session drift forecasting on three spinal implants (Hyp E, task-plan Step 4). PRE-REGISTERED HEADER: this
 # comment is committed before the first reading of any result, and fixes WHICH quantities are computed, nothing else.
 #
 # Nature. Descriptive only (log 2026-11-25, "pure diagnosis"): no margin, no tie rule, no verdict, no decision rule on
 # drift magnitude or wording. Results are reported as per-implant estimates; the text will not claim that a model
 # "tracks better", only report the estimates and their intervals.
 #
-# Task. One-sweep-ahead rolling-origin forecast. For each channel (implant x muscle) and each origin k, a model is fitted on
-# every trial of sweeps <= k and forecasts every stimulation of sweep k + 1 (the predictive of a new observation, raw-EMG
-# scale). Origins: k = 2, 3, ..., S - 1 (origins.first = 2, origins.stride = 1; S = the session's last sweep); ONE
-# origin set is shared by every model row of a channel. Inputs: electrode position (p0, p1) MinMax-scaled over the full
-# electrode grid, the raw sweep index t (each model owns its time encoding: TabPFN reads raw t, the GP rows scale it
-# to [0, 1] over the context window), and the response y. Response: `evoked`, the unfiltered per-trial
-# evoked peak, no isvalid filter, raw-EMG scale (not log-transformed).
+# Task (stimulation index since 2026-11-28; see the amendment at the end). Time is the stimulation delivery index j. The
+# session is cut into windows of `window` = 64 stimulations (one rat3 sweep; rat1 / rat2 have no sweeps). For each
+# channel (implant x muscle) and each origin k (in windows), a model is fitted on every trial with j <= T = 64 (k + 1) - 1
+# and forecasts each of the next 64 stimulations at its own (electrode, j) (the predictive of a new observation, raw-EMG
+# scale; steps_ahead = j - T runs 1..64). Origins: k = 1, 2, ... while window k + 1 exists (origins.first = 1, stride 1;
+# the first context is 128 stimulations); ONE origin set is shared by every model row of a channel. Inputs: electrode
+# position (p0, p1) MinMax-scaled over the full electrode grid, t = j (each model owns its time encoding: TabPFN reads
+# raw t, the GP rows scale it to [0, 1] over the context window), and the response y. Response: `evoked`, the
+# unfiltered per-trial evoked peak, no isvalid filter, raw-EMG scale (not log-transformed).
 #
 # Estimand (per implant). For each channel c, the log ratio of the summed CRPS of two models over ALL rolling origins and
 # ALL target stimulations of that channel: log(sum CRPS_a / sum CRPS_b); negative = model a scores lower (better) than b.
@@ -20,24 +22,26 @@
 # implant and contrast; NO pooled test across implants and NO p-value.
 #
 # Contrasts (a vs b), with their roles:
-#   named   tabpfn_v2_5_t vs gp_static : the named comparison, TabPFN-2.5 given the sweep index against the lab's GP surrogate
+#   named   tabpfn_v2_5_t vs gp_static : the named comparison, TabPFN-2.5 given the time index against the lab's GP surrogate
 #                                         without time.
 #   beside  tabpfn_v2_5_t vs tabpfn_v2_5 : time vs no time within one model (the cross-family ratio above mixes that with
 #                                         "TabPFN vs GP"), shown beside the named one.
 #   extra   gp_drift vs gp_static, gp_forget vs gp_static : the GP given a time term (additive Matern-5/2 in time) or a
 #                                         forgetting kernel (Matern-1/2 in time) against the GP without time; reported, beating them
 #                                         is welcome, not required.
-# `persistence` (per-electrode mean of the last window_sweeps sweeps) and `recency` (TabPFN-2.5 without t on the last
-# window_sweeps sweeps) are reference rows in channel_scores, not contrasts.
+# `persistence` (mean of each electrode's last n_hits = 3 hits, shrunk to the mean of the last 320 stimulations) and
+# `tabpfn_recency` (TabPFN-2.5 without t on the last 320 stimulations; renamed from `recency`, 2026-11-28) are reference
+# rows in channel_scores, not contrasts and not ground truth.
 #
 # Scores. CRPS under tail convention A only (the half-normal outer buckets of TabPFN's own density; no convention-C
 # sensitivity, G8 does not apply: the drift task reconstructs no joint structure); the causal-bin log score (10 bins whose
 # edges are quantiles of the context responses only, outer edges +-inf, mass floored at scores.log_score_floor); the PIT
 # (histogram in scores.pit_bins bins and the central scores.pit_coverage coverage). Diagnostics: the share of target
 # observations in the outer (tail) buckets of the predictive, the number of log-score floor binds, and the electrode choice:
-# pick = argmax of the predicted mean over all grid electrodes at t = k + 1, scored by the relative regret
-# (max GT - GT[pick]) / (max GT - min GT) against the +-gt_window_sweeps-sweep window (ground truth = the per-electrode mean of
-# y over sweeps k, k + 1, k + 2, clipped to the sweeps that exist; a pick with no ground truth is flagged, not imputed).
+# pick = argmax of the predicted mean over all grid electrodes at t = T + 1, scored by the relative regret
+# (max GT - GT[pick]) / (max GT - min GT), with ground truth = each electrode's mean over its hits within
+# +-gt_window_stimulations = 128 of T + 1 (an electrode without a hit is NaN; a pick with no ground truth is flagged, not
+# imputed). Also per target: steps_ahead, for a CRPS-vs-steps-ahead diagnostic.
 #
 # Outputs (tables/ of the run; no other quantity is computed): obs.csv.gz, one row per target observation and model
 # (y, predictive mean and sd, CRPS, causal-bin log score and its floor flag, PIT, outer-bucket flag); origins.csv, per
@@ -68,8 +72,25 @@
 #
 # Amendment disclosure. The GP block above was changed after the first reading of rat3 C5 200 uA (all seven rows); the
 # estimand, contrasts, scores and origins are unchanged.
+#
+# Final dataset (amended 2026-11-27, user, AFTER the rat3 results were read): three implants, one per animal.
+# rat3 C6 300 uA (40 sweeps) stays; rat3 C4 300 uA, C5 200 uA and C5 350 uA leave the forecast (their earlier cells stay
+# in the cache). rat2 C6 300 uA and rat1 mid-C4 500 uA join as the second and third biological replicates, chosen
+# because the drift diagnostics (output/drift_diagnostics/spinal/baseline) showed their gain rising (rat2 C6 on every
+# channel; rat1 mid-C4 on three right-side channels), not by a pre-declared rule; the text states this, and that the
+# rat3 implant set was cut after its results were read. The rat3 C4 provisional note above no longer applies (C4 is out).
+# rat1 and rat2 have no sweeps (one shuffle of 15 copies of each electrode: 0-3 hits per electrode in any 64
+# stimulations, ~41 of 64 electrodes).
+#
+# Time axis (amended 2026-11-28, user, AFTER the sweep / block results of 2026-11-27 were read; log 2026-11-28). The
+# 64-stimulation blocks of rat1 / rat2 (the package's fallback) imposed a time step the experiment never had, so every
+# implant now uses t = the stimulation index; origins every 64 stimulations, horizon 64, ground truth +-128
+# stimulations; persistence and tabpfn_recency redefined on stimulations. The sweep / block runs and their cells are in
+# output/archive/drift_pre_stimulation_axis_2026-11-28/. Why the two delivery designs differ is undocumented (the
+# likeliest reading: sweeps to track change, a flat shuffle for unbiased map estimation; to ask the collaborator).
+# The estimand, contrasts, scores and GP rows are unchanged.
 experiment: drift_forecast
-implants: [rat3_C4_300uA, rat3_C5_200uA, rat3_C5_350uA, rat3_C6_300uA]
+implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
 muscles: null            # null = every EMG channel of the implant; a list of muscle names splits a run
 response: evoked
 data_root: ./data
@@ -77,21 +98,25 @@ output_root: output/drift
 cells_root: output/cells
 tag: baseline
 seed: 42
-device: cuda
-origins:
-  first: 2
+device: cuda             # default device; model_devices overrides it per model (recorded in each cell's identity)
+model_devices: {persistence: cpu}   # GPs on cuda too: on CPU (2 threads) a GP cell took 16-21 s vs 1.4-4 s on cuda (2026-11-28)
+accept_devices: [cuda, cpu]   # a cell cached on either device is used, not recomputed (2026-11-29: GP rows split
+                              # over GPU and CPU lanes); origins.csv records each cell's device
+window: 64               # stimulations per window: the origin step and the forecast horizon (one rat3 sweep)
+origins:                 # in windows: origin k fits on windows <= k (j <= 64 (k + 1) - 1) and forecasts window k + 1
+  first: 1               # first context = 2 windows = 128 stimulations
   stride: 1
-gt_window_sweeps: 1      # electrode-choice ground truth: sweeps k + 1 -/+ 1
-context_sampling: null   # whole array (every stimulation of sweeps <= k); see drift_forecast_context_sensitivity_spinal.yaml
+gt_window_stimulations: 128   # electrode-choice ground truth: each electrode's mean over hits within +-128 of T + 1
+context_sampling: null   # whole array (every stimulation of windows <= k); see drift_forecast_context_sensitivity_spinal.yaml
 run_models: null         # null = every model below; a list computes only those (tables then hold only those rows)
 models:
   tabpfn_v2_5_t: {n_estimators: 8}
   tabpfn_v2_5: {n_estimators: 8}
-  recency: {n_estimators: 8, window_sweeps: 5}
+  tabpfn_recency: {n_estimators: 8, window: 320}                  # TabPFN-2.5 without t on the last 320 stimulations
   gp_static: {adam_steps: 100, lr: 0.08, max_context: 1500}     # neural_drift package GP (amended 2026-11-25)
   gp_drift: {adam_steps: 100, lr: 0.08, max_context: 1500}
   gp_forget: {adam_steps: 100, lr: 0.08, max_context: 1500}
-  persistence: {window_sweeps: 5, shrinkage: 1.0}
+  persistence: {n_hits: 3, window: 320, shrinkage: 1.0, residual_horizon: 64}
 contrasts:
   - {a: tabpfn_v2_5_t, b: gp_static, role: named}
   - {a: tabpfn_v2_5_t, b: tabpfn_v2_5, role: beside}

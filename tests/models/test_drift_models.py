@@ -229,16 +229,17 @@ def test_gaussian_predictive_matches_scipy_and_has_no_outer_bucket() -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 
 def test_persistence_hand_computed() -> None:
-    # two electrodes A = (0, 0), B = (1, 0); sweeps 0..2; window 2, shrinkage 1
+    # two electrodes A = (0, 0), B = (1, 0), alternating; t = stimulation index 0..5
     X = np.array([[0.0, 0.0], [1.0, 0.0]] * 3)
-    t = np.repeat([0.0, 1.0, 2.0], 2)
+    t = np.arange(6.0)
     y = np.array([1.0, 10.0, 3.0, 20.0, 5.0, 40.0])
-    m = build_drift_model("persistence", device="cpu", seed=0, params={"window_sweeps": 2, "shrinkage": 1.0})
+    params = {"n_hits": 2, "window": 4, "shrinkage": 1.0, "residual_horizon": 2}
+    m = build_drift_model("persistence", device="cpu", seed=0, params=params)
     m.fit(X, t, y)
-    # window sweeps 1, 2: A -> 3, 5 ; B -> 20, 40 ; g = 17 ; map_A = (8 + 17) / 3 ; map_B = (60 + 17) / 3
-    pred = m.predict(np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.5]]), np.array([3.0, 3.0, 3.0]))
-    np.testing.assert_allclose(pred.mean, [25.0 / 3.0, 77.0 / 3.0, 17.0])      # unseen electrode -> window mean
-    # one-step residual: map from sweeps {0, 1} (A: 1, 3 ; B: 10, 20 ; g = 8.5) vs sweep 2
+    # last 2 hits: A -> 3, 5 ; B -> 20, 40 ; g = mean over t in (1, 5] = 17 ; map_A = (8 + 17) / 3 ; map_B = (60 + 17) / 3
+    pred = m.predict(np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.5]]), np.array([6.0, 6.0, 6.0]))
+    np.testing.assert_allclose(pred.mean, [25.0 / 3.0, 77.0 / 3.0, 17.0])      # unseen electrode -> recent mean
+    # residual over the last 2 stimulations: map from t <= 3 (A: 1, 3 ; B: 10, 20 ; g over t in (-1, 3] = 8.5) vs t 4, 5
     prev_a, prev_b = (4.0 + 8.5) / 3.0, (30.0 + 8.5) / 3.0
     expected_sd = math.sqrt(((5.0 - prev_a) ** 2 + (40.0 - prev_b) ** 2) / 2.0)
     np.testing.assert_allclose(pred.sd, expected_sd)
@@ -247,9 +248,9 @@ def test_persistence_hand_computed() -> None:
 
 
 def test_persistence_fails_fast() -> None:
-    m = build_drift_model("persistence", device="cpu", seed=0, params={})
+    m = build_drift_model("persistence", device="cpu", seed=0, params={"residual_horizon": 2})
     X, t, y = _context(1)
-    with pytest.raises(ValueError, match="2 distinct sweeps"):
+    with pytest.raises(ValueError, match="residual_horizon"):
         m.fit(X, t, y)
     X, t, y = _context(3)
     y_bad = y.copy()
@@ -281,7 +282,8 @@ def test_factory_keys_params_and_versions() -> None:
         build_drift_model("gp_mll", device="cpu", seed=0, params={})
     assert drift_model_version("gp_drift", {"adam_steps": 50}) != versions["gp_drift"]
     assert drift_model_version("gp_static", {"lr": 0.01}) != versions["gp_static"]
-    assert drift_model_version("recency", {"window_sweeps": 3}) != versions["recency"]
+    assert drift_model_version("tabpfn_recency", {"window": 3}) != versions["tabpfn_recency"]
+    assert drift_model_version("persistence", {"n_hits": 1}) != versions["persistence"]
     assert drift_model_version("tabpfn_v2_5_t", {"n_estimators": 1}) != versions["tabpfn_v2_5_t"]
     assert "numeric" in versions["tabpfn_v2_5_t"] and "MIN_UNIQUE_FOR_NUMERICAL_FEATURES" in versions["tabpfn_v2_5"]
     assert "Matern52" in versions["gp_drift"] and "Matern12" in versions["gp_forget"]
@@ -539,7 +541,7 @@ def test_tabpfn_extrapolated_queries_carry_outer_mass_and_still_match_the_moment
 def test_tabpfn_rows_conform_and_recency_windows_the_context() -> None:
     X, t, y = _context(8, side=4, trend=0.2)
     rows = {}
-    for key, params in (("tabpfn_v2_5", {"n_estimators": 1}), ("recency", {"n_estimators": 1, "window_sweeps": 3})):
+    for key, params in (("tabpfn_v2_5", {"n_estimators": 1}), ("tabpfn_recency", {"n_estimators": 1, "window": 3})):
         m = build_drift_model(key, device="cpu", seed=0, params=params)
         assert isinstance(m, DriftForecaster)
         m.fit(X, t, y)
@@ -547,6 +549,7 @@ def test_tabpfn_rows_conform_and_recency_windows_the_context() -> None:
         P = m.predict(_grid(), np.full(16, 8.0))
         assert P.mean.shape == (16,) and np.isfinite(P.sd).all()
     assert rows["tabpfn_v2_5"]["tabpfn_n_context"] == len(y) and rows["tabpfn_v2_5"]["tabpfn_n_features"] == 2
-    assert rows["recency"]["tabpfn_n_context"] == 3 * 16 and rows["recency"]["tabpfn_n_context_full"] == len(y)
+    assert rows["tabpfn_recency"]["tabpfn_n_context"] == 3 * 16
+    assert rows["tabpfn_recency"]["tabpfn_n_context_full"] == len(y)
     with pytest.raises(ValueError, match="constant y"):
         build_drift_model("tabpfn_v2_5_t", device="cpu", seed=0, params={"n_estimators": 1}).fit(X, t, np.ones_like(y))

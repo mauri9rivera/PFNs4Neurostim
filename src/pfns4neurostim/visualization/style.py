@@ -465,7 +465,7 @@ MODEL_ORDER: tuple[str, ...] = (
     "tabflex",
     "mitra",
     "tabpfn_v2_5_t",  # drift forecasters (Hyp E, 2026-11-25): appended after the PFN members so no colour moves
-    "recency",
+    "tabpfn_recency",
     "random",
     "persistence",
     "boltzmann",  # parametric comparator of the NINDS TMS reconstruction (Hyp D, 2026-11-26); grey, moves no colour
@@ -492,10 +492,10 @@ _MODEL_SPECS: dict[str, tuple[str, Linestyle, str, str, int]] = {
     "gp_oracle": ("GP-oracle", ":", "*", "gp", 3),
     "gp_deep_kernel": ("GP-deep", "--", "X", "gp", 2),
     "random": ("Random", ":", "x", "baseline", 1),
-    # Drift forecasters (Hyp E, ``models/drift.py``): TabPFN-2.5 given the sweep index / on the last sweeps only; the GP
+    # Drift forecasters (Hyp E, ``models/drift.py``): TabPFN-2.5 given the stimulation index / on the last stimulations; the GP
     # without time / with an additive time term / with a forgetting kernel; the per-electrode recent mean (grey).
     "tabpfn_v2_5_t": ("TabPFN-2.5 + t", "-", "o", "pfn", 5),
-    "recency": ("Recency", "-", "v", "pfn", 3),
+    "tabpfn_recency": ("TabPFN-recency", "-", "v", "pfn", 3),
     "gp_static": ("GP static", "--", "s", "gp", 4),
     "gp_drift": ("GP drift", (0, (5, 1.5, 1, 1.5)), "D", "gp", 4),
     "gp_forget": ("GP forget", (0, (1, 1)), "^", "gp", 4),
@@ -762,9 +762,13 @@ AXIS_LABELS: dict[str, str] = {
     "pit_coverage": "Central {coverage:.0%} PIT coverage\n(fraction of targets inside)",
     "pit_bin": "PIT value",
     "pit_density": "Density (uniform = 1)",
-    "forecast_sweep": "Forecast sweep (origin + 1)",
+    "forecast_window": "Forecast window (64 stimulations)",
+    "window": "Stimulation window (64 stimulations)",
+    "steps_ahead": "Stimulations ahead of the origin",
+    "stimulation": "Stimulation (delivery order)",
+    "mean_rank": "Mean rank (1 = best)",
     "forecast_number": "Forecast number\n(while >= {pct:.0f} % of channels reach it)",
-    "n_per_sweep": "Electrodes queried per sweep",
+    "kept_per_window": "Stimulations kept per 64-stimulation window\n(mean over channels; 64 = every stimulation)",
     "cum_regret_rel": "Cumulative relative regret",
     "r2": r"$R^2$ of surrogate",
     # Heavy-tailed metrics are summarized by the median with an interquartile band over channels
@@ -792,6 +796,7 @@ AXIS_LABELS: dict[str, str] = {
     # BED reconstruction (Hyp D, Step 10): readouts on the held-out / unqueried pool sites.
     "n_queries": r"Queries (incl. $n_\mathrm{init}$)",
     "rmse_norm_all": "RMSE, all sites\n(norm. task target range)",
+    "auc_rmse_norm_all": "AUC of all-site nRMSE\n(norm. task target range)",
     "r2_all": "$R^2$, all sites",
     "sigma_spearman_all": r"Spearman $\rho$ (SD vs |error|), all sites",
     "rmse_norm_heldout": "Held-out RMSE\n(norm. task target range)",
@@ -1227,7 +1232,33 @@ BED_VIEW_TITLES: dict[str, str] = {
     "D7": "Residual vs delivery order",
     "D8": "Reliability and SNR",
     "D9": "Channel agreement",
+    "D10": "Interaction curves by level of the third axis (after Watson 2016)",
+    "D11": "Response vs pulses per train",
+    "D12": "Cross-session check",
 }
+#: D12 (``analysis.cross_session``, user 2026-11-30): axis titles of the correlation matrix and the scatter, the
+#: subtitle (``{ref}`` = reference source, ``{n}`` = shared sites), and the outline width of each row's best cell.
+BED_CROSS_ROWS: str = "This recording"
+BED_CROSS_COLUMNS: str = "Reference recording"
+BED_CROSS_SCATTER_X: str = "Reference site mean ({unit})"
+BED_CROSS_SCATTER_Y: str = "Site mean ({unit})"
+BED_CROSS_SCATTER_TITLE: str = "Same-named channels (log-log)"
+BED_CROSS_SUBTITLE: str = "Spearman of site means over the {n} shared sites; reference: {ref}; outlined = best per row"
+BED_CROSS_BEST_WIDTH: float = 1.5
+BED_CROSS_LEGEND_MARKER_SCALE: float = 2.0
+#: D10 (``figures.per_channel``, in-house 7 x 7 x 7 sweep, user 2026-11-30): first-panel subtitle (``{cond}`` = conditioning
+#: axis name without unit, ``{value}`` = level and unit) of a row's first panel (the others show the value only),
+#: panel height / width, and the error-bar note of the title.
+BED_SLICE_FIRST_TITLE: str = "{cond}: {value}"
+BED_SLICE_PANEL_ASPECT: float = 0.9
+BED_SLICE_ERROR_NOTE: str = "mean ± SEM over valid repetitions"
+#: D11 activation curve: x label, marker alpha of the site means, and the subtitle (``{series}`` = colour axis label).
+BED_PULSE_COUNT_LABEL: str = "Pulses per train (count)"
+BED_PULSE_COUNT_ALPHA: float = 0.8
+#: D11 grid: most panel columns (channels wrap onto rows) and panel height / width.
+BED_PULSE_COUNT_MAX_COLUMNS: int = 2
+BED_PULSE_COUNT_PANEL_ASPECT: float = 0.75
+BED_PULSE_COUNT_SUBTITLE: str = "one point per site (mean over repetitions); colour: {series}"
 #: Text drawn in a panel whose quantity has a non-ok status (never an empty panel that reads as zero).
 BED_NOT_APPLICABLE_TEXT: str = "not applicable:\n{status}"
 #: Largest number of channels a BED screening figure draws as rows (the rest stay in the tables).
@@ -1284,6 +1315,25 @@ BED_ILLUSTRATION_PERCENT: float = 100.0
 BED_ILLUSTRATION_RESPONSE_LABEL: str = "Response (% of max recorded)"
 #: Legend entry of one (reconstructor, design) line of the single-panel error-curve figure.
 BED_CURVE_LEGEND: str = "{model} | {design}"
+#: Fit-summary figures of a BED run (2026-11-29): reach of a target error, paired per-task differences, calibration.
+BED_REACH_YLABEL: str = "Cells at or below target (%)"
+BED_REACH_TITLE: str = "All-site nRMSE <= {target:g}: share of cells reached by each query count"
+BED_PAIRED_YLABEL: str = "{model} - {other}\nAUC of all-site nRMSE (per task)"
+BED_PAIRED_TITLE: str = "Per-task difference, mean over reps (< 0: {model} lower)"
+BED_PAIRED_POINT_ALPHA: float = 0.35
+BED_PAIRED_POINT_SIZE: float = 6.0
+#: Horizontal spread of a design's per-task points around its x position (data units; deterministic, no RNG).
+BED_PAIRED_SPREAD: float = 0.28
+BED_PAIRED_SAME: str = "{design} (same queries)"
+BED_PAIRED_OWN: str = "{design} (each on its own design)"
+BED_MATRIX_TITLE: str = "Median AUC: design (rows) x reconstructor (columns); outlined = own design"
+BED_MATRIX_XLABEL: str = "Reconstructor"
+BED_MATRIX_YLABEL: str = "Design (queries chosen by)"
+BED_MATRIX_TEXT_COLOR: str = "white"
+BED_MATRIX_TEXT_COLOR_LIGHT_CELL: str = "black"
+#: Normalised cell value above which a matrix cell is light (viridis), so its number is drawn dark.
+BED_MATRIX_LIGHT_THRESHOLD: float = 0.6
+BED_CALIBRATION_TITLE: str = "Calibration: does the predictive SD rank the errors? (1 = perfectly, 0 = not at all)"
 #: Pad of the shared y range (fraction of the recorded values' span); predictions and bands beyond it are clipped (view
 #: only: an extrapolating GP or sigmoid would otherwise flatten the recorded curve).
 BED_ILLUSTRATION_YPAD: float = 0.12
@@ -1404,7 +1454,7 @@ DRIFT_HEATMAP_ROW_ASPECT: float = 1.0
 # --- Drift-forecast figures (Hyp E, ``visualization/drift_forecast.py``) -------------------------------------------
 #: Row order of every per-model drift figure: TabPFN family, GP family, then the non-learning reference.
 DRIFT_MODEL_ORDER: tuple[str, ...] = (
-    "tabpfn_v2_5_t", "tabpfn_v2_5", "recency", "gp_static", "gp_drift", "gp_forget", "persistence",
+    "tabpfn_v2_5_t", "tabpfn_v2_5", "tabpfn_recency", "gp_static", "gp_drift", "gp_forget", "persistence",
 )
 #: The three forecasters of the per-channel illustration (the drift package's illustrated trio: TabPFN-2.5 + t, the GP
 #: without time, the GP with an additive drift term).
@@ -1464,40 +1514,59 @@ DRIFT_SESSION_LOG_Y: bool = True
 DRIFT_SESSION_PANEL_TITLE: str = "{implant} ({n} channels)"
 #: Titles of the drift-forecast figures, one per file (the per-channel illustration title is built from the channel).
 DRIFT_FORECAST_VIEW_TITLES: dict[str, str] = {
-    "sensitivity": ("{implants}: forecast scores vs electrodes queried per sweep ({n_channels} channels, "
-                    "{n_draws} Sobol draws; mean over channels)"),
-    "illustration": "{implant} - {muscle}: how each model forecasts the next sweep",
-    "scores": "Next-sweep forecast scores per EMG channel",
-    "session_crps": "CRPS of every next-sweep forecast across the session (fraction of each channel's response range)",
-    "pit": "PIT histograms of the next-sweep forecasts",
+    "sensitivity": ("{implants}: forecast scores vs stimulations kept per window (electrodes chosen by Sobol points; "
+                    "{n_channels} channels, {n_draws} draws; mean over channels)"),
+    "illustration": "{implant} - {muscle}: how each model forecasts the next {w} stimulations",
+    "scores": "Next-window forecast scores per EMG channel",
+    "session_crps": "CRPS of every next-window forecast across the session (fraction of each channel's response range)",
+    "ranks": ("Forecast scores as ranks: each model's rank within every EMG channel, averaged over channels "
+              "(1 = best of {m})"),
+    "pit": "PIT histograms of the next-window forecasts",
     "regret": "Cumulative relative regret of the picked electrode",
 }
 DRIFT_ILLUSTRATION_TOP_TITLES: tuple[str, ...] = ("best electrode (#{electrode})", "2nd best (#{electrode})",
                                                   "3rd best (#{electrode})")
 DRIFT_ILLUSTRATION_MEAN_TITLE: str = "mean of the {n} best"
+#: x axis of the illustration's top row -> its subfolder of ``forecast_illustration/`` (user, 2026-11-30): the
+#: stimulation index (every hit at its own stimulation) or one point per window of ``window`` stimulations.
+DRIFT_ILLUSTRATION_X_AXES: dict[str, str] = {"stimulation": "time_sweep", "window": "stimulation_sweep"}
 #: Legend and panel texts of the per-channel illustration.
 DRIFT_ILLUSTRATION_TEXT: dict[str, str] = {
     "forecast": "{model}: forecast mean (band: central {c:.0f} % predictive interval)",
-    "gt": "ground truth: +/-{h}-sweep window mean (not causal)",
-    "measured": "measured (that sweep)",
+    "gt": "ground truth: mean of hits within +/-{h} stimulations (not causal)",
+    "measured": "measured (one stimulation)",
+    "measured_window": "measured (that window)",
     "above": "measured, above the axis",
     "below": "measured, below the axis",
+    "origin": "forecast origin: refit on every stimulation before it",
     "star": "star: best electrode of the window ground truth",
     "ring": "ring: the model's pick",
-    "map_measured": "measured, sweep {sweep}\n({n} electrodes)",
-    "map_gt": "window ground truth\nsweeps {lo}-{hi}",
-    "map_seen": "mean of the data seen\nsweeps 0-{k}",
+    "map_measured": "measured, window {window}\n({n} electrodes)",
+    "map_gt": "hit-mean ground truth\nstimulations {lo}-{hi}",
+    "map_seen": "mean of the data seen\nwindows 0-{k}",
     "map_model": "{model}\nregret {regret:.2f}, log score {log_score:.2f}",
-    "row_label": "forecast from sweeps 0-{k}\nfor sweep {sweep}",
+    "row_label": "forecast from windows 0-{k}\nfor window {window}",
     "no_forecast": "no forecast",
 }
+#: First caption sentence, keyed by the top row's x axis (:data:`DRIFT_ILLUSTRATION_X_AXES`).
+DRIFT_ILLUSTRATION_TOP_NOTE: dict[str, str] = {
+    "stimulation": ("Top row: each electrode on the stimulation index; dots are its measured responses, each model's "
+                    "line its forecast for those stimulations, issued at the last origin before them (thin vertical "
+                    "lines: the models refit every {w} stimulations, on everything before), the dashed steps the "
+                    "window ground truth."),
+    "window": ("Top row: one point per window of {w} stimulations; dots are the electrode's mean measured response in "
+               "that window (none where it was not stimulated), each model's line its mean forecast over the window's "
+               "stimulations of that electrode, the dashed line the window ground truth; for the mean of several "
+               "electrodes, the band is the average of their bounds."),
+}
 DRIFT_ILLUSTRATION_CAPTION: str = (
-    "Maps share one colour scale; grey cells are electrodes not stimulated in that sweep. The ground truth is the "
-    "+/-{h}-sweep window mean of the evoked peak at the target sweep (it uses sweeps after the origin, so it is not "
-    "causal) and gates nothing. Regret is relative to the window ground-truth range; log score is the causal-bin log "
-    "score averaged over the sweep's stimulations. Sweeps are 0-based, as in the tables. The band is the central "
-    "{c:.0f} % interval of each model's own predictive (TabPFN: quantiles of its bar distribution; GPs: Gaussian); for "
-    "the mean of several electrodes, the average of their bounds. {scale}"
+    "{top} Maps share one colour scale; grey "
+    "cells are electrodes not stimulated in that window. A window is {w} consecutive stimulations (a sweep on rat3). "
+    "The ground truth is each electrode's mean evoked peak over its hits within "
+    "+/-{h} stimulations of the window's first stimulation (it uses stimulations after the origin, so it is not causal) "
+    "and gates nothing. Regret is relative to the ground-truth range; log score is the causal-bin log score averaged "
+    "over the window's stimulations. Windows are 0-based, as in the tables. The band is the central "
+    "{c:.0f} % interval of each model's own predictive (TabPFN: quantiles of its bar distribution; GPs: Gaussian). {scale}"
 )
 #: Draw the illustrations on each channel's 0-1 scale (user, 2026-11-26); the models still predict raw EMG.
 DRIFT_ILLUSTRATION_UNIT_SCALE: bool = True
@@ -1518,12 +1587,13 @@ DRIFT_TRACKING_TOP_BOX_ASPECT: float = 1.0
 DRIFT_TRACKING_SWEEP_MEAN_YLIM: tuple[float, float] = (-0.75, 0.75)
 DRIFT_TRACKING_EXAMPLE_MODELS: tuple[str, ...] = ("tabpfn_v2_5_t", "gp_static", "gp_drift")
 DRIFT_TRACKING_EXAMPLE_N_TOP: int = 3
-DRIFT_TRACKING_EXAMPLE_TITLE: str = "Example: {implant}, {muscle} (mean of the {n} strongest electrodes)"
-#: Models of the rank matrix (user, 2026-11-26: recency and persistence left out).
+DRIFT_TRACKING_EXAMPLE_TITLE: str = "Example: {implant}, {muscle}"
+#: Models of the rank matrix (user, 2026-11-26: TabPFN-recency and persistence left out).
 DRIFT_TRACKING_SCORE_MODELS: tuple[str, ...] = ("tabpfn_v2_5_t", "tabpfn_v2_5", "gp_static", "gp_drift", "gp_forget")
 DRIFT_TRACKING_SWEEP_MEAN_TITLE: str = "{implant} ({n} EMG channels)"
-DRIFT_TRACKING_MEASURED_LABEL: str = "Measured (sweep mean)"
-DRIFT_TRACKING_GT_LABEL: str = "Ground truth (+/-{h}-sweep window)"
+DRIFT_TRACKING_MEASURED_LABEL: str = "Measured (one stimulation)"
+DRIFT_TRACKING_ORIGIN_LABEL: str = "Forecast origin (refit every {w} stimulations)"
+DRIFT_TRACKING_GT_LABEL: str = "Ground truth (hits within +/-{h} stimulations)"
 DRIFT_TRACKING_BAND_LABEL: str = "Central {c:.0f} % predictive interval"
 DRIFT_TRACKING_LEGEND_COLUMNS: int = 4
 DRIFT_TRACKING_LETTER_OFFSET: tuple[float, float] = (0.0, 6.0)
@@ -1548,16 +1618,23 @@ DRIFT_RANK_CMAP: str = "Blues_r"
 DRIFT_RANK_TEXT_SWITCH: float = 0.45
 DRIFT_RANK_TEXT_COLORS: dict[bool, str] = {False: "#1A1A1A", True: "#FFFFFF"}
 DRIFT_RANK_TITLE: str = "Mean rank, {n} channels\n(1 = best of {m})"
-#: Context-size sensitivity: figure width, panels ``(column, axis key, reference line or None)`` and the tick label of
-#: the whole-array point. Absolute scores only (user, 2026-11-27): the CRPS panel is the mean CRPS per forecast as a
-#: fraction of the channel's response range, on a linear axis; the two log-ratio panels were removed.
+#: Rank figure of a forecast run (user, 2026-11-30: the package's ``rank_summary``): every implant pooled, then one
+#: panel per implant; panel title, the pooled panel's name, width token and height (in).
+DRIFT_RANK_PANEL_TITLE: str = "{name}\n{n} channels"
+DRIFT_RANK_POOLED_NAME: str = "All implants"
+DRIFT_RANK_FIG_WIDTH: str = "wide"
+DRIFT_RANK_FIG_HEIGHT: float = 3.2
+DRIFT_RANK_COLORBAR_SHRINK: float = 0.85
+#: Context-size sensitivity: figure width and panels ``(column, axis key, reference line or None)``. Absolute scores
+#: only (user, 2026-11-27): the CRPS panel is the mean CRPS per forecast as a fraction of the channel's response range,
+#: on a linear axis; the two log-ratio panels were removed. The x axis is the stimulations kept per window (user,
+#: 2026-11-30), not the electrodes queried: a block window repeats electrodes, so n electrodes keep more than n.
 DRIFT_SENSITIVITY_WIDTH: str = "wide"
 DRIFT_SENSITIVITY_PANELS: tuple[tuple[str, str, float | None], ...] = (
     ("crps_per_range", "crps_per_range", None),
     ("mean_regret_rel", "mean_regret_rel", None),
     ("pit_coverage", "pit_coverage", None),
 )
-DRIFT_FULL_ARRAY_TICK: str = "{n}\n(all)"
 #: Panels of the score strip: ``(column, axis key, reference line value or None)``; the PIT panel's reference is the
 #: nominal coverage of the run. The CRPS-ratio panel was removed 2026-11-27 (user); CRPS is in the session view.
 DRIFT_SCORE_PANELS: tuple[tuple[str, str, float | None], ...] = (

@@ -283,6 +283,8 @@ def _write_config(tmp_path: Any, **override: Any) -> str:
         "run_designs": None, "cross": True,
         "readouts": {"names": ["rmse_norm", "r2", "sigma_spearman"], "min_sites": 5},
         "figures": {"formats": ["svg"], "readout": "rmse_norm_heldout", "curves_exclude": ["observed_mean"],
+                    "fit_summary": {"design_view": "deployment", "target_error": 0.3, "paired_model": "gp_naive", "paired_against": ["observed_mean"],
+                                    "calibration_readout": "sigma_spearman_heldout"},
                     "illustration": {"designs": [], "reps": [0], "max_tasks": 1, "snapshots": ["n_init", "budget"],
                                      "reconstructors": None, "interval": 0.8, "bands_2d": False, "dense_points": 20,
                                      "check_atol": 1e-9}},
@@ -350,7 +352,10 @@ def test_end_to_end_tiny(tmp_path: Any, toy_builder: None) -> None:
     # the held-out set is the same for every cell of a task
     held = pd.read_csv(os.path.join(run_dir, "tables", "held_out.csv"))
     assert held.groupby("task_id").size().eq(7).all()
-    assert os.path.isfile(os.path.join(run_dir, "figures", "error_curves_rmse_norm_heldout.svg"))
+    for name in ("error_curves_rmse_norm_heldout", "target_reach_rmse_norm_heldout",
+                 "paired_difference_auc_rmse_norm_heldout", "calibration_sigma_spearman_heldout",
+                 "design_matrix_auc_rmse_norm_heldout"):
+        assert os.path.isfile(os.path.join(run_dir, "figures", f"{name}.svg")), name
     # a second run is served from the cache and gives identical tables
     store = CellStore(str(cfg.raw["cells_root"]))
     br.run(cfg, store)

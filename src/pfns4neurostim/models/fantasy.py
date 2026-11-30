@@ -46,6 +46,8 @@ values across models; only the ranking within a step is used.
 """
 from __future__ import annotations
 
+import logging
+import time
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 import numpy as np
@@ -54,7 +56,13 @@ from .predictive import BarSitePredictive, GaussianPredictive, SitePredictive
 
 __all__ = ["FantasyEngine", "GPFrozenEngine", "RefitEngine", "BatchedRefitEngine", "build_engine", "predictive_variance",
            "predictive_entropy", "fantasy_eig", "fantasy_imse", "fantasy_epig", "EPIG_GRID_POINTS",
-           "EPIG_GRID_HALF_WIDTH_SD"]
+           "EPIG_GRID_HALF_WIDTH_SD", "BED_LOGGER_NAME"]
+
+#: Logger of the BED acquisition path. Silent unless an entry point attaches a handler (``--bed-log``): ``INFO`` = one
+#: line per acquisition step, ``DEBUG`` = also one line per scored candidate of a fantasy criterion (2026-11-30, the
+#: Narval GPU pilot timed out with no record of where its two hours went).
+BED_LOGGER_NAME: str = "pfns4neurostim.bed"
+LOGGER: logging.Logger = logging.getLogger(BED_LOGGER_NAME)
 
 #: Grid points per target site of the numeric entropies of ``epig``.
 EPIG_GRID_POINTS: int = 2049
@@ -88,6 +96,8 @@ class GPFrozenEngine:
         gp: A fitted stationary :class:`~.gp.surrogates.GPSurrogate` (read-only: only ``predict_frozen`` is called).
         name: Engine name.
     """
+
+    device_used: str = "cpu"               # closed form in NumPy / float64 (logging only)
 
     def __init__(self, gp: Any, name: str = "gp_frozen") -> None:
         self.gp = gp
@@ -130,6 +140,7 @@ class RefitEngine:
     def __init__(self, make: Callable[[], Any], name: str = "refit") -> None:
         self.make = make
         self.name = name
+        self.device_used = "n/a"           # the regressor's configured device, after the first refit (logging only)
         self._X: np.ndarray | None = None
         self._y: np.ndarray | None = None
 
@@ -142,6 +153,7 @@ class RefitEngine:
         """Bar predictive at ``Q`` of a fresh surrogate fitted on ``(X, y)``."""
         model = self.make()
         model.fit(X, y)
+        self.device_used = str(getattr(getattr(model, "_model", None), "device", "n/a"))
         criterion, logits = model.predict_bars(np.asarray(Q, dtype=np.float64))   # logits [M, bars]
         return BarSitePredictive(criterion, logits)
 
@@ -188,6 +200,7 @@ class BatchedRefitEngine:
         self.make_regressor = make_regressor
         self.reference = RefitEngine(make_refit, name="refit")
         self.name = name
+        self.device_used = "n/a"           # the network's device, known after the first batched forward (logging only)
         self._X: np.ndarray | None = None
         self._y: np.ndarray | None = None
 
@@ -201,7 +214,10 @@ class BatchedRefitEngine:
         """Bar predictive at ``Q`` [M, D] from a public-API fit on D (one per step: no batching needed)."""
         if self._X is None:
             raise RuntimeError("BatchedRefitEngine.predictive called before fit.")
-        return self.reference.predictive(Q)
+        out = self.reference.predictive(Q)
+        if self.device_used == "n/a":      # before any batched forward, report the reference refit's device
+            self.device_used = self.reference.device_used
+        return out
 
     def fantasize(self, x: np.ndarray, ys: np.ndarray, Q: np.ndarray) -> list[SitePredictive]:
         """Bar predictive at ``Q`` after adding ``(x, ys[k])`` (fantasy row last), every k in one forward pass.
@@ -223,6 +239,7 @@ class BatchedRefitEngine:
             return self.reference.fantasize(x, ys, Q)
         frozen = FrozenTabPFN(regressor=self.make_regressor())
         frozen.fit(X_aug, Y[0])                                                    # features depend on X_aug only
+        self.device_used = str(frozen.device)
         if frozen._member.config.target_transform is not None:                     # noqa: SLF001 - pinned internal
             raise RuntimeError("BatchedRefitEngine needs a config without a target transform; use RefitEngine.")
         mean = Y.mean(axis=1)                                                      # [K]
@@ -274,6 +291,15 @@ def build_engine(model: Any, family: str) -> FantasyEngine:
     raise NotImplementedError(f"No fantasy engine for a {family!r} surrogate of type {type(model).__name__}.")
 
 
+def _log_candidate(criterion: str, engine: FantasyEngine, i: int, n: int, n_strata: int, t0: float, t_start: float
+                   ) -> None:
+    """One DEBUG line after candidate ``i`` of ``n``: its own wall clock and the step's running total."""
+    if LOGGER.isEnabledFor(logging.DEBUG):
+        now = time.perf_counter()
+        LOGGER.debug("%s candidate %d/%d: %.2f s (K = %d, %s, %s; %.1f s so far)", criterion, i + 1, n, now - t0,
+                     n_strata, engine.name, getattr(engine, "device_used", "n/a"), now - t_start)
+
+
 def predictive_variance(engine: FantasyEngine, X_cand: np.ndarray, tail_measure: str) -> np.ndarray:
     """Predictive variance of y at every candidate, shape [N]."""
     return np.asarray(engine.predictive(X_cand).variance(tail_measure), dtype=np.float64)
@@ -303,10 +329,13 @@ def fantasy_eig(engine: FantasyEngine, X_cand: np.ndarray, n_strata: int, tail_m
     base = engine.predictive(X_cand)
     h0 = np.asarray(base.entropy(tail_measure), dtype=np.float64)                  # [N]
     h1 = np.empty(len(X_cand))                                                     # [N]
+    t_start = time.perf_counter()
     for i, x in enumerate(X_cand):
+        t0 = time.perf_counter()
         ys, w = base.strata_nodes(i, int(n_strata), tail_measure)                   # [K], [K]
         post = engine.fantasize(x, ys, x[None, :])                                  # K predictives at x
         h1[i] = float(np.dot(w, [float(p.entropy(tail_measure)[0]) for p in post]))
+        _log_candidate("eig", engine, i, len(X_cand), int(n_strata), t0, t_start)
     out = h0 - h1
     if not np.isfinite(out).all():
         raise RuntimeError(f"fantasy_eig: {int((~np.isfinite(out)).sum())} non-finite value(s).")
@@ -336,10 +365,13 @@ def fantasy_imse(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_str
     Q = np.asarray(Q, dtype=np.float64)                                            # [M, D]
     base = engine.predictive(X_cand)
     out = np.empty(len(X_cand))                                                    # [N]
+    t_start = time.perf_counter()
     for i, x in enumerate(X_cand):
+        t0 = time.perf_counter()
         ys, w = base.strata_nodes(i, int(n_strata), tail_measure)                   # [K], [K]
         post = engine.fantasize(x, ys, Q)
         out[i] = float(np.dot(w, [float(np.mean(p.variance(tail_measure))) for p in post]))
+        _log_candidate("imse", engine, i, len(X_cand), int(n_strata), t0, t_start)
     if not np.isfinite(out).all():
         raise RuntimeError(f"fantasy_imse: {int((~np.isfinite(out)).sum())} non-finite value(s).")
     return out
@@ -373,7 +405,9 @@ def fantasy_epig(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_str
     base = engine.predictive(X_cand)
     u = np.linspace(0.0, 1.0, EPIG_GRID_POINTS)                                    # [G]
     out = np.empty(len(X_cand))                                                    # [N]
+    t_start = time.perf_counter()
     for i, x in enumerate(X_cand):
+        t0 = time.perf_counter()
         ys, w = base.strata_nodes(i, int(n_strata), tail_measure)                   # [K], [K]
         w = np.asarray(w, dtype=np.float64)                                         # [K]
         post = engine.fantasize(x, ys, Q)                                           # K predictives at Q
@@ -389,6 +423,7 @@ def fantasy_epig(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_str
         mix = np.tensordot(w, dens, axes=1)                                         # [G, M]
         h_comp = np.stack([_grid_entropy(d, y) for d in dens])                      # [K, M]
         out[i] = float(np.mean(_grid_entropy(mix, y) - w @ h_comp))
+        _log_candidate("epig", engine, i, len(X_cand), int(n_strata), t0, t_start)
     if not np.isfinite(out).all():
         raise RuntimeError(f"fantasy_epig: {int((~np.isfinite(out)).sum())} non-finite value(s).")
     return out

@@ -181,7 +181,7 @@ def _config(tmp_path: Any, designs: list[str]) -> str:
         ],
         "run_designs": None, "cross": True,
         "readouts": {"names": ["rmse_norm", "r2", "sigma_spearman"], "min_sites": 3},
-        "figures": {"formats": ["svg"], "readout": "rmse_norm_all", "curves_exclude": None,
+        "figures": {"formats": ["svg"], "readout": "rmse_norm_all", "curves_exclude": None, "fit_summary": None,
                     "illustration": {"designs": designs, "reps": [0], "max_tasks": None,
                                      "snapshots": ["n_init", "mid", "budget"], "reconstructors": ["gp_naive"],
                                      "interval": 0.8, "bands_2d": True, "dense_points": 20, "check_atol": 1e-9}},
@@ -232,3 +232,35 @@ def test_config_rejects_bad_illustration_block(tmp_path: Any, toy_builder: None)
         br.load_bed_reconstruction_config(_config(tmp_path, ["not_a_design"]))
     with pytest.raises(ValueError):
         br.load_bed_reconstruction_config(_config(tmp_path, []), ["figures.illustration.interval=1.5"])
+
+
+def test_target_reach_is_monotone_and_counts_censored_cells() -> None:
+    """A cell reaches the target at its first prefix at or below it and stays reached; one that never does counts as not."""
+    from pfns4neurostim.visualization.bed_reconstruction import target_reach
+
+    rows = []
+    for task, errs in (("a", [0.5, 0.08, 0.2]), ("b", [0.5, 0.4, 0.3])):
+        for t, e in zip((2, 3, 4), errs):
+            rows.append({"task_id": task, "rep": 0, "design_label": "random", "reconstructor": "m",
+                         "design_kind": "active", "n_queries": t, "rmse_norm_all": e})
+    share = target_reach(pd.DataFrame(rows), "rmse_norm_all", 0.1).set_index("n_queries")["share"]
+    assert share.to_dict() == {2: 0.0, 3: 0.5, 4: 0.5}
+
+
+def test_deployment_view_and_paired_groups() -> None:
+    """Off-diagonal cells leave the deployment view; pairing is same-queries on random, own-design on max_variance."""
+    from pfns4neurostim.visualization.bed_reconstruction import deployment_view, paired_differences
+
+    rows = []
+    for design, dmodel in (("random", None), ("max_variance", "a"), ("max_variance", "b")):
+        for recon in ("a", "b"):
+            auc = {("random", "a"): 0.2, ("random", "b"): 0.3}.get((design, recon), 0.1 if recon == dmodel else 0.9)
+            rows.append({"task_id": "t", "rep": 0, "design": design, "design_kind": "active", "design_model": dmodel,
+                         "design_label": design if dmodel is None else f"{design}:{dmodel}", "reconstructor": recon,
+                         "auc": auc})
+    cells = pd.DataFrame(rows)
+    kept = deployment_view(cells)
+    assert len(kept) == 4 and set(kept["auc"]) == {0.2, 0.3, 0.1}          # the two off-diagonal 0.9 cells are gone
+    diff = paired_differences(cells, "auc", "a", "b").set_index("group")["diff"]
+    assert np.isclose(diff["random (same queries)"], -0.1)
+    assert np.isclose(diff["max_variance (each on its own design)"], 0.0)

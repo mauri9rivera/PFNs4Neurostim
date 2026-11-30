@@ -24,7 +24,8 @@ from scipy import stats
 
 from . import style
 
-__all__ = ["plot_error_curves", "design_display_label", "ReconSnapshot", "ReconIllustration",
+__all__ = ["plot_error_curves", "target_reach", "plot_target_reach", "paired_differences",
+           "plot_paired_differences", "plot_calibration", "deployment_view", "plot_design_matrix", "design_display_label", "ReconSnapshot", "ReconIllustration",
            "plot_reconstruction_illustration", "interval_z",
            "response_reference", "as_percent_of_max"]
 
@@ -96,6 +97,208 @@ def plot_error_curves(steps: pd.DataFrame, cells: pd.DataFrame, readout: str, ex
     handles, names = ax.get_legend_handles_labels()
     fig.legend(handles, names, loc="outside lower center", ncols=min(len(names), _LEGEND_COLUMNS),
                fontsize=style.FONT_SIZES["legend"], frameon=False)
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Fit summaries (2026-11-29): reach of a target error, paired per-task differences, calibration
+# ---------------------------------------------------------------------------
+_CELL_KEYS: tuple[str, ...] = ("task_id", "rep", "design_label", "reconstructor")
+
+
+def _recons(frame: pd.DataFrame, exclude: Sequence[str]) -> list[str]:
+    """Reconstructors of ``frame`` minus ``exclude``, in :data:`style.MODEL_ORDER`, then alphabetical."""
+    present = set(frame["reconstructor"]) - set(exclude)
+    if not present:
+        raise ValueError(f"every reconstructor is excluded ({sorted(exclude)}).")
+    ordered = [r for r in style.MODEL_ORDER if r in present]
+    return ordered + sorted(present - set(ordered))
+
+
+def deployment_view(frame: pd.DataFrame) -> pd.DataFrame:
+    """Rows a deployed experiment would produce: each model reconstructs from its OWN design (plus model-free designs).
+
+    Keeps a row when the design has no design model (random, fixed P1) or its design model is the reconstructor. The
+    off-diagonal cells (one model's queries reconstructed by another) are dropped; they answer the decomposition
+    question (:func:`plot_design_matrix`), not the deployment one (user, 2026-11-29).
+    """
+    model = frame["design_model"]
+    keep = model.isna() | (model.astype(str) == "") | (model.astype(str) == frame["reconstructor"].astype(str))
+    return frame[keep]
+
+
+def target_reach(steps: pd.DataFrame, readout: str, target: float) -> pd.DataFrame:
+    """Share of active cells whose ``readout`` has reached ``target`` by each query count.
+
+    A cell has reached the target at t when its error at some prefix <= t is <= ``target`` (the running minimum), so
+    the curve never falls; a cell that never reaches it stays in the denominator (right-censored, counted as not yet).
+
+    Args:
+        steps: ``tables/steps.csv`` of a run.
+        readout: Error column (e.g. ``rmse_norm_all``).
+        target: Error threshold.
+
+    Returns:
+        Columns ``design_label``, ``reconstructor``, ``n_queries``, ``share`` (0-1), ``n_cells``.
+    """
+    act = steps[steps["design_kind"] == "active"].sort_values([*_CELL_KEYS, "n_queries"])
+    run_min = act.groupby(list(_CELL_KEYS))[readout].cummin()                     # [rows]
+    act = act.assign(reached=run_min <= float(target))
+    out = act.groupby(["design_label", "reconstructor", "n_queries"])["reached"].agg(["mean", "size"]).reset_index()
+    return out.rename(columns={"mean": "share", "size": "n_cells"})
+
+
+def plot_target_reach(steps: pd.DataFrame, readout: str, target: float, exclude: Sequence[str] = ()):
+    """Share of cells at or below ``target`` error vs queries, every (reconstructor, design) in one panel.
+
+    Args:
+        steps: ``tables/steps.csv`` of a run.
+        readout: Error column.
+        target: Error threshold (a fraction of the task's target range).
+        exclude: Reconstructors left out.
+
+    Returns:
+        The figure.
+    """
+    reach = target_reach(steps, readout, target)
+    labels = sorted(reach["design_label"].unique())
+    fig, ax = style.figure("onehalf", layout=style.LAYOUT_ENGINE)
+    for recon in _recons(reach, exclude):
+        for label in labels:
+            rows = reach[(reach["reconstructor"] == recon) & (reach["design_label"] == label)]
+            if rows.empty:
+                continue
+            st = style.series_style(recon, label, labels)
+            ax.plot(rows["n_queries"], 100.0 * rows["share"], color=st.color, linestyle=st.linestyle,
+                    linewidth=style.LINE_WIDTH,
+                    label=style.BED_CURVE_LEGEND.format(model=style.model_label(recon),
+                                                        design=design_display_label(label)))
+    ax.set_xlabel(style.axis_label("n_queries"))
+    ax.set_ylabel(style.BED_REACH_YLABEL)
+    ax.set_title(style.BED_REACH_TITLE.format(target=target), fontsize=style.FONT_SIZES["title"])
+    style.set_integer_xaxis(ax)
+    handles, names = ax.get_legend_handles_labels()
+    fig.legend(handles, names, loc="outside lower center", ncols=min(len(names), _LEGEND_COLUMNS),
+               fontsize=style.FONT_SIZES["legend"], frameon=False)
+    return fig
+
+
+def paired_differences(cells: pd.DataFrame, metric: str, model: str, other: str) -> pd.DataFrame:
+    """Per task: mean over reps of ``model``'s ``metric`` minus ``other``'s, in two pairings.
+
+    * ``same queries``: a model-free design (random): both reconstruct the identical sequences, so the difference is
+      the reconstruction alone.
+    * ``own design``: for each acquisition both models drove (e.g. max_variance), ``model`` on its own sequence minus
+      ``other`` on its own: the deployed comparison, design and reconstruction together.
+
+    A task is kept only where both sides have a finite value.
+
+    Returns:
+        Columns ``task_id``, ``group`` (display label), ``diff``.
+    """
+    sub = cells[np.isfinite(cells[metric])]
+    out: list[pd.DataFrame] = []
+    free = sub[sub["design_model"].isna() & (sub["design_kind"] == "active")]
+    for name, g in free.groupby("design"):
+        per = g.groupby(["task_id", "reconstructor"])[metric].mean().unstack("reconstructor")
+        if {model, other} <= set(per.columns):
+            per = per.dropna(subset=[model, other])
+            out.append(pd.DataFrame({"task_id": per.index, "diff": (per[model] - per[other]).to_numpy(),
+                                     "group": style.BED_PAIRED_SAME.format(design=name)}))
+    own = deployment_view(sub[sub["design_model"].notna()])
+    for name, g in own.groupby("design"):
+        per = g.groupby(["task_id", "reconstructor"])[metric].mean().unstack("reconstructor")
+        if {model, other} <= set(per.columns):
+            per = per.dropna(subset=[model, other])
+            out.append(pd.DataFrame({"task_id": per.index, "diff": (per[model] - per[other]).to_numpy(),
+                                     "group": style.BED_PAIRED_OWN.format(design=name)}))
+    if not out:
+        return pd.DataFrame(columns=["task_id", "group", "diff"])
+    return pd.concat(out, ignore_index=True)
+
+
+def plot_paired_differences(cells: pd.DataFrame, metric: str, model: str, others: Sequence[str]):
+    """One panel per comparison (``model`` - each of ``others``): per-task differences by design, box + every task.
+
+    Args:
+        cells: ``tables/cells.csv`` of a run.
+        metric: Per-cell endpoint (e.g. ``auc_rmse_norm_all``; fixed designs have NaN and drop out).
+        model: The model compared.
+        others: The models it is compared with (absent ones are skipped).
+
+    Returns:
+        The figure.
+
+    Raises:
+        ValueError: If no comparison has data.
+    """
+    pairs = [(o, paired_differences(cells, metric, model, o)) for o in others]
+    pairs = [(o, d) for o, d in pairs if not d.empty]
+    if not pairs:
+        raise ValueError(f"no paired data for {model} against {list(others)}.")
+    fig, axes = style.figure("double" if len(pairs) > 1 else "onehalf", ncols=len(pairs), squeeze=False,
+                             layout=style.LAYOUT_ENGINE)
+    for ax, (other, diff) in zip(axes[0], pairs):
+        labels = list(dict.fromkeys(diff["group"]))                      # same-queries groups first, then own designs
+        data = [diff.loc[diff["group"] == lab, "diff"].to_numpy(dtype=float) for lab in labels]
+        ax.boxplot(data, positions=list(range(len(labels))), widths=0.5, showfliers=False,
+                   medianprops={"color": style.model_color(model), "linewidth": style.LINE_WIDTH})
+        for i, y in enumerate(data):
+            x = i + np.linspace(-style.BED_PAIRED_SPREAD, style.BED_PAIRED_SPREAD, y.size)      # [n_tasks]
+            ax.scatter(x, y, s=style.BED_PAIRED_POINT_SIZE, color=style.model_color(other),
+                       alpha=style.BED_PAIRED_POINT_ALPHA, linewidths=0, zorder=3)
+        ax.axhline(0.0, color=style.OUTLINE_COLOR, linewidth=style.REFERENCE_LINE_WIDTH, zorder=1)
+        ax.set_xticks(list(range(len(labels))))
+        ax.set_xticklabels(labels, rotation=30, ha="right")
+        ax.set_ylabel(style.BED_PAIRED_YLABEL.format(model=style.model_label(model), other=style.model_label(other)))
+    fig.suptitle(style.BED_PAIRED_TITLE.format(model=style.model_label(model)), fontsize=style.FONT_SIZES["title"])
+    return fig
+
+
+def plot_calibration(steps: pd.DataFrame, readout: str, exclude: Sequence[str] = ()):
+    """Median (IQR) of the SD-vs-|error| Spearman (``readout``) vs queries, every (reconstructor, design) in one panel.
+
+    Active designs only (a fixed design has no query order).
+    """
+    act = steps[steps["design_kind"] == "active"]
+    fig = plot_error_curves(act, act.iloc[0:0], readout, exclude)
+    fig.axes[0].axhline(0.0, color=style.OUTLINE_COLOR, linewidth=style.REFERENCE_LINE_WIDTH, zorder=1)
+    fig.axes[0].set_title(style.BED_CALIBRATION_TITLE, fontsize=style.FONT_SIZES["title"])
+    return fig
+
+
+def plot_design_matrix(cells: pd.DataFrame, metric: str, exclude: Sequence[str] = ()):
+    """Median ``metric`` (lower = better) of every design (rows) x reconstructor (columns), all cells (decomposition).
+
+    Reading it: along a row, which model reconstructs best from the same queries; down a column, whose queries suit
+    that reconstructor best; the diagonal (outlined) is the deployed setting. Active designs only.
+    """
+    act = cells[(cells["design_kind"] == "active") & ~cells["reconstructor"].isin(list(exclude))]
+    table = act.pivot_table(index="design_label", columns="reconstructor", values=metric, aggfunc="median")
+    cols = [r for r in _recons(act, exclude) if r in table.columns]
+    table = table[cols]
+    fig, ax = style.figure("onehalf", panel_aspect=len(table) / max(len(cols), 1), layout=style.LAYOUT_ENGINE)
+    values = table.to_numpy(dtype=float)                                       # [designs, reconstructors]
+    image = ax.imshow(values, cmap=style.SEQUENTIAL_CMAP, aspect="auto")
+    lo, hi = float(np.nanmin(values)), float(np.nanmax(values))
+    for i, label in enumerate(table.index):
+        for j, recon in enumerate(cols):
+            ax.text(j, i, f"{table.iloc[i, j]:.3f}", ha="center", va="center",
+                    fontsize=style.FONT_SIZES["annotation"],
+                    color=style.BED_MATRIX_TEXT_COLOR_LIGHT_CELL
+                    if hi > lo and (values[i, j] - lo) / (hi - lo) > style.BED_MATRIX_LIGHT_THRESHOLD
+                    else style.BED_MATRIX_TEXT_COLOR)
+            if label.partition(":")[2] == recon:
+                ax.add_patch(mpl.patches.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False,
+                                                   edgecolor=style.OUTLINE_COLOR, linewidth=style.LINE_WIDTH * 1.5))
+    ax.set_xticks(list(range(len(cols))))
+    ax.set_xticklabels([style.model_label(c) for c in cols])
+    ax.set_yticks(list(range(len(table))))
+    ax.set_yticklabels([design_display_label(lab) for lab in table.index])
+    ax.set_xlabel(style.BED_MATRIX_XLABEL)
+    ax.set_ylabel(style.BED_MATRIX_YLABEL)
+    fig.colorbar(image, ax=ax, label=style.axis_label(metric))
+    ax.set_title(style.BED_MATRIX_TITLE, fontsize=style.FONT_SIZES["title"])
     return fig
 
 

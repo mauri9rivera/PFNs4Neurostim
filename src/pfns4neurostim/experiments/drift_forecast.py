@@ -1,4 +1,4 @@
-"""Rolling-origin next-sweep forecasts of the rat3 spinal sessions (Hyp E, task-plan Step 4).
+"""Rolling-origin forecasts of the spinal drift sessions on the stimulation index (Hyp E; log 2026-11-28).
 
 ::
 
@@ -8,17 +8,21 @@
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --replot
     python -m pfns4neurostim drift_forecast --run-dir output/drift/spinal/baseline --replot
 
-For every channel (implant x muscle) and every forecast origin ``k`` (first, stride from the config), each model is fitted
-on all trials of sweeps ``<= k`` and forecasts every stimulation of sweep ``k + 1`` (one sweep ahead). One origin set is
-shared by every model. Scores (CRPS, causal-bin log score, PIT) are computed through
+Time is the stimulation delivery index ``j`` (every model reads ``t = j``). The session is cut into consecutive windows
+of ``window`` stimulations (64: one rat3 sweep; rat1 / rat2 have no sweeps, so a window is only a stretch of time). For
+every channel (implant x muscle) and every origin ``k`` (in windows; first, stride from the config), each model is
+fitted on all trials of windows ``<= k`` (``j <= T`` with ``T = (k + 1) * window - 1``) and forecasts each stimulation
+of window ``k + 1`` at its own (electrode, ``j``): ``steps_ahead = j - T`` runs 1 .. ``window``. One origin set is shared
+by every model. Scores (CRPS, causal-bin log score, PIT) are computed through
 :class:`~pfns4neurostim.models.forecast.ForecastPredictive` only, so any forecaster honouring the contract of
-``models/forecast.py`` runs here. Electrode choice (argmax of the predicted mean over the grid at ``t = k + 1``) is
-scored against the +-1-sweep window ground truth.
+``models/forecast.py`` runs here. Electrode choice (argmax of the predicted mean over the grid at ``t = T + 1``) is
+scored against each electrode's mean over its hits within ``+-gt_window_stimulations`` of ``T + 1``.
 
 **Cells.** One cell = (implant, muscle, model, origin), cached through :mod:`pfns4neurostim.evaluation.cache` under
 ``<cells_root>/spinal/drift_forecast/``; a re-run resumes, and ``implants`` / ``muscles`` / ``run_models`` split a run
 over jobs. Cell identity: the cache version, the loader cohort, the response rule, implant, muscle, origin, the model key,
-its version string and params, the score settings, the base seed and the device; for bar-predictive (TabPFN) rows also
+its version string and params, the score settings, the window length, the base seed and the model's device
+(``model_devices``, else ``device``); for bar-predictive (TabPFN) rows also
 the levels of the stored central-interval quantiles (``obs`` columns ``q_lo`` / ``q_hi``; Gaussian rows derive theirs
 from the mean and SD).
 
@@ -73,19 +77,19 @@ __all__ = [
 ]
 
 #: Bump to invalidate every cached drift-forecast cell (a change to the cell computation or its scoring).
-DRIFT_FORECAST_CACHE_VERSION: int = 1
+DRIFT_FORECAST_CACHE_VERSION: int = 2       # 2: stimulation-index time axis (2026-11-28)
 _DATASET: str = "spinal"
 _CELL_EXPERIMENT: str = "drift_forecast"
 _KEYS: dict[str, set[str]] = {
     "": {"experiment", "implants", "muscles", "response", "data_root", "output_root", "cells_root", "tag", "seed",
-         "device", "origins", "gt_window_sweeps", "run_models", "models", "contrasts", "scores", "bootstrap",
-         "context_sampling"},
+         "device", "model_devices", "accept_devices", "window", "origins", "gt_window_stimulations", "run_models", "models", "contrasts",
+         "scores", "bootstrap", "context_sampling"},
     "origins": {"first", "stride"},
     "scores": {"crps_levels", "log_score_bins", "log_score_floor", "pit_bins", "pit_coverage"},
     "bootstrap": {"n_boot", "ci_level"},
 }
 _CONTRAST_KEYS: set[str] = {"a", "b", "role"}
-_SAMPLING_KEYS: set[str] = {"method", "n_per_sweep", "n_draws", "include_full_array"}
+_SAMPLING_KEYS: set[str] = {"method", "n_per_window", "n_draws", "include_full_array"}
 #: Version of the context-sampling scheme (in the cell identity of every subsampled cell).
 CONTEXT_SAMPLING_VERSION: int = 1
 #: Sampling label of the cells fitted on the whole array (the baseline cells).
@@ -111,6 +115,30 @@ class DriftForecastConfig:
     @property
     def seed(self) -> int:
         return int(self.raw["seed"])
+
+    @property
+    def window(self) -> int:
+        """Stimulations per window: the origin step and the forecast horizon."""
+        return int(self.raw["window"])
+
+    def device_of(self, model: str) -> str:
+        """Device a model runs on: ``model_devices[model]``, else ``device``."""
+        return str((self.raw["model_devices"] or {}).get(model, self.raw["device"]))
+
+    def cached_elsewhere(self, root: str, spec: "CellSpec") -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """The cell computed on another device of ``accept_devices``, if one is cached (payload tagged ``device``).
+
+        Float64 GP fits and TabPFN agree across devices to round-off, so a run may take a cell computed elsewhere
+        (``accept_devices``; empty or null = never); every table row records the device its cell ran on.
+        """
+        for device in self.raw["accept_devices"] or []:
+            if device == spec.identity["device"]:
+                continue
+            identity = {**spec.identity, "device": device}
+            cell = load_cell(root, _DATASET, _CELL_EXPERIMENT, cell_key(identity), identity)
+            if cell is not None:
+                return {**cell[0], "device": device}, cell[1]
+        return None
 
     @property
     def model_keys(self) -> list[str]:
@@ -162,6 +190,11 @@ def load_drift_forecast_config(path: str, overrides: Sequence[str] | None = None
         raise ValueError(f"{path}: response must be 'evoked' or 'filtered', got {raw['response']!r}.")
     if not raw["implants"]:
         raise ValueError(f"{path}: implants is empty.")
+    if int(raw["window"]) < 1:
+        raise ValueError(f"{path}: window must be >= 1 stimulation.")
+    stray = set(raw["model_devices"] or {}) - set(DRIFT_MODEL_KEYS)
+    if stray:
+        raise ValueError(f"{path}: model_devices names unknown model(s) {sorted(stray)}.")
     models = raw["models"]
     if not isinstance(models, dict) or not models:
         raise ValueError(f"{path}: models must be a non-empty mapping key -> params.")
@@ -179,8 +212,8 @@ def load_drift_forecast_config(path: str, overrides: Sequence[str] | None = None
             raise ValueError(f"{path}: contrast {c!r} names a model that is not in models {list(models)}.")
     if int(raw["origins"]["first"]) < 1 or int(raw["origins"]["stride"]) < 1:
         raise ValueError(f"{path}: origins.first and origins.stride must be >= 1.")
-    if int(raw["gt_window_sweeps"]) < 0:
-        raise ValueError(f"{path}: gt_window_sweeps must be >= 0.")
+    if int(raw["gt_window_stimulations"]) < 0:
+        raise ValueError(f"{path}: gt_window_stimulations must be >= 0.")
     if not 0.0 < float(raw["bootstrap"]["ci_level"]) < 1.0 or int(raw["bootstrap"]["n_boot"]) < 1:
         raise ValueError(f"{path}: bootstrap needs n_boot >= 1 and ci_level in (0, 1).")
     if not 0.0 < float(raw["scores"]["pit_coverage"]) < 1.0 or int(raw["scores"]["pit_bins"]) < 1:
@@ -201,9 +234,9 @@ def _check_context_sampling(block: Any, path: str) -> None:
         raise ValueError(f"{path}: context_sampling must be null or a mapping with exactly {sorted(_SAMPLING_KEYS)}.")
     if block["method"] != "sobol":
         raise ValueError(f"{path}: context_sampling.method must be 'sobol', got {block['method']!r}.")
-    ns = block["n_per_sweep"]
+    ns = block["n_per_window"]
     if not isinstance(ns, list) or not ns or any(not isinstance(n, int) or n < 1 for n in ns) or len(set(ns)) != len(ns):
-        raise ValueError(f"{path}: context_sampling.n_per_sweep must be a list of distinct integers >= 1, got {ns!r}.")
+        raise ValueError(f"{path}: context_sampling.n_per_window must be a list of distinct integers >= 1, got {ns!r}.")
     if not isinstance(block["n_draws"], int) or block["n_draws"] < 1:
         raise ValueError(f"{path}: context_sampling.n_draws must be an integer >= 1.")
     if not isinstance(block["include_full_array"], bool):
@@ -217,8 +250,8 @@ class ChannelData:
     Attributes:
         implant: Implant id.
         muscle: Muscle name.
-        trials: The channel's trial rows in delivery order (columns ``j``, ``sweep``, ``electrode``, ``y``, ...),
-            index reset.
+        trials: The channel's trial rows in delivery order (columns ``j``, ``window`` = ``j // window``,
+            ``electrode``, ``y``, ...), index reset.
         X: MinMax-scaled electrode positions of every trial, shape [N, 2].
         grid_X: MinMax-scaled positions of every electrode of the array, shape [E, 2] (row ``e`` = electrode ``e``).
     """
@@ -230,8 +263,8 @@ class ChannelData:
     grid_X: np.ndarray
 
     @property
-    def last_sweep(self) -> int:
-        return int(self.trials["sweep"].max())
+    def last_window(self) -> int:
+        return int(self.trials["window"].max())
 
 
 @dataclass(frozen=True)
@@ -239,7 +272,7 @@ class CellSpec:
     """One cell of the grid: a channel, an origin and a model, with its cache identity.
 
     Attributes:
-        sampling: ``(n_per_sweep, draw)`` of a Sobol-subsampled context, or None for the whole array.
+        sampling: ``(n_per_window, draw)`` of a Sobol-subsampled context, or None for the whole array.
         context_mask: Rows of ``channel.trials`` a subsampled context may use, shape [N]; None for every row.
     """
 
@@ -278,46 +311,50 @@ def scale_xy(points: np.ndarray, grid: np.ndarray) -> np.ndarray:
     return (points - lo) / (hi - lo)                                               # [M, 2]
 
 
-def sobol_context_mask(trials: pd.DataFrame, grid_X: np.ndarray, n_per_sweep: int, seed: int) -> np.ndarray:
-    """Rows of a session kept when only ``n_per_sweep`` electrodes are queried per sweep, chosen by Sobol points.
+#: Name under which :func:`~pfns4neurostim.seeding.seed_for` seeds a channel's Sobol context stream.
+CONTEXT_SEED_NAME: str = "drift_context_sobol"
 
-    One scrambled Sobol stream serves the whole session: sweep ``s`` takes points ``s * n .. (s + 1) * n - 1`` of it
-    (every sweep index draws its ``n`` points, measured or not), so the electrodes of a sweep never depend on later
-    sweeps and successive sweeps fill the array in a low-discrepancy order instead of repeating one pattern. Each point
-    is snapped, in order, to the nearest electrode measured in that sweep and not yet taken (Euclidean, on the
-    MinMax-scaled grid). A sweep with ``n`` or fewer measured electrodes keeps all of them. Every stimulation of a
-    chosen electrode in the sweep is kept. Above about half the array the Sobol balance is mostly lost to the snapping
-    (at ``n`` = 50 of 64 the subset is nearly the whole sweep).
+
+def sobol_context_mask(trials: pd.DataFrame, grid_X: np.ndarray, n_per_window: int, seed: int) -> np.ndarray:
+    """Rows of a session kept when only ``n_per_window`` electrodes are queried per window, chosen by Sobol points.
+
+    One scrambled Sobol stream serves the whole session: window ``s`` takes points ``s * n .. (s + 1) * n - 1`` of it
+    (every window index draws its ``n`` points, measured or not), so the electrodes of a window never depend on later
+    windows and successive windows fill the array in a low-discrepancy order instead of repeating one pattern. Each point
+    is snapped, in order, to the nearest electrode measured in that window and not yet taken (Euclidean, on the
+    MinMax-scaled grid). A window with ``n`` or fewer measured electrodes keeps all of them. Every stimulation of a
+    chosen electrode in the window is kept. Above about half the array the Sobol balance is mostly lost to the snapping
+    (at ``n`` = 50 of 64 the subset is nearly the whole window).
 
     Args:
-        trials: Trial rows of one channel (columns ``sweep``, ``electrode``); every channel of an implant has the same
+        trials: Trial rows of one channel (columns ``window``, ``electrode``); every channel of an implant has the same
             stimulations, so a seed derived from the implant gives every muscle the same subset.
         grid_X: MinMax-scaled electrode positions, shape [E, D]; row ``e`` is electrode ``e``.
-        n_per_sweep: Electrodes queried per sweep.
+        n_per_window: Electrodes queried per window.
         seed: Seed of the scrambled Sobol stream.
 
     Returns:
         Boolean mask over ``trials`` rows, shape [N].
 
     Raises:
-        ValueError: If ``n_per_sweep`` < 1.
+        ValueError: If ``n_per_window`` < 1.
     """
-    if n_per_sweep < 1:
-        raise ValueError(f"n_per_sweep must be >= 1, got {n_per_sweep}")
-    sweep = trials["sweep"].to_numpy(int)                                          # [N]
+    if n_per_window < 1:
+        raise ValueError(f"n_per_window must be >= 1, got {n_per_window}")
+    window = trials["window"].to_numpy(int)                                          # [N]
     electrode = trials["electrode"].to_numpy(int)                                  # [N]
     grid_X = np.asarray(grid_X, dtype=float)                                       # [E, D]
     sampler = qmc.Sobol(d=grid_X.shape[1], scramble=True, seed=np.random.default_rng(seed))
-    keep = np.zeros(sweep.size, dtype=bool)                                        # [N]
-    for s in range(int(sweep.max()) + 1):
+    keep = np.zeros(window.size, dtype=bool)                                        # [N]
+    for s in range(int(window.max()) + 1):
         with warnings.catch_warnings():                                            # n need not be a power of 2
             warnings.filterwarnings("ignore", message=".*balance properties.*", category=UserWarning)
-            points = sampler.random(n_per_sweep)                                   # [n, D]
-        rows = np.flatnonzero(sweep == s)
+            points = sampler.random(n_per_window)                                   # [n, D]
+        rows = np.flatnonzero(window == s)
         if rows.size == 0:
             continue
         free = [int(e) for e in np.unique(electrode[rows])]
-        if len(free) <= n_per_sweep:
+        if len(free) <= n_per_window:
             chosen = free
         else:
             chosen = []
@@ -328,28 +365,29 @@ def sobol_context_mask(trials: pd.DataFrame, grid_X: np.ndarray, n_per_sweep: in
     return keep
 
 
-def origins_for(last_sweep: int, first: int, stride: int) -> list[int]:
-    """Forecast origins ``k``: ``first, first + stride, ...`` up to ``last_sweep - 1`` (sweep ``k + 1`` must exist).
+def origins_for(last_window: int, first: int, stride: int) -> list[int]:
+    """Forecast origins ``k``: ``first, first + stride, ...`` up to ``last_window - 1`` (window ``k + 1`` must exist).
 
     Args:
-        last_sweep: Index of the session's last sweep.
+        last_window: Index of the session's last window.
         first: First origin.
         stride: Step between origins.
 
     Returns:
         The origins, ascending.
     """
-    return list(range(first, last_sweep, stride))
+    return list(range(first, last_window, stride))
 
 
 def build_channels(
-    session: spinal_ordered.OrderedSpinalSession, muscles: Sequence[str] | None
+    session: spinal_ordered.OrderedSpinalSession, muscles: Sequence[str] | None, window: int
 ) -> list[ChannelData]:
-    """Split a session into its EMG channels.
+    """Split a session into its EMG channels, each trial tagged with its window ``j // window``.
 
     Args:
         session: One implant in delivery order.
         muscles: Muscles to keep; ``None`` keeps every channel.
+        window: Stimulations per window.
 
     Returns:
         One :class:`ChannelData` per kept muscle, in file order.
@@ -365,26 +403,26 @@ def build_channels(
     out = []
     for muscle in [m for m in session.emg_names if m in wanted]:
         df = session.trials[session.trials["muscle"] == muscle].sort_values("j").reset_index(drop=True)
+        df = df.assign(window=df["j"] // window)
         X = scale_xy(df[["p0", "p1"]].to_numpy(float), session.ch2xy)               # [N, 2]
         out.append(ChannelData(session.implant, muscle, df, X, grid_X))
     return out
 
 
-def window_ground_truth(trials: pd.DataFrame, origin: int, n_electrodes: int, half_width: int) -> np.ndarray:
-    """Per-electrode ground truth of the +-``half_width``-sweep window around the forecast sweep ``origin + 1``.
+def window_ground_truth(trials: pd.DataFrame, centre: int, n_electrodes: int, half_width: int) -> np.ndarray:
+    """Per-electrode ground truth: the mean of each electrode's hits within ``+-half_width`` stimulations of ``centre``.
 
     Args:
-        trials: The channel's trials (columns ``sweep``, ``electrode``, ``y``).
-        origin: Forecast origin ``k``; the window is sweeps ``k + 1 - half_width .. k + 1 + half_width``, clipped to
-            sweeps that exist.
+        trials: The channel's trials (columns ``j``, ``electrode``, ``y``).
+        centre: Stimulation index the ground truth describes (``T + 1`` for origin ``T``).
         n_electrodes: Number of electrodes of the array.
-        half_width: Half width of the window in sweeps.
+        half_width: Half width in stimulations.
 
     Returns:
-        Mean ``y`` of each electrode over the window, shape [E]; NaN for an electrode with no trial in the window.
+        Mean ``y`` of each electrode over the window, shape [E]; NaN for an electrode with no hit in it (flagged by the
+        caller, never imputed).
     """
-    lo, hi = origin + 1 - half_width, origin + 1 + half_width
-    w = trials[(trials["sweep"] >= lo) & (trials["sweep"] <= hi)]
+    w = trials[(trials["j"] - centre).abs() <= half_width]
     sums = np.bincount(w["electrode"].to_numpy(int), weights=w["y"].to_numpy(float), minlength=n_electrodes)  # [E]
     counts = np.bincount(w["electrode"].to_numpy(int), minlength=n_electrodes)                                # [E]
     return np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
@@ -394,7 +432,7 @@ def electrode_choice(grid_mean: np.ndarray, gt: np.ndarray) -> tuple[int, float,
     """Electrode a model would stimulate next, scored against the window ground truth.
 
     Args:
-        grid_mean: Predicted mean at every electrode for the forecast sweep, shape [E].
+        grid_mean: Predicted mean at every electrode for the forecast window, shape [E].
         gt: Window ground truth per electrode, shape [E], NaN where undefined.
 
     Returns:
@@ -448,14 +486,14 @@ def enumerate_cells(
         samplings = [None]
     else:
         samplings = ([None] if block["include_full_array"] else []) + \
-            [(int(n), d) for n in block["n_per_sweep"] for d in range(int(block["n_draws"]))]
+            [(int(n), d) for n in block["n_per_window"] for d in range(int(block["n_draws"]))]
     out: list[CellSpec] = []
     for ch, sampling in ((ch, s) for ch in channels for s in samplings):
         mask = None
         if sampling is not None:
             mask = sobol_context_mask(ch.trials, ch.grid_X, sampling[0],
-                                      seed_for("drift_context_sobol", ch.implant, *sampling, base_seed=cfg.seed))
-        for k in origins_for(ch.last_sweep, int(o["first"]), int(o["stride"])):
+                                      seed_for(CONTEXT_SEED_NAME, ch.implant, *sampling, base_seed=cfg.seed))
+        for k in origins_for(ch.last_window, int(o["first"]), int(o["stride"])):
             for model in cfg.model_keys:
                 params = cfg.raw["models"][model]
                 identity = {
@@ -470,14 +508,15 @@ def enumerate_cells(
                     "model_version": versions[model],
                     "params": copy.deepcopy(params),
                     "scores": {k: cfg.raw["scores"][k] for k in _CELL_SCORE_KEYS},
+                    "window": cfg.window,
                     "seed": cfg.seed,
-                    "device": cfg.raw["device"],
+                    "device": cfg.device_of(model),
                 }
                 if DRIFT_PREDICTIVE_KIND[model] == "bars":
                     identity["stored_quantiles"] = list(band_levels(cfg))
                 if sampling is not None:                                   # whole-array cells keep the baseline identity
                     identity["context_sampling"] = {"method": "sobol", "version": CONTEXT_SAMPLING_VERSION,
-                                                    "n_per_sweep": sampling[0], "draw": sampling[1]}
+                                                    "n_per_window": sampling[0], "draw": sampling[1]}
                 out.append(CellSpec(ch, k, model, identity, sampling, mask))
     return out
 
@@ -498,10 +537,11 @@ def _jsonable(obj: Any) -> Any:
 def compute_cell(
     spec: CellSpec, cfg: DriftForecastConfig, build_model: ModelFactory
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Fit one model on the sweeps ``<= k`` of one channel and score its forecast of sweep ``k + 1``.
+    """Fit one model on the windows ``<= k`` of one channel and score its forecast of window ``k + 1``.
 
-    One ``predict`` call serves the held-out stimulations and the whole electrode grid at ``t = k + 1`` (the grid rows
-    carry their own predicted mean as a placeholder observation, which is dropped before anything is stored).
+    ``t`` is the stimulation index ``j``. One ``predict`` call serves the held-out stimulations, each at its own ``j``,
+    and the whole electrode grid at ``t = T + 1`` (the grid rows carry their own predicted mean as a placeholder
+    observation, which is dropped before anything is stored).
 
     Args:
         spec: The cell.
@@ -512,34 +552,37 @@ def compute_cell(
         ``(payload, arrays)``: JSON scalars and fit diagnostics, and the per-target and per-electrode arrays.
 
     Raises:
-        RuntimeError: If the context holds a trial from a later sweep, the target is not exactly sweep ``k + 1``, or a
+        RuntimeError: If the context holds a trial from a later window, the target is not exactly window ``k + 1``, or a
             forecast / score is non-finite.
     """
     ch, k = spec.channel, spec.origin
     df = ch.trials
-    ctx = (df["sweep"] <= k).to_numpy()                                           # [N]
+    past = (df["window"] <= k).to_numpy()                                          # [N]
+    ctx = past.copy()                                                             # [N]
     if spec.context_mask is not None:
         ctx &= spec.context_mask                                                  # the queried electrodes only
-    tgt = (df["sweep"] == k + 1).to_numpy()                                       # [N] the whole target sweep
-    X_ctx, t_ctx, y_ctx = ch.X[ctx], df.loc[ctx, "sweep"].to_numpy(float), df.loc[ctx, "y"].to_numpy(float)  # [Nc,2] [Nc] [Nc]
+    tgt = (df["window"] == k + 1).to_numpy()                                       # [N] the whole target window
+    T = (k + 1) * cfg.window - 1                                                  # last stimulation of the context
+    X_ctx, t_ctx, y_ctx = ch.X[ctx], df.loc[ctx, "j"].to_numpy(float), df.loc[ctx, "y"].to_numpy(float)  # [Nc,2] [Nc] [Nc]
     X_tgt, y_tgt = ch.X[tgt], df.loc[tgt, "y"].to_numpy(float)                    # [Nt, 2] [Nt]
-    t_tgt = df.loc[tgt, "sweep"].to_numpy(float)                                  # [Nt]
-    past = (df["sweep"] <= k).to_numpy()                                          # [N]
+    t_tgt = df.loc[tgt, "j"].to_numpy(float)                                      # [Nt]
     if ((spec.context_mask is None and t_ctx.size != int(past.sum()))
-            or not np.array_equal(np.unique(t_ctx), np.unique(df.loc[past, "sweep"].to_numpy(float)))
-            or t_ctx.max() != k or t_tgt.size == 0 or not (t_tgt == k + 1).all() or X_ctx.shape[0] != t_ctx.size):
-        raise RuntimeError(f"{spec.label}: the context does not cover sweeps 0..{k} (and nothing later) or the target "
-                           f"is not sweep {k + 1}")
+            or not np.array_equal(np.unique(df.loc[ctx, "window"]), np.unique(df.loc[past, "window"]))
+            or t_ctx.max() > T or t_tgt.size == 0 or not ((t_tgt > T) & (t_tgt <= T + cfg.window)).all()
+            or X_ctx.shape[0] != t_ctx.size):
+        raise RuntimeError(f"{spec.label}: the context does not cover windows 0..{k} (j <= {T}, nothing later) or a "
+                           f"target lies outside j in ({T}, {T + cfg.window}]")
     n_t, n_e = int(tgt.sum()), ch.grid_X.shape[0]
 
     extra = () if spec.sampling is None else ("sobol", *spec.sampling)            # whole array: the baseline seed
     cell_seed = seed_for(_CELL_EXPERIMENT, ch.implant, ch.muscle, spec.model, k, *extra, base_seed=cfg.seed)
     set_seed(cell_seed)
     t0 = time.perf_counter()
-    model = build_model(spec.model, device=str(cfg.raw["device"]), seed=cell_seed, params=cfg.raw["models"][spec.model])
+    model = build_model(spec.model, device=cfg.device_of(spec.model), seed=cell_seed,
+                        params=cfg.raw["models"][spec.model])
     model.fit(X_ctx, t_ctx, y_ctx)
     t_fit = time.perf_counter()
-    pred = model.predict(np.vstack([X_tgt, ch.grid_X]), np.concatenate([t_tgt, np.full(n_e, k + 1.0)]))
+    pred = model.predict(np.vstack([X_tgt, ch.grid_X]), np.concatenate([t_tgt, np.full(n_e, T + 1.0)]))
     t_pred = time.perf_counter()
 
     mean, sd = np.asarray(pred.mean, dtype=float), np.asarray(pred.sd, dtype=float)  # [Nt + E]
@@ -561,14 +604,15 @@ def compute_cell(
     payload = {
         "implant": ch.implant, "muscle": ch.muscle, "model": spec.model, "model_version": model.version,
         "origin": k, "n_context": int(ctx.sum()), "n_targets": n_t,
-        "context_sampling": None if spec.sampling is None else {"n_per_sweep": spec.sampling[0],
+        "context_sampling": None if spec.sampling is None else {"n_per_window": spec.sampling[0],
                                                                 "draw": spec.sampling[1]},
         "crps_sum": float(crps.sum()), "n_floor_binds": int(floored.sum()), "n_outer": int(outer.sum()),
         "fit_diagnostics": _jsonable(model.fit_diagnostics()),
         "fit_s": t_fit - t0, "predict_s": t_pred - t_fit, "wall_s": t_end - t0,
     }
     arrays = {
-        "j": df.loc[tgt, "j"].to_numpy(int), "electrode": df.loc[tgt, "electrode"].to_numpy(int),
+        "j": df.loc[tgt, "j"].to_numpy(int), "steps_ahead": t_tgt.astype(int) - T,
+        "electrode": df.loc[tgt, "electrode"].to_numpy(int),
         "y": y_tgt, "mean": mean[:n_t], "sd": sd[:n_t], "crps": crps, "log_score": log_score,
         "log_floored": floored, "pit": pit, "outer": outer, "grid_mean": mean[n_t:],
     }
@@ -633,7 +677,7 @@ def assemble_tables(
     Raises:
         RuntimeError: If two models of one channel were run on different origin sets, or a CRPS sum is not positive.
     """
-    sc, half = cfg.raw["scores"], int(cfg.raw["gt_window_sweeps"])
+    sc, half = cfg.raw["scores"], int(cfg.raw["gt_window_stimulations"])
     z_lo, z_hi = (float(stats.norm.ppf(u)) for u in band_levels(cfg))
     obs_parts, origin_rows = [], []
     origin_sets: dict[tuple[str, str, str], set[int]] = {}
@@ -643,16 +687,17 @@ def assemble_tables(
         q_lo, q_hi = _band_quantiles(spec, arr, z_lo, z_hi)
         obs_parts.append(pd.DataFrame({
             "implant": ch.implant, "muscle": ch.muscle, "model": model, "model_version": payload["model_version"],
-            "origin": k, "sweep": k + 1, "j": arr["j"], "electrode": arr["electrode"], "y": arr["y"],
+            "origin": k, "window": k + 1, "j": arr["j"], "steps_ahead": arr["steps_ahead"],
+            "electrode": arr["electrode"], "y": arr["y"],
             "mean": arr["mean"], "sd": arr["sd"], "crps": arr["crps"], "log_score": arr["log_score"],
             "log_floored": arr["log_floored"], "pit": arr["pit"], "outer": arr["outer"], "q_lo": q_lo, "q_hi": q_hi,
         }))
-        gt = window_ground_truth(ch.trials, k, ch.grid_X.shape[0], half)          # [E]
+        gt = window_ground_truth(ch.trials, (k + 1) * cfg.window, ch.grid_X.shape[0], half)   # [E] around T + 1
         pick, pick_gt, regret, has_gt = electrode_choice(np.asarray(arr["grid_mean"]), gt)
         origin_rows.append({
             "implant": ch.implant, "muscle": ch.muscle, "model": model, "origin": k,
             "n_targets": payload["n_targets"], "crps_sum": payload["crps_sum"], "pick": pick, "pick_gt": pick_gt,
-            "regret_rel": regret, "pick_has_gt": has_gt,
+            "regret_rel": regret, "pick_has_gt": has_gt, "device": payload.get("device", spec.identity["device"]),
         })
     by_channel: dict[tuple[str, str], list[set[int]]] = {}
     for (implant, muscle, _model), ks in origin_sets.items():
@@ -718,11 +763,11 @@ def assemble_tables(
 def assemble_sampled_tables(
     cells: Sequence[tuple[CellSpec, dict[str, Any], dict[str, Any]]], cfg: DriftForecastConfig
 ) -> dict[str, pd.DataFrame]:
-    """:func:`assemble_tables` per context sampling, stacked with ``sampling`` / ``n_per_sweep`` / ``draw`` columns.
+    """:func:`assemble_tables` per context sampling, stacked with ``sampling`` / ``n_per_window`` / ``draw`` columns.
 
-    A run without ``context_sampling`` gets exactly :func:`assemble_tables`'s tables. Otherwise every (``n_per_sweep``,
+    A run without ``context_sampling`` gets exactly :func:`assemble_tables`'s tables. Otherwise every (``n_per_window``,
     draw) group, and the whole-array group, is assembled on its own (so contrasts and origin-set checks never mix
-    samplings) and tagged: ``sampling`` = ``'sobol'`` or ``'full'``, ``n_per_sweep`` (the array size for ``'full'``)
+    samplings) and tagged: ``sampling`` = ``'sobol'`` or ``'full'``, ``n_per_window`` (the array size for ``'full'``)
     and ``draw`` (0 for ``'full'``).
 
     Args:
@@ -741,7 +786,7 @@ def assemble_sampled_tables(
     for sampling, group in groups.items():
         n_e = group[0][0].channel.grid_X.shape[0]
         tag = {"sampling": FULL_ARRAY if sampling is None else "sobol",
-               "n_per_sweep": n_e if sampling is None else sampling[0], "draw": 0 if sampling is None else sampling[1]}
+               "n_per_window": n_e if sampling is None else sampling[0], "draw": 0 if sampling is None else sampling[1]}
         for name, df in assemble_tables(group, cfg).items():
             parts.setdefault(name, []).append(df.assign(**tag))
     return {name: pd.concat(dfs, ignore_index=True) for name, dfs in parts.items()}
@@ -765,7 +810,7 @@ def load_sessions(cfg: DriftForecastConfig) -> dict[str, spinal_ordered.OrderedS
     """
     return {
         implant: spinal_ordered.load_ordered_session(
-            implant, data_root=str(cfg.raw["data_root"]), response=cfg.raw["response"]
+            implant, data_root=str(cfg.raw["data_root"]), response=cfg.raw["response"], time_axis="blocks",
         )
         for implant in cfg.raw["implants"]
     }
@@ -778,12 +823,21 @@ def run(
     sessions: Mapping[str, spinal_ordered.OrderedSpinalSession] | None = None,
     build_model: ModelFactory | None = None,
     model_version: VersionFn | None = None,
+    cells_only: bool = False,
+    claim_ttl_s: float | None = None,
 ) -> str | None:
     """Run (or resume) the rolling-origin forecasts and write the tables.
+
+    Several lanes can share one run: each is started with ``cells_only`` and ``claim_ttl_s``, claims a missing cell
+    before computing it, skips cells another lane holds, and writes no tables. A final plain run then finds every cell
+    in the cache and writes the tables.
 
     Args:
         cfg: Resolved config.
         dry_run: Only print the number of cells per model and how many are cached; fit nothing.
+        cells_only: Compute (or find) the cells and stop: no tables, no ``config.yaml`` (a lane of a shared run).
+        claim_ttl_s: Work-pool mode: claim lifetime in seconds (longer than the slowest cell); ``None`` computes
+            every miss.
         sessions: Pre-built sessions (tests); default loads ``cfg.raw['implants']``.
         build_model: Forecaster factory (tests); default ``models.drift.build_drift_model``.
         model_version: Version function (tests); default ``models.drift.drift_model_version``.
@@ -794,12 +848,17 @@ def run(
     Raises:
         RuntimeError: If any cell failed (after the completed ones were cached; no tables are written then, so no
             table ever mixes models on different origin sets).
+        ValueError: If ``claim_ttl_s`` is given without ``cells_only`` (a lane skips claimed cells, so its tables
+            would be incomplete).
     """
+    if claim_ttl_s is not None and not cells_only:
+        raise ValueError("claim_ttl_s (work-pool lanes) requires cells_only: a lane's tables would miss claimed cells")
     if build_model is None or model_version is None:
         default_build, default_version = _default_model_hooks()
         build_model, model_version = build_model or default_build, model_version or default_version
     sessions = dict(sessions) if sessions is not None else load_sessions(cfg)
-    channels = [ch for implant in cfg.raw["implants"] for ch in build_channels(sessions[implant], cfg.raw["muscles"])]
+    channels = [ch for implant in cfg.raw["implants"]
+                for ch in build_channels(sessions[implant], cfg.raw["muscles"], cfg.window)]
     versions = {m: model_version(m, cfg.raw["models"][m]) for m in cfg.model_keys}
     specs = enumerate_cells(cfg, channels, versions)
     root = str(cfg.raw["cells_root"])
@@ -814,15 +873,18 @@ def run(
         return None
 
     set_seed(cfg.seed)
-    store = CellStore(root=root)
+    store = CellStore(root=root, claim_ttl_s=claim_ttl_s)
     done: list[tuple[CellSpec, dict[str, Any], dict[str, Any]]] = []
     for spec in specs:
-        res = store.run(_DATASET, _CELL_EXPERIMENT, spec.identity, spec.label,
-                        lambda s=spec: compute_cell(s, cfg, build_model))
-        if res is not None:
+        res = cfg.cached_elsewhere(root, spec) or store.run(_DATASET, _CELL_EXPERIMENT, spec.identity, spec.label,
+                                                            lambda s=spec: compute_cell(s, cfg, build_model))
+        if res is not None and not cells_only:     # a lane keeps nothing: tens of thousands of cells exhaust host RAM
             done.append((spec, res[0], res[1]))
-    print(f"cells: {store.computed} computed, {store.hits} cached, {len(store.failures)} failed", flush=True)
+    print(f"cells: {store.computed} computed, {store.hits} cached, {store.claimed_elsewhere} claimed by another lane, "
+          f"{len(store.failures)} failed", flush=True)
     store.raise_if_failed()
+    if cells_only:
+        return cfg.run_dir
 
     tables = assemble_sampled_tables(done, cfg)
     tdir = os.path.join(cfg.run_dir, "tables")
@@ -857,7 +919,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--held-implants", nargs="*", default=None,
                    help="with --replot: implants left unranked in candidates.csv (default: none)")
     p.add_argument("--formats", nargs="+", default=["svg"], help="with --replot: figure formats (svg unless asked)")
+    p.add_argument("--cells-only", action="store_true", help="compute the cells only; write no tables (a lane)")
+    p.add_argument("--claim-ttl", type=float, default=None,
+                   help="with --cells-only: work-pool lane, claim lifetime in seconds (longer than the slowest cell)")
     args = p.parse_args(list(argv) if argv is not None else None)
+    if args.claim_ttl is not None and not args.cells_only:
+        p.error("--claim-ttl requires --cells-only")
     if args.run_dir and not args.replot:
         p.error("--run-dir is only meaningful with --replot")
     if args.replot and args.dry_run:
@@ -874,7 +941,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(path)
         return 0
     cfg = load_drift_forecast_config(args.config, args.set)
-    out = run(cfg, dry_run=args.dry_run)
+    out = run(cfg, dry_run=args.dry_run, cells_only=args.cells_only, claim_ttl_s=args.claim_ttl)
     if out is not None:
         print(out)
     return 0

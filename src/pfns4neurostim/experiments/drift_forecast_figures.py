@@ -7,13 +7,16 @@
 
 Fits nothing and touches no GPU or cell cache. Reads ``<run_dir>/tables/`` and the run's own ``config.yaml`` (implants,
 response rule, data root, ground-truth window, nominal PIT coverage), and re-reads the ordered recordings only for what
-the tables do not hold: the responses of the sweeps before the first origin, the electrode grid positions, and the
+the tables do not hold: the responses of the windows before the first origin, the electrode grid positions, and the
 window ground truth. Two consistency checks fail fast: the loaded responses must equal the run's ``y`` on every target,
 and the relative regret recomputed from the loaded ground truth and each model's pick must equal ``origins.csv``.
 
-Writes ``<run_dir>/figures/``: ``forecast_scores``, ``crps_over_session``, ``pit_histograms``, ``cumulative_regret``
-and, in ``forecast_illustration/``, one figure per EMG channel plus ``candidates.csv`` (the sortable gallery index); a
-context-sampling run writes ``context_sensitivity`` only. CRPS is drawn as a fraction of each channel's response range
+Writes ``<run_dir>/figures/``: ``forecast_scores``, ``forecast_ranks``, ``crps_over_session``, ``pit_histograms``,
+``cumulative_regret``
+and, in ``forecast_illustration/``, one figure per EMG channel in each of ``time_sweep/`` (top row on the stimulation
+index) and ``stimulation_sweep/`` (one point per window), plus ``candidates.csv`` (the sortable gallery index); a
+context-sampling run writes ``context_sensitivity`` (every channel pooled) and, with several animals,
+``context_sensitivity_<animal>`` per animal. CRPS is drawn as a fraction of each channel's response range
 (absolute; the contrast figure was removed 2026-11-27, ``contrasts.csv`` is still written by the run). SVG unless the
 user asks for another format.
 """
@@ -30,7 +33,10 @@ from ..analysis.drift_forecast import candidates_table
 from ..data.loaders import spinal_ordered
 from ..visualization import drift_forecast as viz
 from ..visualization import style
-from .drift_forecast import window_ground_truth
+from ..visualization.drift import rat_of
+from ..visualization.drift_tracking import plot_forecast_ranks
+from ..seeding import seed_for
+from .drift_forecast import CONTEXT_SEED_NAME, scale_xy, sobol_context_mask, window_ground_truth
 
 __all__ = [
     "TABLE_NAMES",
@@ -40,6 +46,7 @@ __all__ = [
     "build_channel_forecasts",
     "check_consistency",
     "illustration_file",
+    "context_kept_per_window",
     "replot",
 ]
 
@@ -53,7 +60,7 @@ SENSITIVITY_FIGURE: str = "context_sensitivity"
 #: 300 uA's first 96 stimulations in the data pending the collaborator's answer (task plan Step 2); ``--held-implants``
 #: holds implants out again.
 HELD_IMPLANTS: tuple[str, ...] = ()
-_TRIAL_COLUMNS: tuple[str, ...] = ("implant", "muscle", "j", "sweep", "electrode", "p0", "p1", "y")
+_TRIAL_COLUMNS: tuple[str, ...] = ("implant", "muscle", "j", "window", "electrode", "p0", "p1", "y")
 
 
 def load_run(run_dir: str) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
@@ -93,7 +100,7 @@ def load_trials(
         sessions: Pre-built sessions (tests); default loads them with the run's response rule.
 
     Returns:
-        ``(trials, xy)``: every trial (columns ``implant, muscle, j, sweep, electrode, p0, p1, y``) and each implant's
+        ``(trials, xy)``: every trial (columns ``implant, muscle, j, window, electrode, p0, p1, y``) and each implant's
         integer grid positions, shape [E, 2].
 
     Raises:
@@ -107,8 +114,9 @@ def load_trials(
     parts, xy = [], {}
     for implant in implants:
         s = sessions[implant] if sessions is not None else spinal_ordered.load_ordered_session(
-            implant, data_root=root, response=cfg["response"])
-        parts.append(s.trials[list(_TRIAL_COLUMNS[1:])].assign(implant=implant)[list(_TRIAL_COLUMNS)])
+            implant, data_root=root, response=cfg["response"], time_axis="blocks")   # the loader's sweep is unused
+        tr = s.trials.assign(implant=implant, window=s.trials["j"] // int(cfg["window"]))
+        parts.append(tr[list(_TRIAL_COLUMNS)])
         xy[implant] = np.asarray(s.ch2xy).astype(int)                                  # [E, 2]
     return pd.concat(parts, ignore_index=True), xy
 
@@ -119,6 +127,7 @@ def check_consistency(
     origins: pd.DataFrame,
     n_electrodes: Mapping[str, int],
     gt_half_width: int,
+    window: int,
     *,
     rtol: float,
 ) -> None:
@@ -133,7 +142,8 @@ def check_consistency(
         obs: ``obs`` table.
         origins: ``origins`` table.
         n_electrodes: Electrode count per implant.
-        gt_half_width: The run's ``gt_window_sweeps``.
+        gt_half_width: The run's ``gt_window_stimulations``.
+        window: The run's ``window`` (stimulations per window).
         rtol: Relative tolerance of the comparisons.
 
     Raises:
@@ -152,7 +162,7 @@ def check_consistency(
                            f"y={row['y_loaded']!r}")
     for (implant, muscle), tr in trials.groupby(["implant", "muscle"], sort=False):
         sel = origins[(origins["implant"] == implant) & (origins["muscle"] == muscle)]
-        gts = {int(k): window_ground_truth(tr, int(k), n_electrodes[implant], gt_half_width)
+        gts = {int(k): window_ground_truth(tr, (int(k) + 1) * window, n_electrodes[implant], gt_half_width)
                for k in sel["origin"].unique()}
         for r in sel.itertuples():
             gt = gts[int(r.origin)]
@@ -163,11 +173,11 @@ def check_consistency(
                                    f"ground truth is {regret!r}, the run's table has {r.regret_rel!r}")
 
 
-def _by_sweep(tr: pd.DataFrame, sweeps: np.ndarray, n_electrodes: int) -> tuple[np.ndarray, np.ndarray]:
-    """Per sweep and electrode, the sum and count of ``y``, each shape [S, E]."""
-    pos = np.searchsorted(sweeps, tr["sweep"].to_numpy())                       # [N]
-    sums = np.zeros((sweeps.size, n_electrodes))
-    counts = np.zeros((sweeps.size, n_electrodes))
+def _by_window(tr: pd.DataFrame, windows: np.ndarray, n_electrodes: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per window and electrode, the sum and count of ``y``, each shape [S, E]."""
+    pos = np.searchsorted(windows, tr["window"].to_numpy())                       # [N]
+    sums = np.zeros((windows.size, n_electrodes))
+    counts = np.zeros((windows.size, n_electrodes))
     np.add.at(sums, (pos, tr["electrode"].to_numpy(int)), tr["y"].to_numpy(float))
     np.add.at(counts, (pos, tr["electrode"].to_numpy(int)), 1.0)
     return sums, counts
@@ -179,6 +189,7 @@ def build_channel_forecasts(
     tables: Mapping[str, pd.DataFrame],
     gt_half_width: int,
     coverage: float,
+    window: int,
 ) -> list[viz.ChannelForecast]:
     """One :class:`~pfns4neurostim.visualization.drift_forecast.ChannelForecast` per channel of the run.
 
@@ -186,9 +197,11 @@ def build_channel_forecasts(
         trials: Loaded trials of the run's implants.
         xy: Integer grid positions per implant, shape [E, 2].
         tables: The run's tables (``obs`` and ``origins`` are used).
-        gt_half_width: The run's ``gt_window_sweeps``; the ground truth at sweep ``s`` is
-            :func:`~pfns4neurostim.experiments.drift_forecast.window_ground_truth` of origin ``s - 1``.
+        gt_half_width: The run's ``gt_window_stimulations``; the ground truth at window ``s`` is
+            :func:`~pfns4neurostim.experiments.drift_forecast.window_ground_truth` centred on its first stimulation
+            ``s * window`` (``T + 1`` of origin ``s - 1``).
         coverage: Nominal coverage of the ``q_lo`` / ``q_hi`` interval (the run's ``scores.pit_coverage``).
+        window: The run's ``window`` (stimulations per window).
 
     Returns:
         The channels, in the order of ``obs``.
@@ -206,13 +219,13 @@ def build_channel_forecasts(
         tr = trials[(trials["implant"] == implant) & (trials["muscle"] == muscle)]
         pos_xy = xy[implant]                                                      # [E, 2]
         n_e = pos_xy.shape[0]
-        sweeps = np.sort(tr["sweep"].unique())                                    # [S]
-        sums, counts = _by_sweep(tr, sweeps, n_e)
+        windows = np.sort(tr["window"].unique())                                    # [S]
+        sums, counts = _by_window(tr, windows, n_e)
         measured = np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)    # [S, E]
-        gt = np.stack([window_ground_truth(tr, int(s) - 1, n_e, gt_half_width) for s in sweeps])   # [S, E]
+        gt = np.stack([window_ground_truth(tr, int(s) * window, n_e, gt_half_width) for s in windows])   # [S, E]
         ks = np.sort(o["origin"].unique())                                        # [K]
         cum_sums, cum_counts = np.cumsum(sums, axis=0), np.cumsum(counts, axis=0)   # [S, E]
-        at = np.searchsorted(sweeps, ks)                                          # [K] row of each origin
+        at = np.searchsorted(windows, ks)                                          # [K] row of each origin
         seen = np.where(cum_counts[at] > 0, cum_sums[at] / np.maximum(cum_counts[at], 1), np.nan)   # [K, E]
         mean, lo, hi, pick, regret, log_score = {}, {}, {}, {}, {}, {}
         sel_origins = origins[(origins["implant"] == implant) & (origins["muscle"] == muscle)]
@@ -228,14 +241,92 @@ def build_channel_forecasts(
             pick[model] = po["pick"].to_numpy(int)
             regret[model] = po["regret_rel"].to_numpy(float)
             log_score[model] = om.groupby("origin")["log_score"].mean().reindex(ks).to_numpy(float)
-        out.append(viz.ChannelForecast(implant, muscle, pos_xy, sweeps, measured, gt, ks, mean, lo, hi, pick,
-                                       regret, log_score, seen, gt_half_width, coverage))
+        out.append(viz.ChannelForecast(implant, muscle, pos_xy, windows, measured, gt, ks, mean, lo, hi, pick,
+                                       regret, log_score, seen, gt_half_width, coverage, window,
+                                       hits=tr[["j", "electrode", "y"]].reset_index(drop=True),
+                                       targets=o[["model", "origin", "j", "electrode", "mean", "q_lo", "q_hi"]]
+                                       .reset_index(drop=True)))
     return out
 
 
 def illustration_file(implant: str, muscle: str) -> str:
     """File stem of one channel's illustration (``<implant>__<muscle with underscores>``)."""
     return f"{implant}__{muscle.replace(' ', '_')}"
+
+
+def context_kept_per_window(
+    trials: pd.DataFrame,
+    xy: Mapping[str, np.ndarray],
+    n_per_window: Sequence[int],
+    n_draws: int,
+    seed: int,
+) -> pd.DataFrame:
+    """Stimulations each context size keeps per window, per channel: the run's own Sobol masks, recomputed.
+
+    The masks are :func:`~pfns4neurostim.experiments.drift_forecast.sobol_context_mask` with the run's seeds, so they are
+    the contexts the cells were fitted on. A rat3 sweep window holds 64 distinct electrodes, so n electrodes keep n
+    stimulations; a block window repeats electrodes (~41 distinct in 64), so n electrodes keep more than n.
+
+    Args:
+        trials: :func:`load_trials` rows (columns ``implant``, ``muscle``, ``window``, ``electrode``).
+        xy: Grid positions per implant, shape [E, 2].
+        n_per_window: The run's ``context_sampling.n_per_window``.
+        n_draws: The run's ``context_sampling.n_draws``.
+        seed: The run's base seed.
+
+    Returns:
+        One row per (implant, muscle, n_per_window) with ``kept_per_window``: kept stimulations per window, mean over
+        the channel's non-empty windows and the draws. The whole array is the row with ``n_per_window`` = the array's
+        electrode count (every stimulation kept).
+    """
+    rows = []
+    for (implant, muscle), tr in trials.groupby(["implant", "muscle"], sort=False):
+        w = tr["window"].to_numpy(int)                                                   # [N]
+        present = np.bincount(w) > 0                                                     # [W]
+        grid = scale_xy(xy[implant], xy[implant])                                        # [E, 2]
+        rows.append(dict(implant=implant, muscle=muscle, n_per_window=int(grid.shape[0]),
+                         kept_per_window=float(np.bincount(w)[present].mean())))
+        for n in n_per_window:
+            counts = [np.bincount(w[sobol_context_mask(tr, grid, int(n), seed_for(CONTEXT_SEED_NAME, implant, int(n), d,
+                                                                                    base_seed=seed))],
+                                  minlength=present.size)[present]
+                      for d in range(int(n_draws))]                                     # n_draws x [W_present]
+            rows.append(dict(implant=implant, muscle=muscle, n_per_window=int(n),
+                             kept_per_window=float(np.mean(counts))))
+    return pd.DataFrame(rows)
+
+
+def _sensitivity_figures(
+    channel_scores: pd.DataFrame,
+    ranges: pd.DataFrame,
+    kept: pd.DataFrame,
+    nominal_coverage: float,
+    fdir: str,
+    formats: tuple[str, ...],
+) -> list[str]:
+    """Context-size sensitivity figures: every channel pooled, then one per animal when the run has several.
+
+    Args:
+        channel_scores: ``channel_scores`` of a context-sampling run.
+        ranges: Response range per channel (:func:`~pfns4neurostim.visualization.drift_forecast.response_ranges`).
+        kept: :func:`context_kept_per_window` of the run.
+        nominal_coverage: Nominal central PIT coverage.
+        fdir: ``figures/`` of the run.
+        formats: Figure formats.
+
+    Returns:
+        Written paths: ``context_sensitivity`` (pooled) and ``context_sensitivity_<animal>`` per animal.
+    """
+    written = style.save_figure(viz.plot_context_sensitivity(channel_scores, ranges, kept,
+                                                             nominal_coverage=nominal_coverage),
+                                fdir, SENSITIVITY_FIGURE, formats=formats)
+    animals = channel_scores["implant"].map(rat_of)
+    if animals.nunique() > 1:
+        for animal in dict.fromkeys(animals):
+            fig = viz.plot_context_sensitivity(channel_scores[animals == animal], ranges, kept,
+                                               nominal_coverage=nominal_coverage)
+            written += style.save_figure(fig, fdir, f"{SENSITIVITY_FIGURE}_{animal}", formats=formats)
+    return written
 
 
 def replot(
@@ -276,12 +367,14 @@ def replot(
     implants = list(dict.fromkeys(t["obs"]["implant"]))
     trials, xy = load_trials(cfg, implants, data_root=data_root, sessions=sessions)
     ranges = viz.response_ranges(trials)
-    if cfg.get("context_sampling") is not None:                       # context-size sensitivity: its own figure only
-        fig = viz.plot_context_sensitivity(t["channel_scores"], ranges,
-                                           nominal_coverage=float(cfg["scores"]["pit_coverage"]))
-        return style.save_figure(fig, os.path.join(run_dir, "figures"), SENSITIVITY_FIGURE, formats=tuple(formats))
-    half = int(cfg["gt_window_sweeps"])
-    check_consistency(trials, t["obs"], t["origins"], {i: x.shape[0] for i, x in xy.items()}, half, rtol=check_rtol)
+    if cfg.get("context_sampling") is not None:                       # context-size sensitivity: its own figures only
+        block = cfg["context_sampling"]
+        kept = context_kept_per_window(trials, xy, block["n_per_window"], int(block["n_draws"]), int(cfg["seed"]))
+        return _sensitivity_figures(t["channel_scores"], ranges, kept, float(cfg["scores"]["pit_coverage"]),
+                                    os.path.join(run_dir, "figures"), tuple(formats))
+    half, window = int(cfg["gt_window_stimulations"]), int(cfg["window"])
+    check_consistency(trials, t["obs"], t["origins"], {i: x.shape[0] for i, x in xy.items()}, half, window,
+                      rtol=check_rtol)
     fdir, idir = os.path.join(run_dir, "figures"), os.path.join(run_dir, "figures", ILLUSTRATION_DIR)
     fmts = tuple(formats)
     nominal = float(cfg["scores"]["pit_coverage"])
@@ -289,15 +382,18 @@ def replot(
 
     figures = {"forecast_scores": lambda: viz.plot_forecast_scores(t["channel_scores"], nominal_coverage=nominal),
                "crps_over_session": lambda: viz.plot_crps_over_session(t["origins"], ranges),
+               "forecast_ranks": lambda: plot_forecast_ranks(t["channel_scores"], nominal_coverage=nominal),
                "pit_histograms": lambda: viz.plot_pit_histograms(t["pit_hist"]),
                "cumulative_regret": lambda: viz.plot_cumulative_regret(t["origins"])}
     for name, make in figures.items():
         written += style.save_figure(make(), fdir, name, formats=fmts)
 
-    channels = build_channel_forecasts(trials, xy, t, half, nominal)
+    channels = build_channel_forecasts(trials, xy, t, half, nominal, window)
     for cf in channels:
-        fig = viz.plot_channel_illustration(cf, models=illustration_models, map_origins=map_origins)
-        written += style.save_figure(fig, idir, illustration_file(cf.implant, cf.muscle), formats=fmts)
+        for x_axis, sub in style.DRIFT_ILLUSTRATION_X_AXES.items():
+            fig = viz.plot_channel_illustration(cf, models=illustration_models, map_origins=map_origins, x_axis=x_axis)
+            written += style.save_figure(fig, os.path.join(idir, sub), illustration_file(cf.implant, cf.muscle),
+                                         formats=fmts)
 
     named = next((c for c in cfg["contrasts"] if c["role"] == "named"), None)
     a, b = (named["a"], named["b"]) if named else style.DRIFT_NAMED_CONTRAST
@@ -305,8 +401,9 @@ def replot(
     cand = candidates_table(trials, t["channel_scores"], t["origins"], a=a, b=b, gp_models=gp_models,
                             n_top=candidate_n_top, quarter_fraction=candidate_block_fraction,
                             held_implants=HELD_IMPLANTS if held_implants is None else held_implants)
-    cand["file"] = [f"{ILLUSTRATION_DIR}/{illustration_file(i, m)}.{fmts[0]}"
-                    for i, m in zip(cand["implant"], cand["muscle"])]
+    for sub in style.DRIFT_ILLUSTRATION_X_AXES.values():
+        cand[f"file_{sub}"] = [f"{ILLUSTRATION_DIR}/{sub}/{illustration_file(i, m)}.{fmts[0]}"
+                               for i, m in zip(cand["implant"], cand["muscle"])]
     os.makedirs(idir, exist_ok=True)
     path = os.path.join(idir, CANDIDATES_FILE)
     cand.to_csv(path, index=False)
@@ -347,10 +444,11 @@ def build_drift_tracking(config_path: str, *, out_dir: str | None = None,
     if not ((t["obs"]["implant"] == implant) & (t["obs"]["muscle"] == muscle)).any():
         raise ValueError(f"{config_path}: the forecast run has no channel {implant}/{muscle}")
     trials, xy = load_trials(run_cfg, [implant], data_root=cfg["data_root"], sessions=sessions)
-    half, nominal = int(run_cfg["gt_window_sweeps"]), float(run_cfg["scores"]["pit_coverage"])
+    half, nominal = int(run_cfg["gt_window_stimulations"]), float(run_cfg["scores"]["pit_coverage"])
     one = {name: (df[(df["implant"] == implant) & (df["muscle"] == muscle)] if "muscle" in df else df)
            for name, df in t.items()}
-    example = next(cf for cf in build_channel_forecasts(trials, xy, one, half, nominal) if cf.muscle == muscle)
+    example = next(cf for cf in build_channel_forecasts(trials, xy, one, half, nominal, int(run_cfg["window"]))
+                   if cf.muscle == muscle)
     fig = plot_drift_tracking(per_sweep, example, t["channel_scores"], nominal_coverage=nominal,
                               sweep_mean_implants=cfg["sweep_mean_implants"], example_models=list(cfg["example_models"]),
                               example_n_top=int(cfg["example_n_top"]), score_models=list(cfg["score_models"]),

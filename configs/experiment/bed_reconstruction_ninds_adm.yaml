@@ -70,6 +70,12 @@ figures:
   formats: [svg]
   readout: rmse_norm_all                 # primary: every site, queried ones included (user, 2026-11-26)
   curves_exclude: [observed_mean]         # left out of the error-curve figure (user, 2026-11-27); kept in the tables
+  fit_summary:                           # extra figures (user, 2026-11-29)
+    design_view: deployment              # curves / reach / calibration: each model on its own design + random
+    target_error: 0.10                   # queries to reach all-site nRMSE <= 10 % of the target range
+    paired_model: tabpfn_v2_5            # per-task AUC difference: this model minus each of
+    paired_against: [gp_mll, boltzmann]
+    calibration_readout: sigma_spearman_all   # SD vs |error| rank agreement (no coverage readout recorded)
   illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
     designs: [random, max_variance]      # design names or name:model labels; [] = none
     reps: [0]

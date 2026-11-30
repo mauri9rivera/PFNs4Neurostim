@@ -39,10 +39,12 @@ def files(root: str) -> list[str]:
 def test_replot_writes_every_figure_one_illustration_per_channel_and_only_svg(run_dir: str) -> None:
     written = ff.replot(run_dir, sessions=sessions())
     rel = files(os.path.join(run_dir, "figures"))
-    top = {"cumulative_regret.svg", "crps_over_session.svg", "forecast_scores.svg", "pit_histograms.svg"}
-    assert "contrasts.svg" not in rel                                          # removed 2026-11-27
+    top = {"cumulative_regret.svg", "crps_over_session.svg", "forecast_scores.svg", "forecast_ranks.svg",
+           "pit_histograms.svg"}
+    assert "contrasts.svg" not in rel and "crps_by_steps_ahead.svg" not in rel     # removed 2026-11-27 / 11-30
     ill = [f for f in rel if f.startswith("forecast_illustration/") and f.endswith(".svg")]
-    assert top <= set(rel) and len(ill) == N_CHANNELS
+    assert top <= set(rel) and len(ill) == 2 * N_CHANNELS                       # time_sweep/ + stimulation_sweep/
+    assert {f.split("/")[1] for f in ill} == {"time_sweep", "stimulation_sweep"}
     assert "forecast_illustration/candidates.csv" in rel
     assert {os.path.splitext(f)[1] for f in rel} == {".svg", ".csv"}                   # never a PNG or a PDF
     assert len(written) == len(rel) and all(os.path.getsize(p) > 0 for p in written)
@@ -54,8 +56,9 @@ def test_candidates_table_has_one_row_per_channel_and_points_to_the_figures(run_
     c = pd.read_csv(os.path.join(run_dir, "figures", "forecast_illustration", ff.CANDIDATES_FILE))
     assert len(c) == N_CHANNELS and set(zip(c["implant"], c["muscle"])) == {("synthA", "m0"), ("synthA", "m1"),
                                                                            ("synthB", "m0"), ("synthB", "m1"), ("synthB", "m2")}
-    assert all(os.path.isfile(os.path.join(run_dir, "figures", f)) for f in c["file"])
-    # the fake responses rise linearly with the sweep, so every channel drifts upward and the ranks are 1..n
+    for sub in ("time_sweep", "stimulation_sweep"):
+        assert all(os.path.isfile(os.path.join(run_dir, "figures", f)) for f in c[f"file_{sub}"])
+    # the fake responses rise linearly with time, so every channel drifts upward and the ranks are 1..n
     assert (c["rho_top"] > 0.9).all() and (c["fold_last_first"] > 1.0).all()
     assert list(c["rank_overall"]) == list(range(1, N_CHANNELS + 1))
 
@@ -70,8 +73,8 @@ def test_replot_does_not_change_the_run_tables(run_dir: str) -> None:
 def test_channel_forecasts_reproduce_the_tables(run_dir: str) -> None:
     cfg, t = ff.load_run(run_dir)
     trials, xy = ff.load_trials(cfg, ["synthA", "synthB"], sessions=sessions())
-    channels = ff.build_channel_forecasts(trials, xy, t, int(cfg["gt_window_sweeps"]),
-                                          float(cfg["scores"]["pit_coverage"]))
+    channels = ff.build_channel_forecasts(trials, xy, t, int(cfg["gt_window_stimulations"]),
+                                          float(cfg["scores"]["pit_coverage"]), int(cfg["window"]))
     assert [(c.implant, c.muscle) for c in channels][:2] == [("synthA", "m0"), ("synthA", "m1")] and len(channels) == N_CHANNELS
     cf = channels[0]
     obs = t["obs"]
@@ -81,15 +84,15 @@ def test_channel_forecasts_reproduce_the_tables(run_dir: str) -> None:
     assert cf.lo["gp_static"][k, int(row["electrode"])] == pytest.approx(row["q_lo"])
     assert cf.hi["gp_static"][k, int(row["electrode"])] == pytest.approx(row["q_hi"])
     assert cf.coverage == pytest.approx(0.8)
-    assert cf.measured[int(row["sweep"]), int(row["electrode"])] == pytest.approx(row["y"])
-    assert not np.isnan(cf.mean["gp_static"]).any()                                    # synthetic sweeps are complete
+    assert cf.measured[int(row["window"]), int(row["electrode"])] == pytest.approx(row["y"])
+    assert not np.isnan(cf.mean["gp_static"]).any()                                    # synthetic windows are complete
     o = t["origins"]
     po = o[(o["implant"] == "synthA") & (o["muscle"] == "m0") & (o["model"] == "gp_static")].set_index("origin")
     np.testing.assert_array_equal(cf.pick["gp_static"], po.loc[cf.origins, "pick"].to_numpy())
     np.testing.assert_allclose(cf.regret["gp_static"], po.loc[cf.origins, "regret_rel"].to_numpy())
     np.testing.assert_array_equal(cf.xy, GRID.astype(int))
-    # the data seen at an origin is the per-electrode mean of sweeps <= origin, from the sweeps the tables do not hold
-    tr = trials[(trials["implant"] == "synthA") & (trials["muscle"] == "m0") & (trials["sweep"] <= cf.origins[0])]
+    # the data seen at an origin is the per-electrode mean of windows <= origin, from windows the tables do not hold
+    tr = trials[(trials["implant"] == "synthA") & (trials["muscle"] == "m0") & (trials["window"] <= cf.origins[0])]
     np.testing.assert_allclose(cf.seen[0], tr.groupby("electrode")["y"].mean().reindex(range(GRID.shape[0])).to_numpy())
 
 
@@ -108,7 +111,7 @@ def test_replot_fails_fast_on_a_ground_truth_that_does_not_reproduce_the_regret(
     shutil.copytree(run_dir, copy_dir)
     cfg_path = copy_dir / "config.yaml"
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    cfg["gt_window_sweeps"] = int(cfg["gt_window_sweeps"]) + 2          # a different window than the run scored with
+    cfg["gt_window_stimulations"] = int(cfg["gt_window_stimulations"]) + 12   # a different window than the run scored
     cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     with pytest.raises(RuntimeError, match="regret recomputed"):
         ff.replot(str(copy_dir), sessions=sessions())

@@ -8,16 +8,19 @@ licence: in-house
 human_data: false
 stages:
   primary:
-    paths: ["README 7x7x7x10_raw.txt"]
+    paths: ["README 7x7x7x10_raw.txt", "5D_7x7x7_OutliersRemoved.mat"]
 notes: >-
-  Expected the week of 2026-11-30; placed by hand under the data root. Open questions (BED memo section 4.1): animal
-  identity, validity flags, response window, metric, EMG mapping.
+  Received 2026-11-30 and placed by hand under 5d_waveform/rCer1.5/ (rCer1.5, electrode 24 at (8, 4), 10 repetitions,
+  4 EMGs, lab validity flags valid_own / flag_valid_emg). The file follows the 5d_rat step 4 layout, not the folder
+  README. Still open (BED memo section 4.1): the response window (onset to train end + 100 ms, or 40 ms after
+  offset) and the metric (index 0 read as peak EMG). EMG mapping = rCer1.5 order, confirmed by the collaborator
+  2026-11-30.
 axes:
-  - {name: pulse_width, kind: metric, unit: us, levels: 7, values: "7 levels", provenance: readme}
-  - {name: frequency, kind: metric, unit: Hz, levels: 7, values: "7 levels", provenance: readme}
-  - {name: train_duration, kind: metric, unit: ms, levels: 7, values: "7 levels", provenance: readme}
+  - {name: pulse_width, kind: metric, unit: us, levels: 7, values: "50, 100, 150, 200, 300, 400, 500", provenance: file}
+  - {name: frequency, kind: metric, unit: Hz, levels: 7, values: "25, 50, 100, 200, 300, 400, 500", provenance: file}
+  - {name: train_duration, kind: metric, unit: ms, levels: 7, values: "20, 40, 80, 100, 150, 200, 250", provenance: file}
 extraction:
   access: "Local file from the lab"
   format: "MATLAB .mat, same lab pipeline as 5d_rat"
   effort: low
-  notes: "Open questions: animal identity, validity flags, response window, metric, EMG mapping (BED memo section 4.1)."
+  notes: "Open questions: response window, metric (BED memo section 4.1). Subject, validity flags and EMG mapping settled 2026-11-30."

@@ -6,6 +6,7 @@ The end-to-end replot of a (fake-model) run is in ``tests/experiments/test_drift
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import matplotlib
@@ -42,8 +43,14 @@ def make_cf(implant: str = "rat3_C5_200uA", muscle: str = "Left Biceps", models:
     regret = {m: np.linspace(0.0, 0.3, ORIGINS.size) for m in models}
     log_score = {m: np.full(ORIGINS.size, -1.0 - i) for i, m in enumerate(models)}
     seen = np.stack([base[: k + 1].mean(axis=0) for k in ORIGINS])               # [K, E]
+    # one hit per electrode per window, electrode e at stimulation s * N_E + e (window = N_E)
+    s_idx, e_idx = np.nonzero(np.isfinite(measured))
+    hits = pd.DataFrame({"j": s_idx * N_E + e_idx, "electrode": e_idx, "y": measured[s_idx, e_idx]})
+    targets = pd.DataFrame([dict(model=m, origin=int(k), j=int((k + 1) * N_E + e), electrode=e, mean=mean[m][ki, e],
+                                 q_lo=lo[m][ki, e], q_hi=hi[m][ki, e])
+                            for m in models for ki, k in enumerate(ORIGINS) for e in range(N_E)])
     return viz.ChannelForecast(implant, muscle, GRID, sweeps, measured, gt, ORIGINS, mean, lo, hi, pick, regret,
-                               log_score, seen, 1, 0.8)
+                               log_score, seen, 1, 0.8, N_E, hits=hits, targets=targets)
 
 
 def make_tables(implants: tuple[str, ...] = ("imp_a", "imp_b"), muscles: tuple[str, ...] = ("m0", "m1", "m2"),
@@ -98,9 +105,10 @@ class TestIllustration:
     def test_renders_one_svg_with_the_package_layout(self, tmp_path: Path) -> None:
         fig = viz.plot_channel_illustration(make_cf())
         titles = [ax.get_title() for ax in fig.axes if ax.get_title()]
-        assert titles[:4] == ["best electrode (#5)", "2nd best (#4)", "3rd best (#3)", "mean of the 3 best"]
-        # 4 top panels, 2 rows x (measured, ground truth, 3 models, data seen) maps, a colorbar and the footer
-        assert len(fig.axes) == 4 + 2 * (2 + 3 + 1) + 1 + 1
+        assert titles[:3] == ["best electrode (#5)", "2nd best (#4)", "3rd best (#3)"]
+        # 3 top panels, 2 rows x (measured, ground truth, 3 models, data seen) maps, a colorbar and the footer
+        assert len(fig.axes) == 3 + 2 * (2 + 3 + 1) + 1 + 1
+        assert fig.axes[0].get_xlabel() == style.axis_label("stimulation")
         text = " ".join(t.get_text() for ax in fig.axes for t in ax.texts)
         assert "not causal" in text and "central 80 % interval" in text and "quantiles of its bar distribution" in text
         save(fig, tmp_path, "ill")
@@ -111,20 +119,20 @@ class TestIllustration:
         for m in style.DRIFT_ILLUSTRATION_MODELS:
             assert any(style.model_label(m) in lab for lab in labels), m
         assert not any("80 % interval" in lab and "band" in lab for lab in labels)   # an SD band, never an "interval"
-        line_colors = {ln.get_color() for ax in fig.axes[:4] for ln in ax.lines}
+        line_colors = {ln.get_color() for ax in fig.axes[:3] for ln in ax.lines}
         assert {style.model_color(m) for m in style.DRIFT_ILLUSTRATION_MODELS} <= line_colors
 
     def test_only_present_models_are_drawn(self) -> None:
         cf = make_cf(models=("gp_static", "gp_drift"))
         fig = viz.plot_channel_illustration(cf)
-        assert len(fig.axes) == 4 + 2 * (2 + 2 + 1) + 1 + 1
+        assert len(fig.axes) == 3 + 2 * (2 + 2 + 1) + 1 + 1
         with pytest.raises(ValueError, match="none of"):
             viz.plot_channel_illustration(cf, models=("tabpfn_v2_5_t",))
 
     def test_map_origins_and_n_top(self) -> None:
         cf = make_cf()
         fig = viz.plot_channel_illustration(cf, map_origins=[3], n_top=2)
-        assert [ax.get_title() for ax in fig.axes[:3]] == ["best electrode (#5)", "2nd best (#4)", "mean of the 2 best"]
+        assert [ax.get_title() for ax in fig.axes[:2]] == ["best electrode (#5)", "2nd best (#4)"]
         with pytest.raises(ValueError, match="not in the channel"):
             viz.plot_channel_illustration(cf, map_origins=[99])
         with pytest.raises(ValueError, match="n_top"):
@@ -141,15 +149,41 @@ class TestIllustration:
         ring = maps[0].collections[2].get_offsets()[0]
         np.testing.assert_allclose(ring, GRID[int(cf.pick["tabpfn_v2_5_t"][-1])])
 
-    def test_off_axis_measurements_are_drawn_as_triangles(self) -> None:
-        fig = viz.plot_channel_illustration(make_cf())
-        markers = {ln.get_marker() for ax in fig.axes[:4] for ln in ax.lines}
-        assert style.DRIFT_OFFSCALE_MARKERS[1] in markers
+    def test_top_row_draws_every_hit_at_its_stimulation_and_every_forecast_at_its_target(self) -> None:
+        """Each hit of the best electrode is a dot at its own stimulation index (the out-of-range one included), and
+        each model's line passes through its targets of that electrode; nothing is drawn where nothing was delivered."""
+        cf = make_cf(models=("gp_static",))
+        fig = viz.plot_channel_illustration(cf, models=["gp_static"], unit_scale=False)
+        ax, best = fig.axes[0], N_E - 1
+        dots = [ln for ln in ax.lines if ln.get_marker() == "o" and ln.get_linestyle() == "None"][0]
+        h = cf.hits[cf.hits["electrode"] == best].sort_values("j")
+        np.testing.assert_array_equal(dots.get_xdata(), h["j"])
+        np.testing.assert_allclose(dots.get_ydata(), h["y"])
+        assert ax.get_ylim()[1] >= h["y"].max()                                    # the outlier hit is inside the axis
+        line = [ln for ln in ax.lines if ln.get_color() == style.model_color("gp_static")][0]
+        t = cf.targets[(cf.targets["electrode"] == best)].sort_values("j")
+        np.testing.assert_array_equal(line.get_xdata(), t["j"])
+        np.testing.assert_allclose(line.get_ydata(), t["mean"])
+        origin_lines = [ln for ln in ax.lines if ln.get_xdata()[0] == ln.get_xdata()[-1]]
+        assert sorted(ln.get_xdata()[0] for ln in origin_lines) == [(k + 1) * N_E for k in ORIGINS]
+
+    def test_window_axis_keeps_the_mean_panel_and_off_axis_triangles(self) -> None:
+        fig = viz.plot_channel_illustration(make_cf(), x_axis="window")
+        assert [ax.get_title() for ax in fig.axes[:4]] == ["best electrode (#5)", "2nd best (#4)", "3rd best (#3)",
+                                                             "mean of the 3 best"]
+        assert fig.axes[0].get_xlabel() == style.axis_label("window")
+        assert style.DRIFT_OFFSCALE_MARKERS[1] in {ln.get_marker() for ax in fig.axes[:4] for ln in ax.lines}
+        with pytest.raises(ValueError, match="x_axis"):
+            viz.plot_channel_illustration(make_cf(), x_axis="sweep")
+
+    def test_channel_forecast_requires_the_hit_and_target_columns(self) -> None:
+        cf = make_cf()
+        with pytest.raises(ValueError, match="targets lacks columns"):
+            replace(cf, targets=cf.targets.drop(columns="q_lo"))
 
     def test_undefined_ground_truth_everywhere_raises(self) -> None:
         cf = make_cf()
-        bad = viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, np.full_like(cf.gt, np.nan),
-                                  cf.origins, cf.mean, cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+        bad = replace(cf, gt=np.full_like(cf.gt, np.nan))
         with pytest.raises(ValueError, match="undefined everywhere"):
             viz.plot_channel_illustration(bad)
 
@@ -175,33 +209,28 @@ class TestIllustration:
             np.testing.assert_allclose(u.hi[m] - u.lo[m], (cf.hi[m] - cf.lo[m]) / span)
             np.testing.assert_array_equal(u.pick[m], cf.pick[m])
             np.testing.assert_array_equal(u.log_score[m], cf.log_score[m])
-        flat = viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, np.full_like(cf.measured, 2.0), cf.gt,
-                                   cf.origins, cf.mean, cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+        flat = replace(cf, measured=np.full_like(cf.measured, 2.0))
         with pytest.raises(ValueError, match="no spread"):
             viz.unit_scaled(flat)
 
     def test_unordered_interval_and_bad_coverage_raise(self) -> None:
         cf = make_cf()
         with pytest.raises(ValueError, match="lo > hi"):
-            viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, cf.gt, cf.origins, cf.mean,
-                                cf.hi, cf.lo, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+            replace(cf, lo=cf.hi, hi=cf.lo)
         with pytest.raises(ValueError, match="coverage"):
-            viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, cf.gt, cf.origins, cf.mean,
-                                cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 1.0)
+            replace(cf, coverage=1.0)
 
     def test_channel_forecast_validates_shapes(self) -> None:
         cf = make_cf()
         with pytest.raises(ValueError, match="measured has shape"):
-            viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured[:-1], cf.gt, cf.origins, cf.mean,
-                                cf.lo, cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+            replace(cf, measured=cf.measured[:-1])
 
     def test_cells_without_a_forecast_are_grey_and_the_pick_ring_is_still_drawn(self, tmp_path: Path) -> None:
         """A partial target sweep leaves electrodes without a forecast: NaN cells, grey, and a pick that may sit on one."""
         cf = make_cf()
         mean = {m: v.copy() for m, v in cf.mean.items()}
         mean["gp_static"][-1, [0, int(cf.pick["gp_static"][-1])]] = np.nan          # last origin: the pick itself is NaN
-        cf = viz.ChannelForecast(cf.implant, cf.muscle, cf.xy, cf.sweeps, cf.measured, cf.gt, cf.origins, mean, cf.lo,
-                                 cf.hi, cf.pick, cf.regret, cf.log_score, cf.seen, 1, 0.8)
+        cf = replace(cf, mean=mean)
         fig = viz.plot_channel_illustration(cf, map_origins=[ORIGINS[-1]])
         maps = [ax for ax in fig.axes if len(ax.collections) == 3
                 and isinstance(ax.collections[0], matplotlib.collections.QuadMesh)]
@@ -230,7 +259,7 @@ class TestSummaries:
         save(fig, tmp_path, "scores")
 
     def test_response_ranges_match_the_display_scale(self) -> None:
-        trials = pd.DataFrame(dict(implant="i", muscle="m", sweep=[0, 0, 0, 1, 1], electrode=[0, 0, 1, 0, 1],
+        trials = pd.DataFrame(dict(implant="i", muscle="m", window=[0, 0, 0, 1, 1], electrode=[0, 0, 1, 0, 1],
                                    y=[1.0, 3.0, 5.0, 4.0, 10.0]))
         r = viz.response_ranges(trials)
         # (sweep, electrode) means: 2, 5, 4, 10 -> span 8
@@ -312,7 +341,7 @@ def make_trials(implants: tuple[str, ...] = ("imp_a", "imp_b"), muscles: tuple[s
                 for e in range(N_E):
                     # m0 rises monotonically, m1 falls, m2 is flat: |rho| = 1, 1, undefined
                     y = (1.0 + 0.3 * s) * (e + 1) if mi == 0 else (3.0 - 0.2 * s) * (e + 1) if mi == 1 else float(e + 1)
-                    rows.append(dict(implant=implant, muscle=muscle, sweep=s, electrode=e, y=y))
+                    rows.append(dict(implant=implant, muscle=muscle, window=s, electrode=e, y=y))
     return pd.DataFrame(rows)
 
 
@@ -381,14 +410,14 @@ class TestCandidates:
 
 # ------------------------------------------------------------------------------------------- style identities
 class TestDriftModelStyle:
-    EXPECTED = {"tabpfn_v2_5_t": "TabPFN-2.5 + t", "tabpfn_v2_5": "TabPFN-2.5", "recency": "Recency", "gp_static": "GP static",
+    EXPECTED = {"tabpfn_v2_5_t": "TabPFN-2.5 + t", "tabpfn_v2_5": "TabPFN-2.5", "tabpfn_recency": "TabPFN-recency", "gp_static": "GP static",
                 "gp_drift": "GP drift", "gp_forget": "GP forget", "persistence": "Persistence"}
 
     def test_labels_families_and_order(self) -> None:
         for key, label in self.EXPECTED.items():
             assert style.model_label(key) == label
         fam = {k: style.model_style(k).family for k in self.EXPECTED}
-        assert fam == {"tabpfn_v2_5_t": "pfn", "tabpfn_v2_5": "pfn", "recency": "pfn", "gp_static": "gp", "gp_drift": "gp",
+        assert fam == {"tabpfn_v2_5_t": "pfn", "tabpfn_v2_5": "pfn", "tabpfn_recency": "pfn", "gp_static": "gp", "gp_drift": "gp",
                        "gp_forget": "gp", "persistence": "baseline"}
         assert set(style.DRIFT_MODEL_ORDER) == set(self.EXPECTED)
         assert style.model_color("persistence") == style.NEUTRAL_GREY

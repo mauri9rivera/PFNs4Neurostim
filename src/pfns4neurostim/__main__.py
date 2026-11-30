@@ -129,6 +129,20 @@ def _bed_reconstruction(argv: list[str]) -> int:
     return runner(argv)
 
 
+def _bed_sizing(argv: list[str]) -> int:
+    """Dispatch to the GPU sizing of the BED fantasy criteria on a reconstruction config's tasks (task plan Step 11).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .experiments.bed_sizing import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
 #: Registered experiment runners, keyed by CLI name.
 EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "bo_benchmark": _bo_benchmark,
@@ -139,6 +153,7 @@ EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "drift_diagnostics": _drift_diagnostics,
     "drift_forecast": _drift_forecast,
     "bed_reconstruction": _bed_reconstruction,
+    "bed_sizing": _bed_sizing,
 }
 
 

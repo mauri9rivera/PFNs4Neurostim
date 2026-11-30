@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 import textwrap
 from typing import Mapping, Sequence
 
@@ -20,8 +21,9 @@ import pandas as pd
 from . import style
 
 __all__ = [
-    "plot_agreement", "plot_coverage", "plot_interactions", "plot_marginal_curves", "plot_mean_sd", "plot_order",
-    "plot_interaction_rows", "plot_reliability", "plot_surfaces", "plot_task_curves",
+    "plot_agreement", "plot_coverage", "plot_cross_session", "plot_interactions", "plot_marginal_curves", "plot_mean_sd", "plot_order",
+    "plot_interaction_rows", "plot_interaction_slices", "plot_pulse_count", "plot_reliability", "plot_surfaces",
+    "plot_task_curves",
 ]
 
 
@@ -399,6 +401,188 @@ def plot_interaction_rows(site: pd.DataFrame, axis_names: Sequence[str], row_axi
                 axis=axis_labels.get(row_axis, row_axis), level=level, subject=subject),
                 loc="left", fontsize=style.FONT_SIZES["tick"])
     fig.suptitle(f"{style.BED_VIEW_TITLES['D5']}: {condition} | {channel}")
+    return fig
+
+
+def plot_interaction_slices(site: pd.DataFrame, axis_names: Sequence[str], x_axis: str, subject: str,
+                            condition: str, channel: str, axis_labels: Mapping[str, str],
+                            response_label: str) -> mpl.figure.Figure | None:
+    """D10: response vs ``x_axis`` at every level of the third axis, one line per level of the series axis.
+
+    D5 averages each axis pair over the remaining axis; here nothing is averaged. With three metric axes, the figure
+    has two rows (each of the other two axes in turn as the series, named by the row's legend; the last one as the
+    panels, named by each panel's title) and one column per level of the conditioning axis. Every point is one site: mean +/- SEM over its valid repetitions. One shared y
+    range per figure, so the panels compare directly.
+
+    Args:
+        site: ``site_stats`` table (axis columns, ``n``, ``mean``, ``sd``).
+        axis_names: The metric axes (exactly three).
+        x_axis: Axis on the x axis.
+        subject: Subject.
+        condition: Condition.
+        channel: Channel (one task per channel).
+        axis_labels: Axis name -> label.
+        response_label: Response label with unit.
+
+    Returns:
+        The figure, or ``None`` when the table does not have exactly three metric axes or the channel has no site.
+
+    Raises:
+        ValueError: If ``x_axis`` is not a metric axis.
+    """
+    if x_axis not in axis_names:
+        raise ValueError(f"x_axis {x_axis!r} is not one of {list(axis_names)}.")
+    d = site[(site["subject"] == subject) & (site["condition"] == condition) & (site["channel"] == channel)]
+    if len(axis_names) != 3 or d.empty:
+        return None
+    others = [a for a in axis_names if a != x_axis]
+    rows = [(others[0], others[1]), (others[1], others[0])]            # (series axis, conditioning axis)
+    n_cols = max(d[c].nunique() for _, c in rows)
+    fig, axes = style.figure("wide", nrows=len(rows), ncols=n_cols, panel_aspect=style.BED_SLICE_PANEL_ASPECT,
+                             squeeze=False, sharey=True, layout=style.LAYOUT_ENGINE)
+    sem = d["sd"] / np.sqrt(d["n"])                                     # NaN for a single-trial site: no bar
+    d = d.assign(sem=sem)
+    for i, (s_axis, c_axis) in enumerate(rows):
+        s_levels = sorted(d[s_axis].unique())
+        colors = _level_colors(len(s_levels))
+        c_levels = sorted(d[c_axis].unique())
+        for j in range(n_cols):
+            ax = axes[i][j]
+            if j >= len(c_levels):
+                ax.set_visible(False)
+                continue
+            panel = d[d[c_axis] == c_levels[j]]
+            for color, lv in zip(colors, s_levels):
+                line = panel[panel[s_axis] == lv].sort_values(x_axis)
+                ax.errorbar(line[x_axis], line["mean"], yerr=line["sem"], color=color, marker="o",
+                            markersize=style.MARKER_SIZE, linewidth=style.LINE_WIDTH, elinewidth=style.LINE_WIDTH,
+                            label=f"{lv:g}")
+            label = axis_labels.get(c_axis, c_axis)
+            unit = re.search(r"\(([^)]*)\)\s*$", label)
+            value = f"{c_levels[j]:g} {unit.group(1)}" if unit else f"{c_levels[j]:g}"
+            name = re.sub(r"\s*\([^)]*\)\s*$", "", label)
+            # The first panel of a row names the conditioning axis; the others carry only the level and its unit.
+            ax.set_title(style.BED_SLICE_FIRST_TITLE.format(cond=name, value=value) if j == 0 else value,
+                         fontsize=style.FONT_SIZES["tick"])
+            ax.set_xlabel(axis_labels.get(x_axis, x_axis))
+        axes[i][0].set_ylabel(response_label)
+        last = axes[i][len(c_levels) - 1]
+        last.legend(title=axis_labels.get(s_axis, s_axis), fontsize=style.FONT_SIZES["legend"],
+                    title_fontsize=style.FONT_SIZES["legend"], loc="upper left", bbox_to_anchor=(1.0, 1.0),
+                    frameon=False)
+    fig.suptitle(f"{style.BED_VIEW_TITLES['D10']}: {channel} | {condition}\n{response_label}, "
+                 f"{style.BED_SLICE_ERROR_NOTE}")
+    return fig
+
+
+def plot_pulse_count(site: pd.DataFrame, counts: np.ndarray, series_axis: str, axis_labels: Mapping[str, str],
+                     response_label: str) -> mpl.figure.Figure | None:
+    """D11: site mean response against the number of pulses in the train, one panel per channel.
+
+    Frequency and train duration enter only through the pulse count here; points of one colour (``series_axis``) that
+    share a count but differ in frequency and duration show how far the count alone explains the response. Log x.
+
+    Args:
+        site: ``site_stats`` table.
+        counts: Pulse count of each ``site`` row, shape [len(site)].
+        series_axis: Axis whose level colours the points (pulse width).
+        axis_labels: Axis name -> label.
+        response_label: Response label with unit.
+
+    Returns:
+        The figure, or ``None`` for an empty table.
+
+    Raises:
+        ValueError: If ``counts`` does not match ``site`` row for row.
+    """
+    if len(counts) != len(site):
+        raise ValueError(f"{len(counts)} pulse counts for {len(site)} sites.")
+    if site.empty:
+        return None
+    d = site.assign(count=np.asarray(counts, dtype=np.float64))
+    channels = _channels(d)
+    levels = sorted(d[series_axis].unique())
+    colors = dict(zip(levels, _level_colors(len(levels))))
+    ncols = min(len(channels), style.BED_PULSE_COUNT_MAX_COLUMNS)
+    nrows = math.ceil(len(channels) / ncols)
+    fig, axes = style.figure("double", nrows=nrows, ncols=ncols, panel_aspect=style.BED_PULSE_COUNT_PANEL_ASPECT,
+                             squeeze=False,
+                             layout=style.LAYOUT_ENGINE)
+    flat = _flat(axes)
+    for ax, ch in zip(flat, channels):
+        part = d[d["channel"] == ch]
+        for lv in levels:
+            p = part[part[series_axis] == lv]
+            ax.scatter(p["count"], p["mean"], color=colors[lv], s=style.MARKER_SIZE ** 2,
+                       alpha=style.BED_PULSE_COUNT_ALPHA, label=f"{lv:g}", linewidths=0)
+        ax.set_xscale("log")
+        ax.set_title(ch, fontsize=style.FONT_SIZES["tick"])
+        ax.set_xlabel(style.BED_PULSE_COUNT_LABEL)
+        ax.set_ylabel(response_label)
+    for ax in flat[len(channels):]:
+        ax.set_visible(False)
+    flat[0].legend(title=axis_labels.get(series_axis, series_axis), fontsize=style.FONT_SIZES["legend"],
+                   title_fontsize=style.FONT_SIZES["legend"], frameon=False)
+    fig.suptitle(f"{style.BED_VIEW_TITLES['D11']}\n"
+                 f"{style.BED_PULSE_COUNT_SUBTITLE.format(series=axis_labels.get(series_axis, series_axis))}")
+    return fig
+
+
+def plot_cross_session(agree: pd.DataFrame, sites: pd.DataFrame, ref_name: str, unit: str,
+                       ref_unit: str) -> mpl.figure.Figure | None:
+    """D12: how two recordings of the same sites agree, channel by channel.
+
+    Left: Spearman correlation of site means for every (this channel, reference channel) pair; each row's best cell is
+    outlined, so a channel mapping that holds puts the outlines on the same-named cells. Right: the site means of the
+    same-named channel pairs against each other (log-log; the scales may differ between recordings).
+
+    Args:
+        agree: ``cross_session_agreement`` table.
+        sites: ``cross_session_sites`` table.
+        ref_name: Name of the reference recording (subtitle).
+        unit: Response unit of this recording.
+        ref_unit: Response unit of the reference.
+
+    Returns:
+        The figure, or ``None`` for an empty table.
+    """
+    if agree.empty:
+        return None
+    rows = sorted(agree["channel"].unique())
+    cols = sorted(agree["ref_channel"].unique())
+    M = np.full((len(rows), len(cols)), np.nan)                                     # [Ca, Cb]
+    best = np.zeros(M.shape, dtype=bool)                                            # [Ca, Cb]
+    for ch, rc, r, b in zip(agree["channel"], agree["ref_channel"], agree["spearman"], agree["best_for_channel"]):
+        M[rows.index(ch), cols.index(rc)] = r
+        best[rows.index(ch), cols.index(rc)] = str(b) == "True"
+    fig, (ax0, ax1) = style.figure("double", ncols=2, panel_aspect=1.0, layout=style.LAYOUT_ENGINE)
+    im = ax0.imshow(M, cmap=style.DIVERGING_CMAP, vmin=-1, vmax=1)
+    for i, j in itertools.product(range(len(rows)), range(len(cols))):
+        if np.isfinite(M[i, j]):
+            ax0.text(j, i, f"{M[i, j]:.2f}", ha="center", va="center", fontsize=style.FONT_SIZES["tick"])
+        if best[i, j]:
+            ax0.add_patch(mpl.patches.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False, edgecolor=style.OUTLINE_COLOR,
+                                                linewidth=style.BED_CROSS_BEST_WIDTH))
+    ax0.set_xticks(np.arange(len(cols)), cols, rotation=45, ha="right")
+    ax0.set_yticks(np.arange(len(rows)), rows)
+    ax0.set_xlabel(style.BED_CROSS_COLUMNS)
+    ax0.set_ylabel(style.BED_CROSS_ROWS)
+    fig.colorbar(im, ax=ax0, label=style.axis_label("channel_spearman"))
+    same = [c for c in rows if c in cols]
+    for color, ch in zip(_level_colors(len(same)), same):
+        p = sites[(sites["channel"] == ch) & (sites["ref_channel"] == ch)]
+        ax1.scatter(p["ref_mean"], p["mean"], color=color, s=style.MARKER_SIZE ** 2, linewidths=0, label=ch)
+    ax1.set_xscale("log")
+    ax1.set_yscale("log")
+    ax1.set_xlabel(style.BED_CROSS_SCATTER_X.format(unit=ref_unit))
+    ax1.set_ylabel(style.BED_CROSS_SCATTER_Y.format(unit=unit))
+    ax1.set_title(style.BED_CROSS_SCATTER_TITLE, fontsize=style.FONT_SIZES["tick"])
+    # Upper left: a positive relation leaves that corner empty.
+    ax1.legend(fontsize=style.FONT_SIZES["legend"], frameon=False, loc="upper left",
+               markerscale=style.BED_CROSS_LEGEND_MARKER_SCALE)
+    style.panel_letters([ax0, ax1])
+    n = int(agree["n_sites"].max())
+    fig.suptitle(style.BED_VIEW_TITLES["D12"] + "\n" + style.BED_CROSS_SUBTITLE.format(n=n, ref=ref_name))
     return fig
 
 

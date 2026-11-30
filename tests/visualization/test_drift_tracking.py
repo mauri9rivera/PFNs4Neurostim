@@ -60,14 +60,16 @@ def test_drift_tracking_figure_renders(tmp_path: Path) -> None:
                                  sweep_mean_implants=["imp_b"], example_models=("tabpfn_v2_5_t", "gp_static"),
                                  example_n_top=2, score_models=("tabpfn_v2_5_t", "gp_static", "gp_drift"),
                                  provisional_implants=("imp_b",))
-    assert len(fig.axes) == 3
-    ax_a, ax_b, ax_c = fig.axes
+    assert len(fig.axes) == 4                                                    # (c): one panel per top electrode
+    ax_a, ax_b, ax_c, ax_c2 = fig.axes
+    assert ax_c.get_xlabel() == style.axis_label("stimulation") and ax_c2.get_title().endswith("2nd best (#4)")
     texts = [tx.get_text() for ax in fig.axes for tx in ax.texts]
     assert {"(a)", "(b)", "(c)"} <= set(texts) and "(d)" not in texts
     assert style.DRIFT_PROVISIONAL_MARK in ax_a.get_title()                     # imp_b, the only (a) implant
     # (a) and (b) share the top row; (c) sits below both
     pa, pb, pc = (ax.get_position() for ax in (ax_a, ax_b, ax_c))
     assert abs(pa.y0 - pb.y0) < 0.05 and pc.y1 < min(pa.y0, pb.y0) and pb.x0 > pa.x1
+    assert abs(ax_c2.get_position().y0 - pc.y0) < 0.05 and ax_c2.get_position().x0 > pc.x1
     rank_rows = [tl.get_text() for tl in ax_b.get_yticklabels()]
     assert rank_rows == [style.model_label(m) for m in ("tabpfn_v2_5_t", "gp_static", "gp_drift")]
     assert any(tx.get_text() == style.DRIFT_PROVISIONAL_NOTE for tx in fig.texts)
@@ -83,3 +85,19 @@ def test_drift_tracking_rejects_a_model_not_run_on_the_example() -> None:
     with pytest.raises(ValueError, match="sweep_mean_implants"):
         dt.plot_drift_tracking(_per_sweep(("imp_a",)), base.make_cf(), t["channel_scores"], nominal_coverage=0.8,
                                sweep_mean_implants=["nope"], example_models=("gp_static",))
+
+
+def test_forecast_ranks_pools_then_one_panel_per_implant() -> None:
+    s = pd.concat([_scores().assign(implant="rat3_C6_300uA"), _scores().assign(implant="rat2_C6_300uA")],
+                  ignore_index=True)
+    names = {"a": "tabpfn_v2_5_t", "b": "gp_static", "c": "gp_drift"}               # labels come from style
+    s = s.assign(model=s["model"].map(names))
+    models = list(names.values())
+    fig = dt.plot_forecast_ranks(s, nominal_coverage=0.8, models=models)
+    panels = [ax for ax in fig.axes if ax.images]
+    assert len(panels) == 3
+    assert panels[0].get_title().startswith(style.DRIFT_RANK_POOLED_NAME)
+    pooled = dt.rank_table(s, 0.8, models=models).to_numpy(float)
+    np.testing.assert_allclose(panels[0].images[0].get_array(), pooled)
+    one = dt.rank_table(s[s["implant"] == "rat2_C6_300uA"], 0.8, models=models).to_numpy(float)
+    np.testing.assert_allclose(panels[2].images[0].get_array(), one)

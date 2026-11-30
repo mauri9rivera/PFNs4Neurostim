@@ -26,6 +26,7 @@ from pfns4neurostim.models.forecast import DRIFT_MODEL_KEYS, DRIFT_PREDICTIVE_KI
 REPO = Path(__file__).resolve().parents[2]
 CONFIG = REPO / "configs" / "experiment" / "drift_forecast_spinal.yaml"
 GRID = np.array([[i, j] for i in range(2) for j in range(3)], dtype=float)  # 6 electrodes on a 2 x 3 grid
+WINDOW = GRID.shape[0]   # the synthetic sessions deliver one sweep of 6 per window, so windows coincide with sweeps
 
 
 # ----------------------------------------------------------------------------------------------------------- fakes
@@ -116,7 +117,7 @@ def write_config(tmp_path: Path, **edits: Any) -> str:
     with open(CONFIG, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
     raw.update(implants=["synthA", "synthB"], output_root=str(tmp_path / "out"), cells_root=str(tmp_path / "cells"),
-               device="cpu")
+               device="cpu", window=WINDOW, origins={"first": 2, "stride": 1}, gt_window_stimulations=WINDOW)
     raw["models"] = {k: {"bias": 0.1 * i} for i, k in enumerate(DRIFT_MODEL_KEYS)}
     raw["bootstrap"] = {"n_boot": 200, "ci_level": 0.9}
     raw.update(edits)
@@ -151,13 +152,11 @@ def test_origins_for() -> None:
 
 
 def test_window_ground_truth_and_clipping() -> None:
-    trials = pd.DataFrame({"sweep": [0, 0, 1, 1, 2, 2, 3], "electrode": [0, 1, 0, 1, 0, 2, 0], "y": [1.0, 5, 3, 7, 5, 9, 100]})
-    # origin 0 -> forecast sweep 1, window sweeps 0..2 (half width 1)
-    gt = df_mod.window_ground_truth(trials, 0, 4, 1)
-    np.testing.assert_allclose(gt, [3.0, 6.0, 9.0, np.nan])
-    # origin 2 -> forecast sweep 3, window 2..4 clipped to the sweeps that exist (2, 3)
-    gt = df_mod.window_ground_truth(trials, 2, 4, 1)
-    np.testing.assert_allclose(gt, [(5 + 100) / 2, np.nan, 9.0, np.nan])
+    trials = pd.DataFrame({"j": [0, 1, 2, 3, 4, 5, 6], "electrode": [0, 1, 0, 1, 0, 2, 0], "y": [1.0, 5, 3, 7, 5, 9, 100]})
+    # hits within +-2 stimulations of j = 2: j 0..4
+    np.testing.assert_allclose(df_mod.window_ground_truth(trials, 2, 4, 2), [3.0, 6.0, np.nan, np.nan])
+    # +-2 of j = 6: j 4..8, clipped to the hits that exist (4, 5, 6)
+    np.testing.assert_allclose(df_mod.window_ground_truth(trials, 6, 4, 2), [(5 + 100) / 2, np.nan, 9.0, np.nan])
 
 
 def test_electrode_choice_pick_and_regret() -> None:
@@ -192,7 +191,9 @@ def test_bootstrap_mean_ci_hand_values() -> None:
 def test_real_config_loads_and_lists_the_declared_models() -> None:
     cfg = df_mod.load_drift_forecast_config(str(CONFIG))
     assert cfg.model_keys == list(DRIFT_MODEL_KEYS)
-    assert cfg.raw["origins"] == {"first": 2, "stride": 1} and cfg.raw["response"] == "evoked"
+    assert cfg.raw["origins"] == {"first": 1, "stride": 1} and cfg.raw["response"] == "evoked"
+    assert cfg.window == 64 and cfg.raw["gt_window_stimulations"] == 128
+    assert cfg.device_of("gp_static") == "cuda" and cfg.device_of("persistence") == "cpu"
     assert {(c["a"], c["b"]) for c in cfg.raw["contrasts"]} >= {("tabpfn_v2_5_t", "gp_static"), ("tabpfn_v2_5_t", "tabpfn_v2_5")}
 
 
@@ -236,17 +237,20 @@ def test_end_to_end_causality_origins_and_tables(tmp_path: Path) -> None:
     run_dir = run_fake(cfg, log)
     sess = sessions()
 
-    # causality: every fit sees exactly the sweeps <= k (k = its largest sweep) and every predict queries t = k + 1
+    # causality: t is the stimulation index; every fit sees exactly j <= T = (k + 1) W - 1 (whole windows), the targets
+    # are j in (T, T + W] and the grid is queried at t = T + 1
     fits = [c for c in log if c[0] == "fit"]
     preds = [c for c in log if c[0] == "predict"]
     assert len(fits) == len(preds) > 0
+    n_grid = GRID.shape[0]
     for f, p in zip(fits, preds):
-        k = int(f[3].max())
-        np.testing.assert_array_equal(np.unique(f[3]), np.arange(k + 1))
-        assert p[3].min() == p[3].max() == k + 1
+        T = int(f[3].max())
+        assert (T + 1) % WINDOW == 0
+        np.testing.assert_array_equal(np.sort(f[3]), np.arange(T + 1))
+        tgt = p[3][:-n_grid]
+        assert (tgt > T).all() and (tgt <= T + WINDOW).all() and (p[3][-n_grid:] == T + 1).all()
         assert np.isfinite(f[2]).all() and f[2].min() >= 0 and f[2].max() <= 1          # X in [0, 1]
-        n_grid = GRID.shape[0]
-        np.testing.assert_allclose(p[2][-n_grid:], df_mod.scale_xy(GRID, GRID))         # grid queries at t = k + 1
+        np.testing.assert_allclose(p[2][-n_grid:], df_mod.scale_xy(GRID, GRID))         # grid queries at t = T + 1
 
     # one origin set for every model of a channel, equal to the declared origins
     t = tables(run_dir)
@@ -261,7 +265,9 @@ def test_end_to_end_causality_origins_and_tables(tmp_path: Path) -> None:
 
     # obs: target = every trial of sweep k + 1 of that channel; scores are the closed form on the stored mean / sd
     obs = t["obs"]
-    assert (obs["sweep"] == obs["origin"] + 1).all()
+    assert (obs["window"] == obs["origin"] + 1).all()
+    assert obs["steps_ahead"].between(1, WINDOW).all()
+    np.testing.assert_array_equal(obs["steps_ahead"], obs["j"] - (obs["origin"] + 1) * WINDOW + 1)
     np.testing.assert_allclose(obs["crps"], fs.crps_gaussian(obs["mean"].to_numpy(), obs["sd"].to_numpy(), obs["y"].to_numpy()))
     np.testing.assert_allclose(obs["pit"], norm.cdf(obs["y"], obs["mean"], obs["sd"]))
     assert obs.groupby(["implant", "muscle", "model", "origin"]).size().eq(GRID.shape[0]).all()
@@ -311,9 +317,9 @@ def test_electrode_choice_columns_use_the_window_ground_truth(tmp_path: Path) ->
     o = tables(run_dir)["origins"]
     assert (GRID[o["pick"].to_numpy(int), 0] == 1.0).all()            # electrodes 3, 4, 5 have p0 = 1; ties -> the first (3)
     assert (o["pick"] == 3).all()
-    ch = df_mod.build_channels(sessions()["synthA"], ["m0"])[0]
+    ch = df_mod.build_channels(sessions()["synthA"], ["m0"], WINDOW)[0]
     r = o[(o["implant"] == "synthA") & (o["muscle"] == "m0") & (o["origin"] == 2)].iloc[0]
-    gt = df_mod.window_ground_truth(ch.trials, 2, 6, 1)
+    gt = df_mod.window_ground_truth(ch.trials, 3 * WINDOW, 6, WINDOW)      # origin 2: T + 1 = 3 W
     assert r["regret_rel"] == pytest.approx((gt.max() - gt[3]) / (gt.max() - gt.min()))
 
 
@@ -342,10 +348,11 @@ def test_rerun_hits_the_cache_and_a_param_change_misses(tmp_path: Path) -> None:
     run_fake(cfg3, log)
     assert {c[1] for c in log if c[0] == "fit"} == set(DRIFT_MODEL_KEYS)   # the seed is part of the identity
 
-    cfg4 = df_mod.load_drift_forecast_config(path, ["device=cuda"])
+    cfg4 = df_mod.load_drift_forecast_config(path, ["device=cuda", "accept_devices=[]"])
     log.clear()
     run_fake(cfg4, log)
-    assert {c[1] for c in log if c[0] == "fit"} == set(DRIFT_MODEL_KEYS)   # so is the device
+    on_default = {m for m in DRIFT_MODEL_KEYS if m not in (cfg.raw["model_devices"] or {})}
+    assert {c[1] for c in log if c[0] == "fit"} == on_default          # so is the device (models on the default one)
 
 
 def test_cache_identity_ignores_table_only_settings(tmp_path: Path) -> None:
@@ -356,7 +363,7 @@ def test_cache_identity_ignores_table_only_settings(tmp_path: Path) -> None:
     cfg = df_mod.load_drift_forecast_config(path)
     run_fake(cfg, log)
     log.clear()
-    cfg2 = df_mod.load_drift_forecast_config(path, ["scores.pit_bins=5", "gt_window_sweeps=2", "bootstrap.n_boot=50"])
+    cfg2 = df_mod.load_drift_forecast_config(path, ["scores.pit_bins=5", "gt_window_stimulations=2", "bootstrap.n_boot=50"])
     run_fake(cfg2, log)
     assert log == []
     cfg2b = df_mod.load_drift_forecast_config(path, ["scores.pit_coverage=0.9"])
@@ -408,14 +415,30 @@ def test_a_failed_cell_writes_no_tables_but_keeps_finished_cells(tmp_path: Path)
 
 def test_cell_identity_fields(tmp_path: Path) -> None:
     cfg = df_mod.load_drift_forecast_config(write_config(tmp_path))
-    ch = df_mod.build_channels(sessions()["synthA"], ["m0"])
+    ch = df_mod.build_channels(sessions()["synthA"], ["m0"], WINDOW)
     versions = {m: fake_version(m, cfg.raw["models"][m]) for m in cfg.model_keys}
     specs = df_mod.enumerate_cells(cfg, ch, versions)
     ident = specs[0].identity
     assert set(ident) == {"cache_version", "experiment", "data_cohort", "response", "implant", "muscle", "origin", "model",
-                          "model_version", "params", "scores", "seed", "device"}
+                          "model_version", "params", "scores", "window", "seed", "device"}
     assert set(ident["scores"]) == {"crps_levels", "log_score_bins", "log_score_floor"}
     assert len({cell_key(s.identity) for s in specs}) == len(specs)
+
+
+def test_lanes_compute_cells_without_tables_then_a_plain_run_assembles(tmp_path: Path) -> None:
+    cfg = df_mod.load_drift_forecast_config(write_config(tmp_path))
+    log: list[tuple[Any, ...]] = []
+    lane = df_mod.run(cfg, sessions=sessions(), build_model=factory(log, None), model_version=fake_version,
+                      cells_only=True, claim_ttl_s=600.0)
+    assert lane == cfg.run_dir and not os.path.isdir(os.path.join(cfg.run_dir, "tables"))
+    n_fits = len([c for c in log if c[0] == "fit"])
+    assert n_fits > 0
+    run_fake(cfg, log)                                                 # every cell cached: no new fit, tables written
+    assert len([c for c in log if c[0] == "fit"]) == n_fits
+    assert os.path.isfile(os.path.join(cfg.run_dir, "tables", "channel_scores.csv"))
+    with pytest.raises(ValueError, match="cells_only"):
+        df_mod.run(cfg, sessions=sessions(), build_model=factory(log, None), model_version=fake_version,
+                   claim_ttl_s=600.0)
 
 
 def test_failing_causality_guard_and_flat_context_are_loud(tmp_path: Path) -> None:
@@ -438,15 +461,15 @@ def test_recorded_rat3_c6_with_fake_models(tmp_path: Path) -> None:
     t = tables(cfg.run_dir)
     assert set(t["origins"]["model"]) == {"gp_static", "persistence"}
     s = spinal_ordered.load_ordered_session("rat3_C6_300uA", data_root=str(REPO / "data"))
-    assert sorted(t["origins"]["origin"].unique()) == df_mod.origins_for(s.n_sweeps - 1, 2, 1)
+    assert sorted(t["origins"]["origin"].unique()) == df_mod.origins_for(int(s.trials["j"].max()) // WINDOW, 2, 1)
     for f in (c for c in log if c[0] == "fit"):
         assert f[2].min() >= 0.0 and f[2].max() <= 1.0 and np.isfinite(f[4]).all()
 
 
 # ------------------------------------------------------------------------------------------------ stored quantiles
 def test_only_bar_predictive_cells_store_quantiles_and_key_them() -> None:
-    cfg = df_mod.load_drift_forecast_config(str(CONFIG))
-    channels = df_mod.build_channels(next(iter(sessions().values())), None)
+    cfg = df_mod.load_drift_forecast_config(str(CONFIG), [f"window={WINDOW}"])
+    channels = df_mod.build_channels(next(iter(sessions().values())), None, WINDOW)
     specs = df_mod.enumerate_cells(cfg, channels[:1], {m: fake_version(m, cfg.raw["models"][m]) for m in DRIFT_MODEL_KEYS})
     for spec in specs:
         if DRIFT_PREDICTIVE_KIND[spec.model] == "bars":
@@ -471,9 +494,9 @@ def test_a_gaussian_model_returning_a_bar_predictive_raises() -> None:
             p = super().predict(X, t)
             return BarFake(p.mean, p.sd)
 
-    cfg = df_mod.load_drift_forecast_config(str(CONFIG))
+    cfg = df_mod.load_drift_forecast_config(str(CONFIG), [f"window={WINDOW}"])
     cfg.raw["models"] = {m: {"bias": 0.0} for m in DRIFT_MODEL_KEYS}
-    channels = df_mod.build_channels(next(iter(sessions().values())), None)
+    channels = df_mod.build_channels(next(iter(sessions().values())), None, WINDOW)
     spec = next(s for s in df_mod.enumerate_cells(cfg, channels[:1], {m: "v" for m in DRIFT_MODEL_KEYS})
                 if s.model == "gp_static")
     with pytest.raises(RuntimeError, match="declared Gaussian"):
@@ -483,7 +506,7 @@ def test_a_gaussian_model_returning_a_bar_predictive_raises() -> None:
 # ------------------------------------------------------------------------------------------- context sampling (Sobol)
 def _big_session_trials(n_sweeps: int = 6, side: int = 8) -> tuple[pd.DataFrame, np.ndarray]:
     grid = np.array([[i, j] for i in range(side) for j in range(side)], dtype=float)
-    rows = [dict(sweep=s, electrode=e) for s in range(n_sweeps) for e in range(side * side)]
+    rows = [dict(window=s, electrode=e) for s in range(n_sweeps) for e in range(side * side)]
     return pd.DataFrame(rows), df_mod.scale_xy(grid, grid)
 
 
@@ -491,7 +514,7 @@ def _big_session_trials(n_sweeps: int = 6, side: int = 8) -> tuple[pd.DataFrame,
 def test_sobol_mask_takes_n_distinct_electrodes_per_sweep(n: int) -> None:
     trials, gx = _big_session_trials()
     mask = df_mod.sobol_context_mask(trials, gx, n, seed=3)
-    per_sweep = trials[mask].groupby("sweep")["electrode"].agg(["size", "nunique"])
+    per_sweep = trials[mask].groupby("window")["electrode"].agg(["size", "nunique"])
     assert (per_sweep["size"] == n).all() and (per_sweep["nunique"] == n).all()
     np.testing.assert_array_equal(mask, df_mod.sobol_context_mask(trials, gx, n, seed=3))      # deterministic
     assert not np.array_equal(mask, df_mod.sobol_context_mask(trials, gx, n, seed=4))           # seed matters
@@ -501,9 +524,9 @@ def test_sobol_mask_is_causal_and_moves_between_sweeps() -> None:
     """A sweep's subset ignores later sweeps (truncating the session leaves it unchanged); sweeps differ."""
     trials, gx = _big_session_trials(n_sweeps=6)
     full = df_mod.sobol_context_mask(trials, gx, 10, seed=0)
-    short = trials["sweep"] <= 3
+    short = trials["window"] <= 3
     np.testing.assert_array_equal(full[short.to_numpy()], df_mod.sobol_context_mask(trials[short], gx, 10, seed=0))
-    sets = [frozenset(trials.loc[full & (trials["sweep"] == s).to_numpy(), "electrode"]) for s in range(6)]
+    sets = [frozenset(trials.loc[full & (trials["window"] == s).to_numpy(), "electrode"]) for s in range(6)]
     assert len(set(sets)) == 6
 
 
@@ -518,33 +541,35 @@ def test_sobol_mask_spreads_points_over_the_array() -> None:
 
 def test_sobol_mask_keeps_a_partial_sweep_whole() -> None:
     trials, gx = _big_session_trials(n_sweeps=2)
-    trials = trials[(trials["sweep"] == 0) | (trials["electrode"] < 5)].reset_index(drop=True)  # sweep 1: 5 electrodes
+    trials = trials[(trials["window"] == 0) | (trials["electrode"] < 5)].reset_index(drop=True)  # sweep 1: 5 electrodes
     mask = df_mod.sobol_context_mask(trials, gx, 10, seed=0)
-    assert mask[(trials["sweep"] == 1).to_numpy()].all()
-    with pytest.raises(ValueError, match="n_per_sweep"):
+    assert mask[(trials["window"] == 1).to_numpy()].all()
+    with pytest.raises(ValueError, match="n_per_window"):
         df_mod.sobol_context_mask(trials, gx, 0, seed=0)
 
 
-def _sampling(n_per_sweep: list[int], n_draws: int = 2, full: bool = True) -> dict[str, Any]:
-    return {"method": "sobol", "n_per_sweep": n_per_sweep, "n_draws": n_draws, "include_full_array": full}
+def _sampling(n_per_window: list[int], n_draws: int = 2, full: bool = True) -> dict[str, Any]:
+    return {"method": "sobol", "n_per_window": n_per_window, "n_draws": n_draws, "include_full_array": full}
 
 
 def test_context_sampling_config_validation(tmp_path: Path) -> None:
     ok = df_mod.load_drift_forecast_config(write_config(tmp_path, context_sampling=_sampling([2, 4])))
-    assert ok.raw["context_sampling"]["n_per_sweep"] == [2, 4]
+    assert ok.raw["context_sampling"]["n_per_window"] == [2, 4]
     for bad in (_sampling([]), _sampling([2, 2]), _sampling([0]), {**_sampling([2]), "method": "random"},
                 {**_sampling([2]), "n_draws": 0}, {"method": "sobol"}):
         with pytest.raises(ValueError, match="context_sampling"):
             df_mod.load_drift_forecast_config(write_config(tmp_path, context_sampling=bad))
     real = REPO / "configs" / "experiment" / "drift_forecast_context_sensitivity_spinal.yaml"
     cfg = df_mod.load_drift_forecast_config(str(real))
-    assert cfg.raw["implants"] == ["rat3_C6_300uA"] and cfg.raw["context_sampling"]["n_per_sweep"] == [10, 20, 30, 40, 50]
+    assert cfg.raw["implants"] == ["rat3_C6_300uA", "rat2_C6_300uA", "rat1_midC4_500uA"]
+    assert cfg.window == 64 and cfg.raw["gt_window_stimulations"] == 128
+    assert cfg.raw["context_sampling"]["n_per_window"] == [10, 20, 30, 40, 50]
 
 
 def test_full_array_cells_keep_the_baseline_identity(tmp_path: Path) -> None:
     base = df_mod.load_drift_forecast_config(write_config(tmp_path))
     sens = df_mod.load_drift_forecast_config(write_config(tmp_path, context_sampling=_sampling([2, 4], n_draws=2)))
-    channels = df_mod.build_channels(sessions()["synthA"], None)
+    channels = df_mod.build_channels(sessions()["synthA"], None, WINDOW)
     versions = {m: fake_version(m, base.raw["models"][m]) for m in DRIFT_MODEL_KEYS}
     b = df_mod.enumerate_cells(base, channels, versions)
     s = df_mod.enumerate_cells(sens, channels, versions)
@@ -552,7 +577,7 @@ def test_full_array_cells_keep_the_baseline_identity(tmp_path: Path) -> None:
     full = [c for c in s if c.sampling is None]
     assert [cell_key(c.identity) for c in full] == [cell_key(c.identity) for c in b]
     sampled = [c for c in s if c.sampling is not None]
-    assert all(c.identity["context_sampling"]["n_per_sweep"] == c.sampling[0] for c in sampled)
+    assert all(c.identity["context_sampling"]["n_per_window"] == c.sampling[0] for c in sampled)
     assert len({cell_key(c.identity) for c in s}) == len(s)
     # every muscle of an implant gets the same subset
     m0 = next(c for c in sampled if c.channel.muscle == "m0" and c.sampling == (2, 1))
@@ -571,11 +596,11 @@ def test_sampled_run_fits_on_the_subset_and_scores_the_whole_sweep(tmp_path: Pat
     t = tables(run_dir)
     assert set(t["channel_scores"]["sampling"]) == {"sobol", "full"}
     full = t["channel_scores"][t["channel_scores"]["sampling"] == "full"]
-    assert set(full["n_per_sweep"]) == {GRID.shape[0]} and set(full["draw"]) == {0}
+    assert set(full["n_per_window"]) == {GRID.shape[0]} and set(full["draw"]) == {0}
     # targets: the whole next sweep for every sampling
-    n_t = t["obs"].groupby(["sampling", "n_per_sweep", "draw", "implant", "muscle", "model", "origin"]).size()
+    n_t = t["obs"].groupby(["sampling", "n_per_window", "draw", "implant", "muscle", "model", "origin"]).size()
     assert n_t.nunique() == 1 and int(n_t.iloc[0]) == GRID.shape[0]
-    assert set(t["contrasts"].groupby(["n_per_sweep", "draw"]).size()) == {len(cfg.raw["contrasts"]) * 2}
+    assert set(t["contrasts"].groupby(["n_per_window", "draw"]).size()) == {len(cfg.raw["contrasts"]) * 2}
 
 
 def test_sampled_run_replots_its_sensitivity_figure(tmp_path: Path) -> None:
@@ -593,13 +618,52 @@ def test_sampled_run_replots_its_sensitivity_figure(tmp_path: Path) -> None:
     # absolute: mean over draws of crps_sum / n_targets / the channel's response range, no other model involved
     cs = t["channel_scores"]
     one = cs[(cs["implant"] == "synthA") & (cs["muscle"] == "m0") & (cs["model"] == "tabpfn_v2_5_t")
-             & (cs["n_per_sweep"] == 2)]
+             & (cs["n_per_window"] == 2)]
     span = ranges.set_index(["implant", "muscle"]).loc[("synthA", "m0"), "response_range"]
     want = (one["crps_sum"] / one["n_targets"]).mean() / span
     got = sens[(sens["implant"] == "synthA") & (sens["muscle"] == "m0") & (sens["model"] == "tabpfn_v2_5_t")
-               & (sens["n_per_sweep"] == 2)]["crps_per_range"].iloc[0]
+               & (sens["n_per_window"] == 2)]["crps_per_range"].iloc[0]
     assert got == pytest.approx(want)
+    # the x axis: the replot's recomputed masks are the run's own (same seed), so they keep what the cells were fitted on
+    from pfns4neurostim.experiments.drift_forecast_figures import context_kept_per_window
+    _, xy = load_trials(dict(cfg.raw, data_root="unused"), ["synthA", "synthB"], sessions=sessions())
+    kept = context_kept_per_window(trials, xy, [2, 4], 2, cfg.seed)
+    ch = df_mod.build_channels(sessions()["synthA"], None, int(cfg.raw["window"]))[0]
+    masks = [df_mod.sobol_context_mask(ch.trials, ch.grid_X, 2, df_mod.seed_for(df_mod.CONTEXT_SEED_NAME, "synthA", 2, d,
+                                                                                  base_seed=cfg.seed)) for d in range(2)]
+    w = ch.trials["window"].to_numpy(int)
+    want_kept = np.mean([np.bincount(w[m], minlength=w.max() + 1) for m in masks])
+    got_kept = kept.set_index(["implant", "muscle", "n_per_window"]).loc[("synthA", ch.muscle, 2), "kept_per_window"]
+    assert got_kept == pytest.approx(want_kept)
+    full = kept[kept["n_per_window"] == GRID.shape[0]]
+    assert (full["kept_per_window"] >= kept.groupby(["implant", "muscle"])["kept_per_window"].transform("max")
+            [full.index]).all()
+    ns, xs = viz.sensitivity_x(sens, kept)
+    assert ns[-1] == GRID.shape[0] and (np.diff(xs) > 0).all()
+    with pytest.raises(ValueError, match="kept lacks"):
+        viz.sensitivity_x(sens, kept[kept["n_per_window"] != 2])
     paths = replot(run_dir, sessions=sessions())
-    assert [os.path.basename(p) for p in paths] == ["context_sensitivity.svg"]
-    with pytest.raises(ValueError, match="n_per_sweep"):
-        viz.context_sensitivity_table(cs.drop(columns="n_per_sweep"), ranges)
+    # synthA and synthB are two animals ("synthA", "synthB"): the pooled figure, then one per animal
+    assert [os.path.basename(p) for p in paths] == ["context_sensitivity.svg", "context_sensitivity_synthA.svg",
+                                                   "context_sensitivity_synthB.svg"]
+    with pytest.raises(ValueError, match="n_per_window"):
+        viz.context_sensitivity_table(cs.drop(columns="n_per_window"), ranges)
+
+
+def test_a_cell_cached_on_another_accepted_device_is_reused_and_recorded(tmp_path: Path) -> None:
+    """A lane computed gp_static on cuda; a run that would compute it on cpu takes the cached cell (accept_devices)."""
+    lane = df_mod.load_drift_forecast_config(write_config(tmp_path, run_models=["gp_static"],
+                                                          model_devices={"gp_static": "cuda"}))
+    run_fake(lane, [], cells_only=True)
+    log: list[tuple[Any, ...]] = []
+    cfg = df_mod.load_drift_forecast_config(write_config(tmp_path, model_devices={"gp_static": "cpu"}))
+    run_fake(cfg, log)
+    assert "gp_static" not in {c[1] for c in log if c[0] == "fit"}
+    o = tables(cfg.run_dir)["origins"]
+    assert set(o.loc[o["model"] == "gp_static", "device"]) == {"cuda"}
+    assert set(o.loc[o["model"] != "gp_static", "device"]) == {"cpu"}
+    strict = df_mod.load_drift_forecast_config(write_config(tmp_path, model_devices={"gp_static": "cpu"},
+                                                            accept_devices=[]))
+    log.clear()
+    run_fake(strict, log)
+    assert "gp_static" in {c[1] for c in log if c[0] == "fit"}       # without accept_devices it is recomputed

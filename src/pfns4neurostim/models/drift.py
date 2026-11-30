@@ -1,4 +1,4 @@
-"""The seven next-sweep forecasters of the drift track (Hyp E, task-plan Step 3).
+"""The seven forecasters of the drift track (Hyp E, task-plan Step 3), on the stimulation index (log 2026-11-28).
 
 Implements the contract of :mod:`pfns4neurostim.models.forecast` (``DriftForecaster`` / ``ForecastPredictive`` /
 ``DRIFT_MODEL_KEYS``); the experiment (Step 4) builds a forecaster with :func:`build_drift_model` and reads its
@@ -25,11 +25,11 @@ Forecasters
 ================  =========================================================================================
 ``tabpfn_v2_5_t``   TabPFN-2.5 on ``[X, t]``, t forced numeric
 ``tabpfn_v2_5``     TabPFN-2.5 on ``X`` only
-``recency``         ``tabpfn_v2_5`` fitted on the last ``window_sweeps`` sweeps of the context only
+``tabpfn_recency``  ``tabpfn_v2_5`` fitted on the context rows with ``t > t.max() - window`` only
 ``gp_static``       neural_drift package GP, ``Scale(M52-ARD(x))``, t ignored
 ``gp_drift``        ``Scale(M52-ARD(x)) + Scale(M52-ARD'(x) * Matern52(t))``
 ``gp_forget``       ``Scale(M52-ARD(x) * Matern12(t))``
-``persistence``     per-electrode mean of the last ``window_sweeps`` sweeps, shrunk to the window mean
+``persistence``     mean of each electrode's last ``n_hits`` hits, shrunk to the mean of the last ``window``
 ================  =========================================================================================
 
 TabPFN rows see raw y (TabPFN standardises internally). GP rows are the neural_drift package's GP (reverted 2026-11-25
@@ -54,10 +54,10 @@ __all__ = [
     "ELECTRODE_KEY_DECIMALS",
 ]
 
-#: ``inference_config`` handed to ``TabPFNRegressor`` so that the sweep-index column is read as a numeric feature even
-#: with only 3 distinct values (first forecast origin k = 2). By default tabpfn 6.3.2 marks a column categorical when it has
-#: fewer than 4 distinct values and more than 100 rows (log 2026-11-25: ``inferred_categorical_indices_`` ``[2]`` by
-#: default, ``[]`` with this override).
+#: ``inference_config`` handed to ``TabPFNRegressor`` so that the time column is always read as a numeric feature. By
+#: default tabpfn 6.3.2 marks a column categorical when it has fewer than 4 distinct values and more than 100 rows, which
+#: hit the sweep index at the first origins (log 2026-11-25); the stimulation index has one value per row, so the
+#: override is now only a guard.
 TABPFN_INFERENCE_CONFIG: dict[str, Any] = {"MIN_UNIQUE_FOR_NUMERICAL_FEATURES": 1}
 
 #: Decimals the electrode positions are rounded to when they are used as identities (persistence). Positions are
@@ -68,12 +68,12 @@ ELECTRODE_KEY_DECIMALS: int = 9
 DRIFT_PARAM_DEFAULTS: dict[str, dict[str, Any]] = {
     "tabpfn_v2_5_t": {"n_estimators": 8},
     "tabpfn_v2_5": {"n_estimators": 8},
-    "recency": {"n_estimators": 8, "window_sweeps": 5},
+    "tabpfn_recency": {"n_estimators": 8, "window": 320},        # 320 stimulations = 5 rat3 sweeps (log 2026-11-28)
     # the neural_drift package's GP settings (stage_models.py: iters 100, lr 0.08, max_n 1500), reverted 2026-11-25
     "gp_static": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
     "gp_drift": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
     "gp_forget": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
-    "persistence": {"window_sweeps": 5, "shrinkage": 1.0},
+    "persistence": {"n_hits": 3, "window": 320, "shrinkage": 1.0, "residual_horizon": 64},
 }
 
 
@@ -343,10 +343,10 @@ def _json_safe(diagnostics: Mapping[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------------------------------
 
 class TabPFNForecaster:
-    """TabPFN-2.5 as a next-sweep forecaster: ``tabpfn_v2_5_t``, ``tabpfn_v2_5`` and ``recency``.
+    """TabPFN-2.5 as a drift forecaster: ``tabpfn_v2_5_t``, ``tabpfn_v2_5`` and ``tabpfn_recency``.
 
-    Features are ``[X, t]`` (``use_time``) or ``X``; y is raw. ``window_sweeps`` restricts the context to the rows with
-    ``t > t.max() - window_sweeps`` (``recency``). The sweep column is forced numeric with
+    Features are ``[X, t]`` (``use_time``) or ``X``; y is raw. ``window`` restricts the context to the rows with
+    ``t > t.max() - window`` (``tabpfn_recency``). The time column is forced numeric with
     :data:`TABPFN_INFERENCE_CONFIG`, and the fit raises if TabPFN nevertheless infers it categorical.
 
     Args:
@@ -356,7 +356,7 @@ class TabPFNForecaster:
         seed: ``random_state`` of the regressor (preprocessing / ensemble sampling).
         n_estimators: Ensemble members.
         use_time: Whether t enters as a feature.
-        window_sweeps: Sweeps of context kept, or None for all of it.
+        window: Context kept, in units of t (stimulations), or None for all of it.
     """
 
     def __init__(
@@ -368,12 +368,12 @@ class TabPFNForecaster:
         seed: int,
         n_estimators: int,
         use_time: bool,
-        window_sweeps: int | None = None,
+        window: int | None = None,
     ) -> None:
         self.key = key
         self.version = version
         self._device, self._seed, self._n_estimators = device, int(seed), int(n_estimators)
-        self._use_time, self._window = use_time, window_sweeps
+        self._use_time, self._window = use_time, window
         self._reg: Any = None
         self._diag: dict[str, Any] = {}
 
@@ -386,12 +386,12 @@ class TabPFNForecaster:
 
         Args:
             X: Electrode positions, shape [N, D].
-            t: Raw sweep index, shape [N].
+            t: Stimulation index, shape [N].
             y: Raw-EMG responses, shape [N].
 
         Raises:
             ValueError: On non-finite inputs or constant y.
-            RuntimeError: If the sweep column is inferred categorical.
+            RuntimeError: If the time column is inferred categorical.
         """
         X, t, y = _check_context(X, t, y, self.key)
         n_all = int(y.shape[0])
@@ -399,7 +399,7 @@ class TabPFNForecaster:
             keep = t > t.max() - self._window                                   # [N]
             X, t, y = X[keep], t[keep], y[keep]
             if float(np.ptp(y)) == 0.0:
-                raise ValueError(f"{self.key}.fit: constant y over the last {self._window} sweeps.")
+                raise ValueError(f"{self.key}.fit: constant y over the last {self._window} stimulations.")
         feats = self._features(X, t)                                            # [N', D (+1)]
         if self._reg is None:
             from tabpfn import TabPFNRegressor  # noqa: PLC0415 - heavy import, load on demand
@@ -415,7 +415,7 @@ class TabPFNForecaster:
         categorical = [int(i) for i in getattr(self._reg, "inferred_categorical_indices_", [])]
         if self._use_time and (feats.shape[1] - 1) in categorical:
             raise RuntimeError(
-                f"{self.key}.fit: TabPFN inferred the sweep-index column categorical ({categorical}) on "
+                f"{self.key}.fit: TabPFN inferred the time column categorical ({categorical}) on "
                 f"{feats.shape[0]} rows; the numeric override did not take effect."
             )
         self._diag = {
@@ -431,7 +431,7 @@ class TabPFNForecaster:
 
         Args:
             X: Electrode positions, shape [M, D].
-            t: Raw sweep index of each query, shape [M].
+            t: Stimulation index of each query, shape [M].
 
         Returns:
             A :class:`BarPredictive` on the raw-EMG scale.
@@ -500,7 +500,7 @@ class GPForecaster:
 
         Args:
             X: Electrode positions, shape [N, D].
-            t: Raw sweep index, shape [N].
+            t: Stimulation index, shape [N].
             y: Raw-EMG responses, shape [N].
 
         Raises:
@@ -526,7 +526,7 @@ class GPForecaster:
 
         Args:
             X: Electrode positions, shape [M, D].
-            t: Raw sweep index of each query, shape [M].
+            t: Stimulation index of each query, shape [M].
 
         Returns:
             A :class:`GaussianPredictive`.
@@ -538,7 +538,7 @@ class GPForecaster:
         return GaussianPredictive(mean, sd)
 
     def fit_diagnostics(self) -> dict[str, Any]:
-        """Fitted hyperparameters (time lengthscale in sweeps), subsample record and the fixed-budget convergence record."""
+        """Fitted hyperparameters (time lengthscale in units of t), subsample record and the fixed-budget convergence record."""
         return dict(self._diag)
 
 
@@ -547,30 +547,35 @@ class GPForecaster:
 # ---------------------------------------------------------------------------------------------------------------------
 
 class PersistenceForecaster:
-    """Per-electrode mean of the last ``window_sweeps`` sweeps, shrunk toward the window's global mean.
+    """Mean of each electrode's last ``n_hits`` hits, shrunk toward the mean of the last ``window`` of the context.
 
-    Port of the drift package's ``PersistenceSurrogate``: for electrode ``e`` with ``W_e`` observations of sum ``S_e`` in the
-    window ``t > t_end - window_sweeps`` and ``t <= t_end``, the forecast is ``(S_e + lambda * g) / (W_e + lambda)`` with ``g``
-    the window mean of y and ``lambda`` = ``shrinkage``; an electrode absent from the window gets ``g``. The predictive is
-    Gaussian with SD = RMS of the honest one-step residual: the map built with ``t_end = t.max() - 1`` against the
-    observations at ``t.max()``. Electrode identity is the row of X (positions lie on a fixed grid), rounded to
-    :data:`ELECTRODE_KEY_DECIMALS`.
+    With t the stimulation index (log 2026-11-28): for electrode ``e`` with ``n_e <= n_hits`` latest hits of sum ``S_e``
+    up to ``t_end``, the forecast is ``(S_e + lambda * g) / (n_e + lambda)`` with ``g`` the mean of y over
+    ``t_end - window < t <= t_end`` and ``lambda`` = ``shrinkage``; an electrode never hit gets ``g``. The predictive is
+    Gaussian with SD = RMS of the honest residual over the last ``residual_horizon``: the map built with
+    ``t_end = t.max() - residual_horizon`` against the observations after it (the forecast horizon). Electrode identity
+    is the row of X (positions lie on a fixed grid), rounded to :data:`ELECTRODE_KEY_DECIMALS`.
 
     Args:
         key: Registry key.
         version: Version string.
-        window_sweeps: Window length in sweeps.
+        n_hits: Latest hits averaged per electrode.
+        window: Length (units of t) of the recent stretch whose mean ``g`` the electrode means shrink toward.
         shrinkage: ``lambda`` > 0.
+        residual_horizon: Length (units of t) of the stretch the residual SD is measured on.
     """
 
-    def __init__(self, key: str, version: str, *, window_sweeps: int, shrinkage: float) -> None:
+    def __init__(self, key: str, version: str, *, n_hits: int, window: int, shrinkage: float,
+                 residual_horizon: int) -> None:
         if shrinkage <= 0.0:
             raise ValueError(f"shrinkage must be > 0, got {shrinkage}.")
-        if window_sweeps < 1:
-            raise ValueError(f"window_sweeps must be >= 1, got {window_sweeps}.")
+        if min(n_hits, window, residual_horizon) < 1:
+            raise ValueError(f"n_hits, window and residual_horizon must be >= 1, got {n_hits}, {window}, "
+                             f"{residual_horizon}.")
         self.key = key
         self.version = version
-        self._window, self._lam = int(window_sweeps), float(shrinkage)
+        self._n_hits, self._window, self._lam = int(n_hits), int(window), float(shrinkage)
+        self._horizon = int(residual_horizon)
         self._index: dict[tuple[float, ...], int] = {}
         self._map: np.ndarray | None = None
         self._global = float("nan")
@@ -580,29 +585,33 @@ class PersistenceForecaster:
     def _window_map(
         self, codes: np.ndarray, y: np.ndarray, t: np.ndarray, t_end: float, n_electrodes: int,
     ) -> tuple[np.ndarray, float, int]:
-        """Shrunk per-electrode window means ``[E]``, the window mean ``g`` and the window's row count."""
-        sel = (t > t_end - self._window) & (t <= t_end)
-        if not sel.any():
-            raise ValueError(f"{self.key}: no observation in the window ending at sweep {t_end}.")
-        g = float(y[sel].mean())
-        sums = np.bincount(codes[sel], weights=y[sel], minlength=n_electrodes)       # [E]
-        counts = np.bincount(codes[sel], minlength=n_electrodes).astype(np.float64)  # [E]
-        return (sums + self._lam * g) / (counts + self._lam), g, int(sel.sum())
+        """Shrunk means of each electrode's last ``n_hits`` hits ``[E]``, the recent mean ``g`` and its row count."""
+        recent = (t > t_end - self._window) & (t <= t_end)
+        if not recent.any():
+            raise ValueError(f"{self.key}: no observation in the window ending at t = {t_end}.")
+        g = float(y[recent].mean())
+        past = np.flatnonzero(t <= t_end)
+        order = past[np.lexsort((-t[past], codes[past]))]                            # by electrode, latest first
+        rank = np.arange(order.size) - np.searchsorted(codes[order], codes[order])  # position within its electrode
+        last = order[rank < self._n_hits]                                            # each electrode's latest hits
+        sums = np.bincount(codes[last], weights=y[last], minlength=n_electrodes)     # [E]
+        counts = np.bincount(codes[last], minlength=n_electrodes).astype(np.float64)  # [E]
+        return (sums + self._lam * g) / (counts + self._lam), g, int(recent.sum())
 
     def fit(self, X: np.ndarray, t: np.ndarray, y: np.ndarray) -> None:
-        """Build the window map and the one-step residual SD.
+        """Build the electrode map and the residual SD over the last ``residual_horizon``.
 
         Args:
             X: Electrode positions, shape [N, D].
-            t: Raw sweep index, shape [N].
+            t: Stimulation index, shape [N].
             y: Raw-EMG responses, shape [N].
 
         Raises:
-            ValueError: With fewer than two distinct sweeps, or a zero residual SD.
+            ValueError: If the context does not reach past the residual horizon, or the residual SD is zero.
         """
         X, t, y = _check_context(X, t, y, self.key)
-        if np.unique(t).size < 2:
-            raise ValueError(f"{self.key}.fit: needs at least 2 distinct sweeps for the one-step residual, got 1.")
+        if float(t.max() - t.min()) < self._horizon:
+            raise ValueError(f"{self.key}.fit: the context spans less than residual_horizon = {self._horizon}.")
         keys = np.round(X, ELECTRODE_KEY_DECIMALS)
         uniq, codes = np.unique(keys, axis=0, return_inverse=True)                   # [E, D], [N]
         codes = codes.reshape(-1)
@@ -610,8 +619,9 @@ class PersistenceForecaster:
         e = uniq.shape[0]
         t_max = float(t.max())
         self._map, self._global, n_window = self._window_map(codes, y, t, t_max, e)
-        prev, _, _ = self._window_map(codes, y, t, t_max - 1.0, e)                   # [E] built from sweeps < t_max
-        last = t == t_max
+        cut = t_max - self._horizon
+        prev, _, _ = self._window_map(codes, y, t, cut, e)                           # [E] built from t <= cut
+        last = t > cut
         resid = y[last] - prev[codes[last]]                                          # [n_last]
         self._sd = float(np.sqrt(np.mean(resid ** 2)))
         if not (math.isfinite(self._sd) and self._sd > 0.0):
@@ -626,7 +636,7 @@ class PersistenceForecaster:
 
         Args:
             X: Electrode positions, shape [M, D].
-            t: Raw sweep index of each query (unused: persistence forecasts the same map for any t), shape [M].
+            t: Stimulation index of each query (unused: persistence forecasts the same map for any t), shape [M].
 
         Returns:
             A :class:`GaussianPredictive`.
@@ -685,9 +695,9 @@ def drift_model_version(key: str, params: Mapping[str, Any] | None = None) -> st
         ValueError: On an unknown key or parameter.
     """
     p = _resolve_params(key, params)
-    if key in ("tabpfn_v2_5_t", "tabpfn_v2_5", "recency"):
-        features = "[X, t] with t forced numeric" if key == "tabpfn_v2_5_t" else "X only"
-        window = f", context = last {p['window_sweeps']} sweeps" if key == "recency" else ""
+    if key in ("tabpfn_v2_5_t", "tabpfn_v2_5", "tabpfn_recency"):
+        features = "[X, t] with t = stimulation index, forced numeric" if key == "tabpfn_v2_5_t" else "X only"
+        window = f", context = last {p['window']} stimulations" if key == "tabpfn_recency" else ""
         return (
             f"drift-forecast TabPFN-2.5 (tabpfn {_tabpfn_installed_version()}, default checkpoint), {features}{window}, "
             f"n_estimators={p['n_estimators']}, ignore_pretraining_limits, inference_config="
@@ -695,8 +705,9 @@ def drift_model_version(key: str, params: Mapping[str, Any] | None = None) -> st
         )
     if key == "persistence":
         return (
-            f"drift-forecast persistence: per-electrode mean of the last {p['window_sweeps']} sweeps shrunk to the window "
-            f"mean (lambda={p['shrinkage']}), Gaussian sd = RMS one-step residual"
+            f"drift-forecast persistence: mean of each electrode's last {p['n_hits']} hits shrunk to the mean of the "
+            f"last {p['window']} stimulations (lambda={p['shrinkage']}), Gaussian sd = RMS residual over the last "
+            f"{p['residual_horizon']} stimulations"
         )
     kernel = {
         "gp_static": "Scale(M52-ARD(x)), t ignored",
@@ -731,13 +742,14 @@ def build_drift_model(
     """
     p = _resolve_params(key, params)
     version = drift_model_version(key, params)
-    if key in ("tabpfn_v2_5_t", "tabpfn_v2_5", "recency"):
+    if key in ("tabpfn_v2_5_t", "tabpfn_v2_5", "tabpfn_recency"):
         return TabPFNForecaster(
             key, version, device=device, seed=seed, n_estimators=p["n_estimators"],
-            use_time=key == "tabpfn_v2_5_t", window_sweeps=p.get("window_sweeps"),
+            use_time=key == "tabpfn_v2_5_t", window=p.get("window"),
         )
     if key == "persistence":
-        return PersistenceForecaster(key, version, window_sweeps=p["window_sweeps"], shrinkage=p["shrinkage"])
+        return PersistenceForecaster(key, version, n_hits=p["n_hits"], window=p["window"], shrinkage=p["shrinkage"],
+                                     residual_horizon=p["residual_horizon"])
     return GPForecaster(
         key, version, device=device, seed=seed, kind=key.removeprefix("gp_"), adam_steps=p["adam_steps"], lr=p["lr"],
         max_context=p["max_context"],

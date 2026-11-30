@@ -1,0 +1,19 @@
+# GPU sizing of the BED fantasy criteria for TabPFN-2.5 (task plan Step 11; written 2026-11-30).
+#
+# Used with any BED reconstruction config, which supplies the tasks, budget, n_init, n_reps, pool and y scaling:
+#   python -m pfns4neurostim bed_sizing --config configs/experiment/bed_reconstruction_sparc9_cervical.yaml --sizing configs/bed_sizing/tabpfn_v2_5.yaml --set device=cuda --bed-log candidate
+# Measures, does not decide: the outputs (sizing.csv, projection.csv) set n_candidates, n_strata, the budget and the
+# sbatch request of the EIG / IMSE / EPIG runs. The smaller K are validated against reference_strata by the rank
+# agreement of their candidate scores (Spearman, top-1); the choice of K is the user's, on reading that table.
+# Every value below is declared for sizing, not tuned on results.
+model: tabpfn_v2_5                 # design model whose deployed fantasy engine is timed (BatchedRefitEngine)
+criteria: [eig, imse, epig]
+n_tasks: 2                         # first tasks of the reconstruction config (its task order and select)
+context_sizes: [2, 8, 14, 20, 29]  # t; a size >= the task's pool is skipped (SPARC 9: pool 28, budget 21)
+n_strata: [8, 16, 32, 64]          # K
+reference_strata: 64               # BEDParams.n_strata default
+max_candidates: 0                  # 0 = every unobserved pool site (the deployed n_candidates: 0)
+tail_measure: central              # BEDParams.tail_measure default
+time_budget_s: 9000                # no new measurement starts after 2.5 h (leaves the projection inside a 3 h job)
+output_root: output/bed_sizing
+tag: tabpfn_v2_5

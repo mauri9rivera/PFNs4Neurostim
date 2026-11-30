@@ -150,7 +150,7 @@ class PackageSpaceTimeGP:
 
         Args:
             X: Space inputs in [0, 1], shape [N, D].
-            t: Raw sweep index, shape [N].
+            t: Raw time index (the stimulation index), shape [N].
             y: Raw responses, shape [N].
 
         Raises:
@@ -204,7 +204,7 @@ class PackageSpaceTimeGP:
                                 abs(window[-1] - window[0]) if len(window) > 1 else float("nan"))
 
     def _read(self, final_loss: float, n_context: int, n_train: int, grad_max: float, loss_change: float) -> dict[str, float]:
-        """Fitted hyperparameters and the convergence record (lengthscales: space in [0, 1] units, time in sweeps)."""
+        """Fitted hyperparameters and the convergence record (lengthscales: space in [0, 1] units, time in units of t)."""
         assert self._model is not None and self._likelihood is not None
         parts = self._model.parts
         space = np.concatenate([k.lengthscale.detach().cpu().numpy().reshape(-1) for k in parts["space"]])  # [S]
@@ -238,7 +238,7 @@ class PackageSpaceTimeGP:
 
         Args:
             X: Space inputs, shape [M, D].
-            t: Raw sweep index of each query, shape [M].
+            t: Raw time index of each query, shape [M].
 
         Returns:
             ``(mean [M], sd [M])``, sd including the observation noise.

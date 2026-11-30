@@ -1,0 +1,42 @@
+# BED screening of the in-house 7 x 7 x 7 x 10 waveform sweep (task plan Step 14; received 2026-11-30).
+# One rat (rCer1.5), one cortical electrode (24, at (8, 4)), fixed current: pulse width 7 x frequency 7 x train
+# duration 7 = 343 sites, 10 repetitions, 4 EMG channels.
+# Inferred, to confirm with the lab (the folder README describes an older layout): metric 0 = peak EMG, window from
+# stimulation onset to 100 ms after the train. EMG order = rCer1.5's in the 5d_rat README, confirmed by the
+# collaborator 2026-11-30.
+# Declared choices (not picked from responses): metric 0 (peak EMG, as in 5d_rat); lab validity flags only
+# (valid_own == 1); every EMG channel is its own task (figures.per_channel), nothing is pooled across channels;
+# D10 / D11 describe, they gate nothing.
+experiment: bed_screening
+loader:
+  name: inhouse_7x7x7x10
+  args:
+    subject: rCer1.5
+    metric: 0
+data_root: ./data
+output_root: output/bed_screening
+tag: baseline
+seed: 42
+analysis:
+  n_splits: 50
+  min_repeated_fraction: 0.5
+  min_sites: 5
+  min_order_trials: 10
+  population_grid_points: 50
+  population_min_subject_fraction: 0.5
+  pulse_count_axes: {frequency: frequency, duration: train_duration, series: pulse_width}
+  # D12 cross-session check (user, 2026-11-30): the same electrode 24 at (8, 4) in the 5d_rat rCer1.5 session, whose
+  # 4 x 4 x 4 levels all lie in this grid (64 shared sites); electrode_index 31 = (8, 4) in (x, y) order. Tests the
+  # EMG order (triceps is flagged unusable there, so 4 x 3 pairs). Report only; the order was then confirmed by the
+  # collaborator (2026-11-30).
+  cross_session:
+    loader: 5d_rat_slice
+    args: {subjects: [0], electrode_index: 31}
+    decimals: 3
+figures:
+  focus:
+    subject: null
+    condition: null
+    channel: null
+  per_channel: true
+  formats: [svg]

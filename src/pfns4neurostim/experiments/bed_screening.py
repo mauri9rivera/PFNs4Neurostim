@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import glob
 import os
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import pandas as pd
 import yaml
@@ -39,8 +40,9 @@ _KEYS: dict[str, set[str]] = {
     "": {"experiment", "loader", "data_root", "output_root", "tag", "seed", "analysis", "figures"},
     "loader": {"name", "args"},
     "analysis": {"n_splits", "min_repeated_fraction", "min_sites", "min_order_trials", "population_grid_points",
-                 "population_min_subject_fraction", "d3_split_by", "d5_row_axis"},
-    "figures": {"focus", "formats"},
+                 "population_min_subject_fraction", "d3_split_by", "d5_row_axis", "pulse_count_axes",
+                 "cross_session"},
+    "figures": {"focus", "formats", "per_channel"},
     "figures.focus": {"subject", "condition", "channel"},
 }
 #: Keys a config may leave out (absent = the behaviour before the key existed). ``analysis.d3_split_by``: list of
@@ -50,10 +52,25 @@ _KEYS: dict[str, set[str]] = {
 #: ``analysis.d5_row_axis``: a metric axis whose levels become the rows of D5 (each row: the first subject, in sorted
 #: order, that has the level; see :func:`..analysis.bed_screening.d5_row_subjects`); those subjects are recorded under
 #: ``resolved.d5_rows`` of the run's ``config.yaml``. Absent: D5 draws the focus subject only.
-_OPTIONAL: dict[str, set[str]] = {"analysis": {"d3_split_by", "d5_row_axis"}}
+#: ``figures.per_channel`` (user, 2026-11-30): every channel of the focus subject and condition is its own task: D4 and
+#: D5 become folders with one figure per channel (``figures/D4_surfaces/<channel>.svg``), and D10 (the interaction
+#: curves at every level of the third axis, three metric axes only) is written as ``figures/D10_interaction_slices/
+#: <channel>/<x axis>.svg``. ``analysis.pulse_count_axes``: ``{frequency, duration, series}`` axis names; adds D11
+#: (site mean vs pulses per train, ``floor(f * d / 1000) + 1``, coloured by the series axis).
+#: ``analysis.cross_session``: ``{loader, args, decimals}`` of a reference recording with the same axes; adds D12
+#: (Spearman of site means over the shared sites for every channel pair; tables ``cross_session_sites`` and
+#: ``cross_session``).
+_OPTIONAL: dict[str, set[str]] = {"analysis": {"d3_split_by", "d5_row_axis", "pulse_count_axes",
+                                               "cross_session"},
+                                  "figures": {"per_channel"}}
 _D3_DIR: str = "D3_marginal_curves"
 _D3_PREFIX: str = "marginal_curves_"
 _TASK_TABLE: str = "task_curves"
+_PER_CHANNEL_VIEWS: tuple[str, ...] = ("D4_surfaces", "D5_interactions")
+_SLICE_DIR: str = "D10_interaction_slices"
+_D11: str = "D11_pulse_count"
+_D12: str = "D12_cross_session"
+_CROSS_TABLES: tuple[str, ...] = ("cross_session_sites", "cross_session")
 _TABLES: tuple[str, ...] = ("site_stats", "coverage", "marginal_curves", "population_curves", "pair_surfaces",
                             "mean_sd_slopes", "order_residuals", "order_trend", "reliability", "reliability_population",
                             "channel_agreement", "screening_summary")
@@ -185,6 +202,17 @@ def run(cfg: BedScreeningConfig) -> str:
         tables[_TASK_TABLE] = bs.task_curves(bt, split_by)
     elif os.path.isfile(task_path):                           # a table left by an earlier split run
         os.remove(task_path)
+    cross = a.get("cross_session")
+    for name in _CROSS_TABLES:                                # tables of an earlier run with the check
+        stale = os.path.join(tdir, f"{name}.csv")
+        if not cross and os.path.isfile(stale):
+            os.remove(stale)
+    if cross:
+        ref = registry.load(str(cross["loader"]), data_root=str(cfg.raw["data_root"]), **dict(cross["args"] or {}))
+        sites = bs.cross_session_sites(bt, ref, int(cross["decimals"]))
+        tables["cross_session_sites"] = sites
+        tables["cross_session"] = bs.cross_session_agreement(sites, int(a["min_sites"])).assign(
+            reference=ref.source_id, reference_cohort=ref.cohort)
     for name, df in tables.items():
         df.to_csv(os.path.join(tdir, f"{name}.csv"), index=False)
     resolved = copy.deepcopy(cfg.raw)
@@ -253,6 +281,38 @@ def replot(run_dir: str, formats: Sequence[str]) -> list[str]:
         "D8_reliability": viz.plot_reliability(t["reliability"], t["reliability_population"]),
         "D9_agreement": viz.plot_agreement(t["channel_agreement"], f[0], f[1]),
     }
+    figs[_D12] = None
+    cross_path = os.path.join(tdir, "cross_session.csv")
+    if (resolved.get("analysis") or {}).get("cross_session") and os.path.isfile(cross_path):
+        str_cols = {"channel": str, "ref_channel": str}
+        agree = pd.read_csv(cross_path, dtype=str_cols)
+        sites = pd.read_csv(os.path.join(tdir, "cross_session_sites.csv"), dtype=str_cols)
+        ref_name = f"{agree['reference'].iloc[0]} ({agree['reference_cohort'].iloc[0]})"
+        figs[_D12] = viz.plot_cross_session(agree, sites, ref_name, bt.response_unit, bt.response_unit)
+    per_channel = bool((resolved.get("figures") or {}).get("per_channel"))
+    count_axes = (resolved.get("analysis") or {}).get("pulse_count_axes")
+    figs[_D11] = None
+    if count_axes:
+        site = t["site_stats"]
+        counts = bs.pulse_count(site[count_axes["frequency"]].to_numpy(), site[count_axes["duration"]].to_numpy())
+        figs[_D11] = viz.plot_pulse_count(site, counts, str(count_axes["series"]), labels, bt.response_label)
+    channel_figs: dict[str, Callable[[], Any]] = {}
+    if per_channel:                          # one task per channel: D4 / D5 become folders, plus D10
+        for name in _PER_CHANNEL_VIEWS:
+            figs[name] = None                # the single focus-channel figure is replaced by the folder
+        chans = sorted(t["site_stats"].loc[(t["site_stats"]["subject"] == f[0])
+                                           & (t["site_stats"]["condition"] == f[1]), "channel"].unique())
+        for ch in chans:
+            slug = bs._slug(ch)
+            # Built lazily: each figure is saved and closed before the next one is drawn.
+            channel_figs[os.path.join(fdir, "D4_surfaces", slug)] = functools.partial(
+                viz.plot_surfaces, t["pair_surfaces"], f[0], f[1], ch, labels, bt.response_label)
+            channel_figs[os.path.join(fdir, "D5_interactions", slug)] = functools.partial(
+                viz.plot_interactions, t["pair_surfaces"], f[0], f[1], ch, labels, bt.response_label)
+            for x_axis in bt.axis_names:
+                channel_figs[os.path.join(fdir, _SLICE_DIR, slug, x_axis)] = functools.partial(
+                    viz.plot_interaction_slices, t["site_stats"], bt.axis_names, x_axis, f[0], f[1], ch, labels,
+                    bt.response_label)
     written: list[str] = []
     for name, fig in figs.items():
         if fig is None:                      # nothing to show for this dataset: no figure, and no stale one left
@@ -262,6 +322,17 @@ def replot(run_dir: str, formats: Sequence[str]) -> list[str]:
                     os.remove(stale)
             continue
         written.extend(style.save_figure(fig, fdir, name, formats=tuple(formats)))
+    for stem, build in channel_figs.items():
+        fig = build()
+        if fig is not None:
+            written.extend(style.save_figure(fig, os.path.dirname(stem), os.path.basename(stem),
+                                             formats=tuple(formats)))
+    if per_channel:                          # channels of an earlier run that are gone now
+        kept = {os.path.normcase(os.path.abspath(p)) for p in written}
+        for folder in (*_PER_CHANNEL_VIEWS, _SLICE_DIR):
+            for stale in glob.glob(os.path.join(fdir, folder, "**", "*.*"), recursive=True):
+                if os.path.normcase(os.path.abspath(stale)) not in kept:
+                    os.remove(stale)
     if task_figs:
         tdir_out = os.path.join(fdir, _D3_DIR)
         for task, fig in task_figs.items():

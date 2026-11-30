@@ -4,7 +4,7 @@ Modelled on the figures of the earlier ``neural_drift`` package (``docs/neural_d
 scores:
 
 * :func:`plot_channel_illustration` -- one figure per EMG channel (the package drew eight hand-picked channels):
-  next-sweep forecasts at the best electrodes over the sweeps for three models, and maps of what each model forecasts
+  the forecasts at the best electrodes on the stimulation index for three models, and maps of what each model forecasts
   at an early and the last origin (``forecast_illustration.plot``);
 * :func:`plot_forecast_scores` -- one dot per channel and model for each score (``figures.fig_forecast``);
 * :func:`plot_crps_over_session` -- each forecast's CRPS across the session, as a fraction of the channel's response
@@ -14,8 +14,8 @@ scores:
 
 Every function takes plain DataFrames / :class:`ChannelForecast` objects and returns a figure; the I/O (tables, trials,
 the electrode ground truth) is in ``experiments/drift_forecast_figures.py``. Everything visual comes from :mod:`.style`.
-Descriptive only: no verdict, no gate; the ground truth of the maps is the +-1-sweep window mean of the run's config
-(not causal), and the package's smoother and causal ground truths do not exist here.
+Descriptive only: no verdict, no gate; the ground truth of the maps is each electrode's mean over its hits within the run's
+``gt_window_stimulations`` of the window's first stimulation (not causal), and the package's smoother and causal ground truths do not exist here.
 """
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ __all__ = [
     "plot_channel_illustration",
     "plot_forecast_scores",
     "plot_crps_over_session",
+    "draw_hit_track",
     "crps_per_range",
     "response_ranges",
     "draw_forecast_track",
@@ -45,41 +46,50 @@ __all__ = [
     "plot_pit_histograms",
     "plot_cumulative_regret",
     "context_sensitivity_table",
+    "sensitivity_x",
     "plot_context_sensitivity",
 ]
+
+
+_HIT_COLUMNS: tuple[str, ...] = ("j", "electrode", "y")
+_TARGET_COLUMNS: tuple[str, ...] = ("model", "origin", "j", "electrode", "mean", "q_lo", "q_hi")
 
 
 @dataclass(frozen=True)
 class ChannelForecast:
     """Everything the illustration of one EMG channel (implant x muscle) draws.
 
-    Shapes: ``E`` electrodes, ``S`` sweeps, ``K`` forecast origins; the forecast of origin ``origins[k]`` is for sweep
-    ``origins[k] + 1``.
+    Shapes: ``E`` electrodes, ``S`` windows of ``window`` stimulations (a rat3 sweep; a stretch of time on rat1 / rat2),
+    ``K`` forecast origins; the forecast of origin ``origins[k]`` is for window ``origins[k] + 1``.
 
     Attributes:
         implant: Implant id.
         muscle: Muscle name.
         xy: Integer grid position (``p0``, ``p1``) of every electrode, shape [E, 2]; row ``e`` is electrode ``e``.
-        sweeps: Sweep indices in ascending order, shape [S].
-        measured: Mean measured response per sweep and electrode, shape [S, E]; NaN where not stimulated.
-        gt: Window ground truth per sweep and electrode, shape [S, E]; NaN where undefined.
+        windows: Window indices in ascending order, shape [S].
+        measured: Mean measured response per window and electrode, shape [S, E]; NaN where not stimulated.
+        gt: Window ground truth per window and electrode, shape [S, E]; NaN where undefined.
         origins: Forecast origins, ascending, shape [K].
-        mean: Per model, forecast mean for sweep ``origin + 1`` per electrode, shape [K, E]; NaN where that electrode
+        mean: Per model, forecast mean for window ``origin + 1`` per electrode, shape [K, E]; NaN where that electrode
             was not a target.
         lo: Per model, lower bound of the central ``coverage`` predictive interval, same shape as ``mean``.
         hi: Per model, upper bound of that interval, same shape as ``mean``.
         pick: Per model, the electrode picked at each origin (argmax of the forecast over the grid), shape [K].
         regret: Per model, relative regret of the pick at each origin, shape [K]; NaN if undefined.
-        log_score: Per model, causal-bin log score averaged over the target sweep's stimulations, shape [K].
-        seen: Mean response per electrode over the sweeps ``<= origin``, shape [K, E]; NaN where none.
-        gt_half_width: Half-width (sweeps) of the ground-truth window.
+        log_score: Per model, causal-bin log score averaged over the target window's stimulations, shape [K].
+        seen: Mean response per electrode over the windows ``<= origin``, shape [K, E]; NaN where none.
+        hits: Every delivered stimulation of the channel, columns ``j`` (stimulation index), ``electrode``, ``y``.
+        targets: Every scored forecast, columns ``model``, ``origin``, ``j``, ``electrode``, ``mean``, ``q_lo``,
+            ``q_hi`` (one row per model and target stimulation).
+        gt_half_width: Half-width (stimulations) of the ground-truth window.
         coverage: Nominal coverage of the ``lo`` / ``hi`` interval (the run's ``scores.pit_coverage``).
+        window: Stimulations per window.
     """
 
     implant: str
     muscle: str
     xy: np.ndarray
-    sweeps: np.ndarray
+    windows: np.ndarray
     measured: np.ndarray
     gt: np.ndarray
     origins: np.ndarray
@@ -92,9 +102,12 @@ class ChannelForecast:
     seen: np.ndarray
     gt_half_width: int
     coverage: float
+    window: int
+    hits: pd.DataFrame
+    targets: pd.DataFrame
 
     def __post_init__(self) -> None:
-        n_e, n_s, n_k = self.xy.shape[0], self.sweeps.size, self.origins.size
+        n_e, n_s, n_k = self.xy.shape[0], self.windows.size, self.origins.size
         shapes = {"measured": (self.measured, (n_s, n_e)), "gt": (self.gt, (n_s, n_e)), "seen": (self.seen, (n_k, n_e))}
         for model in self.mean:
             for name, table in (("mean", self.mean), ("lo", self.lo), ("hi", self.hi)):
@@ -106,6 +119,10 @@ class ChannelForecast:
                 raise ValueError(f"{self.implant}/{self.muscle}: {name} has shape {np.shape(arr)}, expected {want}")
         if n_k == 0:
             raise ValueError(f"{self.implant}/{self.muscle}: no forecast origin")
+        for name, frame, cols in (("hits", self.hits, _HIT_COLUMNS), ("targets", self.targets, _TARGET_COLUMNS)):
+            missing = sorted(set(cols) - set(frame.columns))
+            if missing:
+                raise ValueError(f"{self.implant}/{self.muscle}: {name} lacks columns {missing}")
         if not 0.0 < self.coverage < 1.0:
             raise ValueError(f"{self.implant}/{self.muscle}: coverage must be in (0, 1), got {self.coverage}")
         for model in self.mean:
@@ -118,9 +135,10 @@ class ChannelForecast:
 def unit_scaled(cf: ChannelForecast) -> ChannelForecast:
     """The channel on a 0-1 response scale, for display only.
 
-    The map is ``(y - lo) / (hi - lo)`` with ``lo`` / ``hi`` the minimum and maximum of the channel's measured sweep x
-    electrode means over the whole session (so it uses sweeps after each origin; it touches no score). It is applied to
-    everything drawn on the response scale: measured, ground truth, data seen, and each model's mean and interval bounds.
+    The map is ``(y - lo) / (hi - lo)`` with ``lo`` / ``hi`` the minimum and maximum of the channel's measured window x
+    electrode means over the whole session (so it uses windows after each origin; it touches no score). It is applied to
+    everything drawn on the response scale: measured, ground truth, data seen, the hits, and each model's mean and
+    interval bounds (per window and per target).
     Picks, relative regrets and the causal-bin log score (a bin probability) are invariant under it and are kept.
 
     Args:
@@ -142,7 +160,8 @@ def unit_scaled(cf: ChannelForecast) -> ChannelForecast:
 
     return replace(cf, measured=f(cf.measured), gt=f(cf.gt), seen=f(cf.seen),
                    mean={m: f(v) for m, v in cf.mean.items()}, lo={m: f(v) for m, v in cf.lo.items()},
-                   hi={m: f(v) for m, v in cf.hi.items()})
+                   hi={m: f(v) for m, v in cf.hi.items()}, hits=cf.hits.assign(y=f(cf.hits["y"])),
+                   targets=cf.targets.assign(**{c: f(cf.targets[c]) for c in ("mean", "q_lo", "q_hi")}))
 
 
 def _nanmean(values: np.ndarray, axis: int) -> np.ndarray:
@@ -183,22 +202,79 @@ def _top_row(
     ranked: np.ndarray,
     n_top: int,
     y_key: str,
+    x_axis: str,
 ) -> None:
-    """The forecast-over-sweeps panels: the ``n_top`` best electrodes one by one, then their mean.
+    """The top-row panels: the ``n_top`` best electrodes one by one (and, per window, their mean).
 
     Args:
-        axes: ``n_top + 1`` axes.
+        axes: ``n_top`` axes on the stimulation index, ``n_top + 1`` per window.
         cf: The channel.
         models: Models drawn.
         ranked: Electrodes by descending mean ground truth, shape [E].
         n_top: Number of single electrodes.
         y_key: :func:`style.axis_label` key of the response axis.
+        x_axis: ``'stimulation'`` (:func:`draw_hit_track`) or ``'window'`` (:func:`draw_forecast_track`).
     """
-    groups = [(ranked[[i]], style.DRIFT_ILLUSTRATION_TOP_TITLES[i].format(electrode=int(ranked[i])))
-              for i in range(min(n_top, len(style.DRIFT_ILLUSTRATION_TOP_TITLES)))]
+    titles = [style.DRIFT_ILLUSTRATION_TOP_TITLES[i].format(electrode=int(ranked[i])) for i in range(n_top)]
+    if x_axis == "stimulation":
+        for i, ax in enumerate(axes):
+            draw_hit_track(ax, cf, models, int(ranked[i]), title=titles[i], y_key=y_key if i == 0 else None)
+        return
+    groups = [(ranked[[i]], titles[i]) for i in range(n_top)]
     groups.append((ranked[:n_top], style.DRIFT_ILLUSTRATION_MEAN_TITLE.format(n=n_top)))
-    for j, (ax, (idx, title)) in enumerate(zip(axes, groups)):
-        draw_forecast_track(ax, cf, models, idx, title=title, y_key=y_key if j == 0 else None)
+    for i, (ax, (idx, title)) in enumerate(zip(axes, groups)):
+        draw_forecast_track(ax, cf, models, idx, title=title, y_key=y_key if i == 0 else None)
+
+
+def draw_hit_track(
+    ax: mpl.axes.Axes,
+    cf: ChannelForecast,
+    models: Sequence[str],
+    electrode: int,
+    *,
+    title: str | None,
+    y_key: str | None,
+) -> None:
+    """One electrode through the session on the stimulation index: its hits, each model's forecasts, the ground truth.
+
+    Every delivered stimulation of the electrode is a dot at its own index (context ones included); each model's
+    forecast mean and central interval are drawn at the target stimulations, issued at the last origin before them;
+    thin vertical lines mark where each refit starts forecasting (``(origin + 1) * window``); the window ground truth
+    is a dashed step over each window. The y range covers every hit, forecast mean and ground truth.
+
+    Args:
+        ax: Target axes.
+        cf: The channel.
+        models: Models drawn.
+        electrode: Electrode index.
+        title: Panel title, or None.
+        y_key: :func:`style.axis_label` key of the response axis, or None for no y label.
+    """
+    hits = cf.hits[cf.hits["electrode"] == electrode].sort_values("j")
+    tg = cf.targets[(cf.targets["electrode"] == electrode) & cf.targets["model"].isin(models)].sort_values("j")
+    gt = cf.gt[:, electrode]                                                 # [S]
+    shown = np.concatenate([gt, tg["mean"].to_numpy(float), hits["y"].to_numpy(float)])
+    shown = shown[np.isfinite(shown)]
+    lo, hi = (float(shown.min()), float(shown.max())) if shown.size else (0.0, 1.0)
+    pad = style.DRIFT_ILLUSTRATION_YPAD * (hi - lo if hi > lo else max(abs(hi), 1.0))
+    for k in cf.origins:
+        ax.axvline((k + 1) * cf.window, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH,
+                   alpha=style.FAINT_ALPHA, zorder=0)
+    for m in models:
+        d = tg[tg["model"] == m]
+        ax.fill_between(d["j"], d["q_lo"], d["q_hi"], color=style.model_color(m), alpha=style.BAND_ALPHA / 2, lw=0)
+        ax.plot(d["j"], d["mean"], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.5, label="_nolegend_"))
+    edges = np.append(cf.windows, cf.windows[-1] + 1) * cf.window            # [S + 1] window starts, then the end
+    ax.stairs(gt, edges, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
+    ax.plot(hits["j"], hits["y"], "o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE * 0.6, zorder=5)
+    ax.set_ylim(lo - pad, hi + pad)
+    ax.set_xlim(0, float(edges[-1]))
+    ax.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3))
+    if title is not None:
+        ax.set_title(title)
+    ax.set_xlabel(style.axis_label("stimulation"))
+    if y_key is not None:
+        ax.set_ylabel(style.axis_label(y_key))
 
 
 def draw_forecast_track(
@@ -210,9 +286,9 @@ def draw_forecast_track(
     title: str | None,
     y_key: str | None,
 ) -> None:
-    """Forecast of a group of electrodes over the sweeps: measured means, window ground truth, each model's mean + band.
+    """Forecast of a group of electrodes over the windows: measured means, window ground truth, each model's mean + band.
 
-    The group's value at a sweep is the mean over its electrodes (the band: the mean of their interval bounds).
+    The group's value at a window is the mean over its electrodes (the band: the mean of their interval bounds).
     Measurements outside the shown range are drawn as edge triangles (view only).
 
     Args:
@@ -223,7 +299,7 @@ def draw_forecast_track(
         title: Panel title, or None.
         y_key: :func:`style.axis_label` key of the response axis, or None for no y label.
     """
-    x_fc = cf.origins + 1                                                    # [K] target sweep of each forecast
+    x_fc = cf.origins + 1                                                    # [K] target window of each forecast
     off_lo, off_hi = style.DRIFT_OFFSCALE_MARKERS
     centre = {m: _nanmean(cf.mean[m][:, idx], 1) for m in models}            # [K]
     band_lo = {m: _nanmean(cf.lo[m][:, idx], 1) for m in models}            # [K] mean of the per-electrode bounds
@@ -237,20 +313,20 @@ def draw_forecast_track(
     for m in models:
         ax.fill_between(x_fc, band_lo[m], band_hi[m], color=style.model_color(m), alpha=style.BAND_ALPHA / 2, lw=0)
         ax.plot(x_fc, centre[m], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.7, label="_nolegend_"))
-    ax.plot(cf.sweeps, gt, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
+    ax.plot(cf.windows, gt, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
     inside = np.isfinite(meas) & (meas >= ylo) & (meas <= yhi)
-    ax.plot(cf.sweeps[inside], meas[inside], "o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE, zorder=5)
+    ax.plot(cf.windows[inside], meas[inside], "o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE, zorder=5)
     above, below = np.isfinite(meas) & (meas > yhi), np.isfinite(meas) & (meas < ylo)
     for out_of_range, edge, marker in ((above, yhi, off_hi), (below, ylo, off_lo)):
         if out_of_range.any():          # an empty clip_on=False line makes constrained layout collapse the axes
-            ax.plot(cf.sweeps[out_of_range], np.full(out_of_range.sum(), edge), marker, color=style.OUTLINE_COLOR,
+            ax.plot(cf.windows[out_of_range], np.full(out_of_range.sum(), edge), marker, color=style.OUTLINE_COLOR,
                     ms=style.MARKER_SIZE + 1, clip_on=False, zorder=5)
     ax.set_ylim(ylo, yhi)
-    ax.set_xlim(cf.sweeps.min() - 0.5, cf.sweeps.max() + 0.5)
+    ax.set_xlim(cf.windows.min() - 0.5, cf.windows.max() + 0.5)
     ax.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3))
     if title is not None:
         ax.set_title(title)
-    ax.set_xlabel(style.axis_label("sweep"))
+    ax.set_xlabel(style.axis_label("window"))
     style.set_integer_xaxis(ax)
     if y_key is not None:
         ax.set_ylabel(style.axis_label(y_key))
@@ -270,7 +346,7 @@ def _map_row(
         axes: ``3 + len(models)`` axes.
         cf: The channel.
         models: Models drawn.
-        k: The origin (a value of ``cf.origins``); the maps are for sweep ``k + 1``.
+        k: The origin (a value of ``cf.origins``); the maps are for window ``k + 1``.
         cmap: Colormap (NaN drawn in the colormap's bad colour).
         norm: Shared colour normalisation.
 
@@ -278,18 +354,19 @@ def _map_row(
         The mappable of the last map (for the shared colorbar).
 
     Raises:
-        ValueError: If ``k`` is not an origin of the channel or its target sweep is missing.
+        ValueError: If ``k`` is not an origin of the channel or its target window is missing.
     """
     text = style.DRIFT_ILLUSTRATION_TEXT
     ki = int(np.flatnonzero(cf.origins == k)[0]) if k in cf.origins else -1
-    ti = int(np.flatnonzero(cf.sweeps == k + 1)[0]) if (k + 1) in cf.sweeps else -1
+    ti = int(np.flatnonzero(cf.windows == k + 1)[0]) if (k + 1) in cf.windows else -1
     if ki < 0 or ti < 0:
-        raise ValueError(f"{cf.implant}/{cf.muscle}: origin {k} or its target sweep {k + 1} is not in the channel")
+        raise ValueError(f"{cf.implant}/{cf.muscle}: origin {k} or its target window {k + 1} is not in the channel")
     gt_row = cf.gt[ti]                                                       # [E]
     star = int(np.nanargmax(gt_row)) if np.isfinite(gt_row).any() else None
-    lo, hi = max(0, k + 1 - cf.gt_half_width), min(int(cf.sweeps.max()), k + 1 + cf.gt_half_width)
+    centre = (k + 1) * cf.window                                             # T + 1, the ground truth's centre
+    lo, hi = max(0, centre - cf.gt_half_width), centre + cf.gt_half_width    # stimulation indices
     panels: list[tuple[str, np.ndarray, str | None]] = [
-        (text["map_measured"].format(sweep=k + 1, n=int(np.isfinite(cf.measured[ti]).sum())), cf.measured[ti], None),
+        (text["map_measured"].format(window=k + 1, n=int(np.isfinite(cf.measured[ti]).sum())), cf.measured[ti], None),
         (text["map_gt"].format(lo=lo, hi=hi), gt_row, None),
     ]
     for m in models:
@@ -317,7 +394,7 @@ def _map_row(
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_frame_on(False)
-    axes[0].set_ylabel(text["row_label"].format(k=k, sweep=k + 1), fontsize=style.FONT_SIZES["annotation"])
+    axes[0].set_ylabel(text["row_label"].format(k=k, window=k + 1), fontsize=style.FONT_SIZES["annotation"])
     return mesh
 
 
@@ -328,12 +405,13 @@ def plot_channel_illustration(
     map_origins: Sequence[int] | None = None,
     n_top: int = style.DRIFT_ILLUSTRATION_TOP_ELECTRODES,
     unit_scale: bool = style.DRIFT_ILLUSTRATION_UNIT_SCALE,
+    x_axis: str = next(iter(style.DRIFT_ILLUSTRATION_X_AXES)),
 ) -> mpl.figure.Figure:
-    """How each model forecasts the next sweep on one EMG channel (the package's ``forecast_illustration.plot``).
+    """How each model forecasts the next window on one EMG channel (the package's ``forecast_illustration.plot``).
 
-    Top row: the forecast of each sweep from the sweeps before it, at the ``n_top`` best electrodes and their mean, for
-    each model (mean line and its central predictive interval), the measured responses (off-axis ones as triangles) and the window ground
-    truth. Below, two rows of electrode maps at an early and at the last origin on one colour scale: measured, window
+    Top row: the ``n_top`` best electrodes, either on the stimulation index (:func:`draw_hit_track`: every measured
+    response, each model's forecast mean and central predictive interval at the stimulations it forecast, the origins)
+    or one point per window (:func:`draw_forecast_track`, plus the mean of the ``n_top``), with the window ground truth. Below, two rows of electrode maps at an early and at the last origin on one colour scale: measured, window
     ground truth, each model's forecast, the data seen; a star marks the ground-truth best electrode, a ring each model's
     pick.
 
@@ -344,12 +422,15 @@ def plot_channel_illustration(
             :data:`style.DRIFT_ILLUSTRATION_EARLY_FRACTION`) and the last.
         n_top: Number of best electrodes in the top row (at most ``len(style.DRIFT_ILLUSTRATION_TOP_TITLES)``).
         unit_scale: Draw responses on the channel's 0-1 scale (:func:`unit_scaled`) instead of raw EMG.
+        x_axis: Top row on the stimulation index (``'stimulation'``) or per window (``'window'``); the keys of
+            :data:`style.DRIFT_ILLUSTRATION_X_AXES`.
 
     Returns:
         The figure.
 
     Raises:
-        ValueError: If none of ``models`` is in ``cf``, ``n_top`` is out of range, or a map origin is not an origin.
+        ValueError: If none of ``models`` is in ``cf``, ``n_top`` or ``x_axis`` is out of range, or a map origin is not
+            an origin.
     """
     y_key = "emg_response_unit" if unit_scale else "emg_response"
     if unit_scale:
@@ -360,6 +441,8 @@ def plot_channel_illustration(
         raise ValueError(f"{cf.implant}/{cf.muscle}: none of {wanted} was run; available {sorted(cf.mean)}")
     if not 1 <= n_top <= len(style.DRIFT_ILLUSTRATION_TOP_TITLES):
         raise ValueError(f"n_top must be in [1, {len(style.DRIFT_ILLUSTRATION_TOP_TITLES)}], got {n_top}")
+    if x_axis not in style.DRIFT_ILLUSTRATION_X_AXES:
+        raise ValueError(f"x_axis must be one of {sorted(style.DRIFT_ILLUSTRATION_X_AXES)}, got {x_axis!r}")
     ks = [int(v) for v in cf.origins]
     rows = list(map_origins) if map_origins is not None else \
         [ks[int(len(ks) * style.DRIFT_ILLUSTRATION_EARLY_FRACTION)], ks[-1]]
@@ -381,8 +464,9 @@ def plot_channel_illustration(
     fig = plt.figure(figsize=(w, sum(heights) + style.DECORATION_HEIGHT), layout=style.LAYOUT_ENGINE)
     outer = fig.add_gridspec(len(heights), 2, width_ratios=[1.0, style.DRIFT_ILLUSTRATION_COLORBAR_WIDTH],
                              height_ratios=heights)
-    top = outer[0, 0].subgridspec(1, n_top + 1)
-    _top_row([fig.add_subplot(top[0, i]) for i in range(n_top + 1)], cf, drawn, ranked, n_top, y_key)
+    n_panels = n_top + (x_axis == "window")
+    top = outer[0, 0].subgridspec(1, n_panels)
+    _top_row([fig.add_subplot(top[0, i]) for i in range(n_panels)], cf, drawn, ranked, n_top, y_key, x_axis)
     mesh = None
     for r, k in enumerate(rows):
         sub = outer[1 + r, 0].subgridspec(1, n_cols)
@@ -391,16 +475,23 @@ def plot_channel_illustration(
     cb.set_label(style.axis_label(y_key))
 
     text = style.DRIFT_ILLUSTRATION_TEXT
-    off_lo, off_hi = style.DRIFT_OFFSCALE_MARKERS
     handles = [_legend_handle("line", text["forecast"].format(model=style.model_label(m), c=100.0 * cf.coverage),
                               **{k: v for k, v in style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.7).items()
                                  if k != "label"}) for m in drawn]
     handles += [
         _legend_handle("line", text["gt"].format(h=cf.gt_half_width), color=style.CALIBRATION_TARGET_COLOR,
                        lw=style.LINE_WIDTH, ls="--"),
-        _legend_handle("marker", text["measured"], marker="o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE),
+    ]
+    off_lo, off_hi = style.DRIFT_OFFSCALE_MARKERS
+    handles += [
+        _legend_handle("marker", text["measured"], marker="o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE * 0.6),
+        _legend_handle("line", text["origin"], color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH),
+    ] if x_axis == "stimulation" else [
+        _legend_handle("marker", text["measured_window"], marker="o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE),
         _legend_handle("marker", text["above"], marker=off_hi, color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE + 1),
         _legend_handle("marker", text["below"], marker=off_lo, color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE + 1),
+    ]
+    handles += [
         _legend_handle("marker", text["star"], marker="*", markerfacecolor="white",
                        markeredgecolor=style.OUTLINE_COLOR, ms=style.MARKER_SIZE * 2.4),
         _legend_handle("marker", text["ring"], marker="o", markerfacecolor="none",
@@ -411,13 +502,15 @@ def plot_channel_illustration(
     # Legend and caption sit inside the footer without taking part in the layout (their size would collapse the axes).
     foot.legend(*zip(*handles), loc="upper center", ncol=3, frameon=False,
                 fontsize=style.FONT_SIZES["legend"]).set_in_layout(False)
-    caption = textwrap.fill(style.DRIFT_ILLUSTRATION_CAPTION.format(h=cf.gt_half_width, c=100.0 * cf.coverage,
+    top_note = style.DRIFT_ILLUSTRATION_TOP_NOTE[x_axis].format(w=cf.window)
+    caption = textwrap.fill(style.DRIFT_ILLUSTRATION_CAPTION.format(top=top_note, h=cf.gt_half_width, w=cf.window,
+                                                                    c=100.0 * cf.coverage,
                                                                     scale=style.DRIFT_RESPONSE_SCALE_NOTE[unit_scale]),
                             width=style.DRIFT_CAPTION_WRAP_CHARS)
     foot.text(0.0, 0.0, caption, transform=foot.transAxes, ha="left", va="bottom",
               fontsize=style.FONT_SIZES["annotation"], in_layout=False)
     fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["illustration"].format(implant=implant_label(cf.implant),
-                                                                           muscle=cf.muscle))
+                                                                           muscle=cf.muscle, w=cf.window))
     return fig
 
 
@@ -461,13 +554,13 @@ def crps_per_range(table: pd.DataFrame, ranges: pd.DataFrame) -> pd.DataFrame:
 
 
 def response_ranges(trials: pd.DataFrame) -> pd.DataFrame:
-    """Per channel, the span of its measured sweep x electrode means over the whole session.
+    """Per channel, the span of its measured window x electrode means over the whole session.
 
-    The same ``hi - lo`` as :func:`unit_scaled` (the illustrations' 0-1 display map). It uses every sweep, including
+    The same ``hi - lo`` as :func:`unit_scaled` (the illustrations' 0-1 display map). It uses every window, including
     those after each origin; it rescales a score and decides nothing.
 
     Args:
-        trials: Every trial (columns ``implant, muscle, sweep, electrode, y``).
+        trials: Every trial (columns ``implant, muscle, window, electrode, y``).
 
     Returns:
         One row per channel: ``implant, muscle, response_range``.
@@ -477,7 +570,7 @@ def response_ranges(trials: pd.DataFrame) -> pd.DataFrame:
     """
     if not np.isfinite(trials["y"].to_numpy(dtype=float)).all():
         raise ValueError("response_ranges: non-finite responses in the trials")
-    means = trials.groupby(["implant", "muscle", "sweep", "electrode"], sort=False)["y"].mean()
+    means = trials.groupby(["implant", "muscle", "window", "electrode"], sort=False)["y"].mean()
     g = means.groupby(level=[0, 1], sort=False)
     return (g.max() - g.min()).rename("response_range").reset_index()
 
@@ -547,6 +640,54 @@ def plot_forecast_scores(
     return fig
 
 
+def _crps_panels(
+    table: pd.DataFrame, ranges: pd.DataFrame, x_col: str, x_key: str, title_key: str, *,
+    models: Sequence[str], log_y: bool, x_offset: int = 0,
+) -> mpl.figure.Figure:
+    """One panel per implant: per model, the mean over channels of ``crps_per_range`` against ``x_col``.
+
+    Args:
+        table: Rows with ``implant, muscle, model, crps_sum, n_targets`` and ``x_col``.
+        ranges: :func:`response_ranges` of the run's channels.
+        x_col: Column on the x axis (averaged within each value).
+        x_key: :func:`style.axis_label` key of the x axis.
+        title_key: Key of :data:`style.DRIFT_FORECAST_VIEW_TITLES`.
+        models: Models drawn (those absent from the run are skipped).
+        log_y: Log-scale y axis.
+        x_offset: Added to ``x_col`` for display.
+
+    Returns:
+        The figure.
+
+    Raises:
+        ValueError: If none of ``models`` is in the run.
+    """
+    o = crps_per_range(table, ranges)
+    drawn = [m for m in models if m in set(o["model"])]
+    if not drawn:
+        raise ValueError(f"none of {list(models)} is in the run")
+    implants = list(dict.fromkeys(o["implant"]))
+    fig, axes = style.figure(style.DRIFT_SESSION_WIDTH, nrows=1, ncols=len(implants),
+                             panel_aspect=style.DRIFT_SESSION_PANEL_ASPECT, sharey=True, layout=style.LAYOUT_ENGINE,
+                             squeeze=False)
+    for ax, implant in zip(axes[0], implants):
+        d = o[o["implant"] == implant]
+        for m in drawn:
+            per = d[d["model"] == m].groupby(x_col)["crps_per_range"].mean()           # [n_x]
+            ax.plot(per.index.to_numpy() + x_offset, per.to_numpy(), **style.plot_kwargs(m, label=style.model_label(m)))
+        if log_y:
+            ax.set_yscale("log")
+        ax.set_title(style.DRIFT_SESSION_PANEL_TITLE.format(implant=implant_label(implant), n=d["muscle"].nunique()))
+        ax.set_xlabel(style.axis_label(x_key))
+        style.set_integer_xaxis(ax)
+    axes[0, 0].set_ylabel(style.axis_label("crps_per_range"))
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncol=min(len(labels), style.DRIFT_LEGEND_MAX_COLUMNS + 1),
+               frameon=False, fontsize=style.FONT_SIZES["legend"])
+    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES[title_key])
+    return fig
+
+
 def plot_crps_over_session(
     origins: pd.DataFrame,
     ranges: pd.DataFrame,
@@ -554,10 +695,10 @@ def plot_crps_over_session(
     models: Sequence[str] = style.DRIFT_SESSION_MODELS,
     log_y: bool = style.DRIFT_SESSION_LOG_Y,
 ) -> mpl.figure.Figure:
-    """CRPS of every next-sweep forecast across the session, one panel per implant (absolute, no reference model).
+    """CRPS of every next-window forecast across the session, one panel per implant (absolute, no reference model).
 
     Each line is a model; a point is the mean over the implant's channels of the forecast's mean CRPS per target
-    divided by the channel's response range (:func:`crps_per_range`), at the forecast sweep (origin + 1).
+    divided by the channel's response range (:func:`crps_per_range`), at the forecast window (origin + 1).
 
     Args:
         origins: ``origins`` table (columns ``implant, muscle, model, origin, n_targets, crps_sum``).
@@ -567,34 +708,9 @@ def plot_crps_over_session(
 
     Returns:
         The figure.
-
-    Raises:
-        ValueError: If none of ``models`` is in the run.
     """
-    o = crps_per_range(origins, ranges)
-    drawn = [m for m in models if m in set(o["model"])]
-    if not drawn:
-        raise ValueError(f"plot_crps_over_session: none of {list(models)} is in the run")
-    implants = list(dict.fromkeys(o["implant"]))
-    fig, axes = style.figure(style.DRIFT_SESSION_WIDTH, nrows=1, ncols=len(implants),
-                             panel_aspect=style.DRIFT_SESSION_PANEL_ASPECT, sharey=True, layout=style.LAYOUT_ENGINE,
-                             squeeze=False)
-    for ax, implant in zip(axes[0], implants):
-        d = o[o["implant"] == implant]
-        for m in drawn:
-            per = d[d["model"] == m].groupby("origin")["crps_per_range"].mean()          # [K]
-            ax.plot(per.index.to_numpy() + 1, per.to_numpy(), **style.plot_kwargs(m, label=style.model_label(m)))
-        if log_y:
-            ax.set_yscale("log")
-        ax.set_title(style.DRIFT_SESSION_PANEL_TITLE.format(implant=implant_label(implant), n=d["muscle"].nunique()))
-        ax.set_xlabel(style.axis_label("forecast_sweep"))
-        style.set_integer_xaxis(ax)
-    axes[0, 0].set_ylabel(style.axis_label("crps_per_range"))
-    handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside lower center", ncol=min(len(labels), style.DRIFT_LEGEND_MAX_COLUMNS + 1),
-               frameon=False, fontsize=style.FONT_SIZES["legend"])
-    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["session_crps"])
-    return fig
+    return _crps_panels(origins, ranges, "origin", "forecast_window", "session_crps", models=models, log_y=log_y,
+                        x_offset=1)
 
 
 def plot_pit_histograms(pit_hist: pd.DataFrame, *, models: Sequence[str] | None = None) -> mpl.figure.Figure:
@@ -656,10 +772,10 @@ def plot_cumulative_regret(
     models: Sequence[str] | None = None,
     pooled_min_fraction: float = style.DRIFT_POOLED_MIN_FRACTION,
 ) -> mpl.figure.Figure:
-    """Cumulative relative regret of the picked electrode over the forecast sweeps: one panel per implant, then all.
+    """Cumulative relative regret of the picked electrode over the forecast windows: one panel per implant, then all.
 
     Per implant, the line is the mean over the implant's channels of each channel's running sum of the per-origin
-    relative regret against the forecast sweep, the band +-1.96 SE over channels (omitted for one channel and for the
+    relative regret against the forecast window, the band +-1.96 SE over channels (omitted for one channel and for the
     models in :data:`style.DRIFT_REGRET_NO_BAND_MODELS`). The last panel pools every channel of every implant, aligned
     on the forecast number (1 = a channel's first forecast), as the package's "all channels" panel; it is drawn while
     at least ``pooled_min_fraction`` of the channels have that many forecasts. A pick without a ground truth (NaN regret
@@ -692,7 +808,7 @@ def plot_cumulative_regret(
             cum = piv.fillna(style.DRIFT_REGRET_UNDEFINED_VALUE).cumsum()      # [K, channels]
             _regret_line(ax, cum, piv.index.to_numpy() + 1, model, style.model_label(model))
         ax.set_title(f"{implant_label(implant)} ({d['muscle'].nunique()} channels)")
-        ax.set_xlabel(style.axis_label("forecast_sweep"))
+        ax.set_xlabel(style.axis_label("forecast_window"))
         style.set_integer_xaxis(ax)
         _undefined_note(ax, d)
     ax = axes[0, -1]
@@ -730,43 +846,75 @@ def context_sensitivity_table(channel_scores: pd.DataFrame, ranges: pd.DataFrame
     """Per channel, model and context size: the sensitivity scores, averaged over the Sobol draws.
 
     Args:
-        channel_scores: ``channel_scores`` of a context-sampling run (columns ``sampling``, ``n_per_sweep``, ``draw``,
+        channel_scores: ``channel_scores`` of a context-sampling run (columns ``sampling``, ``n_per_window``, ``draw``,
             ``crps_sum``, ``n_targets``).
         ranges: :func:`response_ranges` of the run's channels.
 
     Returns:
-        One row per (implant, muscle, model, n_per_sweep) with ``sampling``, ``n_draws`` and the mean over draws of
+        One row per (implant, muscle, model, n_per_window) with ``sampling``, ``n_draws`` and the mean over draws of
         ``crps_per_range`` (:func:`crps_per_range`), ``mean_regret_rel`` and ``pit_coverage``.
 
     Raises:
-        ValueError: If the table has no ``n_per_sweep`` column (not a context-sampling run).
+        ValueError: If the table has no ``n_per_window`` column (not a context-sampling run).
     """
-    if "n_per_sweep" not in channel_scores:
-        raise ValueError("channel_scores has no n_per_sweep column: not a context-sampling run")
+    if "n_per_window" not in channel_scores:
+        raise ValueError("channel_scores has no n_per_window column: not a context-sampling run")
     cs = crps_per_range(channel_scores, ranges)
     cols = ["crps_per_range", "mean_regret_rel", "pit_coverage"]
-    out = cs.groupby(["implant", "muscle", "model", "n_per_sweep"], sort=False).agg(
+    out = cs.groupby(["implant", "muscle", "model", "n_per_window"], sort=False).agg(
         sampling=("sampling", "first"), n_draws=("draw", "nunique"), **{c: (c, "mean") for c in cols})
     return out.reset_index()
+
+
+def sensitivity_x(table: pd.DataFrame, kept: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """The x position of each context size: the stimulations it keeps per window, averaged over the drawn channels.
+
+    A sampled size that keeps exactly what the whole array keeps (a block window with no more distinct electrodes than
+    ``n``) is the same context as the whole array, so it is dropped and the whole-array point stands for it.
+
+    Args:
+        table: :func:`context_sensitivity_table` rows of the drawn channels.
+        kept: Stimulations kept per window, columns ``implant``, ``muscle``, ``n_per_window``, ``kept_per_window``
+            (mean over windows and draws), with the whole-array rows under the array's electrode count.
+
+    Returns:
+        ``(ns, xs)``: the kept ``n_per_window`` keys and their x positions, both sorted by x.
+
+    Raises:
+        ValueError: If ``kept`` lacks a (channel, size) of ``table``.
+    """
+    keys = table[["implant", "muscle", "n_per_window", "sampling"]].drop_duplicates()
+    merged = keys.merge(kept, on=["implant", "muscle", "n_per_window"], how="left")
+    if merged["kept_per_window"].isna().any():
+        missing = merged.loc[merged["kept_per_window"].isna(), ["implant", "muscle", "n_per_window"]]
+        raise ValueError(f"kept lacks {len(missing)} (channel, n_per_window) rows, e.g. {missing.iloc[0].tolist()}")
+    per_n = merged.groupby("n_per_window").agg(x=("kept_per_window", "mean"), sampling=("sampling", "first"))
+    full_x = per_n.loc[per_n["sampling"] == "full", "x"].to_numpy(float)               # [0 or 1]
+    same = (per_n["sampling"] != "full") & np.isclose(per_n["x"], full_x[0] if full_x.size else np.nan)
+    per_n = per_n[~same].sort_values("x")
+    return per_n.index.to_numpy(), per_n["x"].to_numpy(float)
 
 
 def plot_context_sensitivity(
     channel_scores: pd.DataFrame,
     ranges: pd.DataFrame,
+    kept: pd.DataFrame,
     *,
     nominal_coverage: float,
     models: Sequence[str] | None = None,
 ) -> mpl.figure.Figure:
-    """Forecast scores against the number of electrodes queried per sweep (context-size sensitivity).
+    """Forecast scores against the stimulations kept per window (context-size sensitivity).
 
     Panels (:data:`style.DRIFT_SENSITIVITY_PANELS`), all absolute: the mean CRPS per forecast as a fraction of the
     channel's response range, the mean relative regret of the picked electrode and the central PIT coverage. Each
     channel's value is first averaged over the Sobol draws; the line is the mean over channels and the band +-1.96 SE
-    over channels (omitted for one channel). The whole array is the rightmost point.
+    over channels (omitted for one channel). Each context size sits at the stimulations it keeps per window
+    (:func:`sensitivity_x`); the whole array is the rightmost point.
 
     Args:
         channel_scores: ``channel_scores`` of a context-sampling run.
         ranges: :func:`response_ranges` of the run's channels.
+        kept: Stimulations kept per window per channel and size (see :func:`sensitivity_x`).
         nominal_coverage: Nominal central coverage of the PIT panel.
         models: Models drawn; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
 
@@ -775,25 +923,24 @@ def plot_context_sensitivity(
     """
     table = context_sensitivity_table(channel_scores, ranges)
     order = _ordered_models(list(dict.fromkeys(table["model"])), models)
-    ns = np.sort(table["n_per_sweep"].unique())                                      # [n_sizes]
-    full_ns = set(table.loc[table["sampling"] == "full", "n_per_sweep"])
+    ns, xs = sensitivity_x(table, kept)                                               # [n_sizes], [n_sizes]
     panels = style.DRIFT_SENSITIVITY_PANELS
     fig, axes = style.figure(style.DRIFT_SENSITIVITY_WIDTH, nrows=1, ncols=len(panels),
                              panel_aspect=style.DRIFT_REGRET_PANEL_ASPECT, layout=style.LAYOUT_ENGINE, squeeze=False)
     for ax, (col, key, ref_value) in zip(axes[0], panels):
         for model in order:
             d = table[table["model"] == model]
-            piv = d.assign(channel=d["implant"] + "|" + d["muscle"]).pivot(index="n_per_sweep", columns="channel",
+            piv = d.assign(channel=d["implant"] + "|" + d["muscle"]).pivot(index="n_per_window", columns="channel",
                                                                              values=col)
             piv = piv.reindex(ns)                                                    # [n_sizes, channels]
             if not np.isfinite(piv.to_numpy(dtype=float)).any():
                 continue
             mu = piv.mean(axis=1)
-            ax.plot(ns, mu.to_numpy(), **style.plot_kwargs(model, label=style.model_label(model)))
+            ax.plot(xs, mu.to_numpy(), **style.plot_kwargs(model, label=style.model_label(model)))
             n_ch = piv.notna().sum(axis=1)
             if piv.shape[1] > 1:
                 se = style.DRIFT_SE_BAND_MULTIPLE * piv.std(axis=1, ddof=1) / np.sqrt(n_ch)
-                ax.fill_between(ns, (mu - se).to_numpy(), (mu + se).to_numpy(), color=style.model_color(model),
+                ax.fill_between(xs, (mu - se).to_numpy(), (mu + se).to_numpy(), color=style.model_color(model),
                                 alpha=style.BAND_ALPHA / 2, lw=0)
         if ref_value is not None:
             ax.axhline(ref_value, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
@@ -801,8 +948,8 @@ def plot_context_sensitivity(
             ax.axhline(nominal_coverage, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
         label = style.axis_label(key)
         ax.set_ylabel(label.format(coverage=nominal_coverage) if "{" in label else label)
-        ax.set_xlabel(style.axis_label("n_per_sweep"))
-        ax.set_xticks(ns, [style.DRIFT_FULL_ARRAY_TICK.format(n=int(n)) if n in full_ns else str(int(n)) for n in ns])
+        ax.set_xlabel(style.axis_label("kept_per_window"))
+        ax.set_xlim(left=0)
     handles, labels = [], []
     for ax in axes[0]:
         for h, lab in zip(*ax.get_legend_handles_labels()):

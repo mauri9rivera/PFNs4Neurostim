@@ -5,8 +5,9 @@ Two rows (research_design section 0 figure plan; layout revised 2026-11-26, user
 * (a) per-channel normalized sweep means of the chosen implants (rat3 C6 300 uA in the paper; partial sweeps shaded),
   from the ``drift_diagnostics`` run, and (b) beside it the forecast rank matrix of the scored models (mean rank over
   every channel of the ``drift_forecast`` baseline run, descriptive);
-* (c) an example forecast: one channel's strongest electrodes over the sweeps, measured, window ground truth and each
-  model's forecast mean with its central predictive interval, on the channel's 0-1 display scale.
+* (c) an example forecast: one channel's strongest electrodes, one panel each, on the stimulation index (every
+  measured hit, the window ground truth and each model's forecast mean with its central predictive interval at the
+  stimulations it forecast; user, 2026-11-30), on the channel's 0-1 display scale.
 
 Nothing here is computed beyond ranks of stored per-channel scores; every number comes from the runs' tables.
 """
@@ -21,9 +22,9 @@ import pandas as pd
 
 from . import style
 from .drift import _mark_partial, _trajectories, implant_label
-from .drift_forecast import ChannelForecast, _ordered_models, draw_forecast_track, unit_scaled
+from .drift_forecast import ChannelForecast, _ordered_models, draw_hit_track, unit_scaled
 
-__all__ = ["rank_table", "plot_drift_tracking"]
+__all__ = ["rank_table", "plot_forecast_ranks", "plot_drift_tracking"]
 
 
 def rank_table(channel_scores: pd.DataFrame, nominal_coverage: float, models: Sequence[str] | None = None) -> pd.DataFrame:
@@ -59,8 +60,8 @@ def rank_table(channel_scores: pd.DataFrame, nominal_coverage: float, models: Se
     return table
 
 
-def _rank_panel(ax: mpl.axes.Axes, table: pd.DataFrame) -> mpl.image.AxesImage:
-    """Heatmap of the mean ranks with the values written in each cell."""
+def _rank_panel(ax: mpl.axes.Axes, table: pd.DataFrame, title: str | None = None) -> mpl.image.AxesImage:
+    """Heatmap of the mean ranks with the values written in each cell (default title: :data:`style.DRIFT_RANK_TITLE`)."""
     n_models = table.shape[0]
     a = table.to_numpy(dtype=float)                                                     # [models, metrics]
     image = ax.imshow(a, cmap=style.DRIFT_RANK_CMAP, vmin=1, vmax=n_models, aspect="auto")
@@ -72,8 +73,42 @@ def _rank_panel(ax: mpl.axes.Axes, table: pd.DataFrame) -> mpl.image.AxesImage:
     ax.set_xticks(range(a.shape[1]), [labels[k] for k in table.columns], rotation=30, ha="right")
     ax.set_yticks(range(n_models), [style.model_label(m) for m in table.index])
     ax.tick_params(length=0)
-    ax.set_title(style.DRIFT_RANK_TITLE.format(n=table.attrs.get("n_channels", 0), m=n_models))
+    ax.set_title(title if title is not None else
+                 style.DRIFT_RANK_TITLE.format(n=table.attrs.get("n_channels", 0), m=n_models))
     return image
+
+
+def plot_forecast_ranks(
+    channel_scores: pd.DataFrame,
+    *,
+    nominal_coverage: float,
+    models: Sequence[str] | None = None,
+) -> mpl.figure.Figure:
+    """The rank matrix of a forecast run (the package's ``rank_summary``): every implant pooled, then one per implant.
+
+    Each panel is :func:`rank_table` over its channels: models x scores, the mean rank within channel (1 = best).
+
+    Args:
+        channel_scores: ``channel_scores`` table of a whole-array run.
+        nominal_coverage: The run's ``scores.pit_coverage``.
+        models: Models ranked; default every model of the run, in :data:`style.DRIFT_MODEL_ORDER`.
+
+    Returns:
+        The figure.
+    """
+    implants = list(dict.fromkeys(channel_scores["implant"]))
+    groups = [(style.DRIFT_RANK_POOLED_NAME, channel_scores)] + \
+             [(implant_label(i), channel_scores[channel_scores["implant"] == i]) for i in implants]
+    style.apply_style()
+    fig, axes = plt.subplots(1, len(groups), sharey=True, layout=style.LAYOUT_ENGINE,
+                             figsize=(style.FIG_WIDTHS[style.DRIFT_RANK_FIG_WIDTH], style.DRIFT_RANK_FIG_HEIGHT))
+    image = None
+    for ax, (name, cs) in zip(np.atleast_1d(axes), groups):
+        table = rank_table(cs, nominal_coverage, models)
+        image = _rank_panel(ax, table, style.DRIFT_RANK_PANEL_TITLE.format(name=name, n=table.attrs["n_channels"]))
+    fig.colorbar(image, ax=axes, label=style.axis_label("mean_rank"), shrink=style.DRIFT_RANK_COLORBAR_SHRINK)
+    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["ranks"].format(m=image.get_array().shape[0]))
+    return fig
 
 
 def plot_drift_tracking(
@@ -99,7 +134,7 @@ def plot_drift_tracking(
         nominal_coverage: The run's ``scores.pit_coverage``.
         sweep_mean_implants: Implants of panel (a), side by side; default every implant of ``per_sweep``.
         example_models: Models drawn in the example panel.
-        example_n_top: The example panel shows the mean over the channel's ``example_n_top`` strongest electrodes.
+        example_n_top: Panel (c) shows the channel's ``example_n_top`` strongest electrodes, one panel each.
         score_models: Models of the rank matrix (b); ranks are among these models only.
         provisional_implants: Implants marked as provisional (a dagger in their labels).
         sweep_mean_ylim: Display range of panel (a); values outside are drawn at the edge and counted.
@@ -115,8 +150,9 @@ def plot_drift_tracking(
     missing = [m for m in example_models if m not in example.mean]
     if missing:
         raise ValueError(f"example models {missing} were not run on {example.implant}/{example.muscle}")
-    if example_n_top < 1:
-        raise ValueError(f"example_n_top must be >= 1, got {example_n_top}")
+    if not 1 <= example_n_top <= len(style.DRIFT_ILLUSTRATION_TOP_TITLES):
+        raise ValueError(f"example_n_top must be in [1, {len(style.DRIFT_ILLUSTRATION_TOP_TITLES)}], "
+                         f"got {example_n_top}")
     dagger = {i: style.DRIFT_PROVISIONAL_MARK for i in provisional_implants}
     available = list(dict.fromkeys(per_sweep["implant"]))
     implants_a = list(sweep_mean_implants) if sweep_mean_implants is not None else available
@@ -157,14 +193,19 @@ def plot_drift_tracking(
     _rank_panel(ax_b, rank_table(channel_scores, nominal_coverage, score_models))
     ax_b.set_box_aspect(style.DRIFT_TRACKING_TOP_BOX_ASPECT)
 
-    # (c) example forecast
-    ax_c = fig.add_subplot(outer[1])
+    # (c) example forecast: the strongest electrodes, one panel each, on the stimulation index
+    cell_c = outer[1].subgridspec(1, example_n_top)
+    axes_c = [fig.add_subplot(cell_c[0, i]) for i in range(example_n_top)]
     cf = unit_scaled(example)
     ranked = np.argsort(-np.nan_to_num(np.nanmean(cf.gt, 0), nan=-np.inf), kind="stable")   # [E]
-    draw_forecast_track(ax_c, cf, list(example_models), ranked[:example_n_top], y_key="emg_response_unit_short",
-                        title=style.DRIFT_TRACKING_EXAMPLE_TITLE.format(
-                            implant=implant_label(example.implant) + dagger.get(example.implant, ""),
-                            muscle=example.muscle, n=example_n_top, c=100.0 * example.coverage))
+    example_title = style.DRIFT_TRACKING_EXAMPLE_TITLE.format(
+        implant=implant_label(example.implant) + dagger.get(example.implant, ""), muscle=example.muscle)
+    for i, ax in enumerate(axes_c):       # two-line titles: the example's name above the middle panel, row-centred
+        head = example_title if i == example_n_top // 2 else ""
+        electrode = style.DRIFT_ILLUSTRATION_TOP_TITLES[i].format(electrode=int(ranked[i]))
+        draw_hit_track(ax, cf, list(example_models), int(ranked[i]), title=f"{head}\n{electrode}",
+                       y_key="emg_response_unit_short" if i == 0 else None)
+    ax_c = axes_c[0]
 
     # one legend: panel (a), then panel (c)
     handles = [mpl.lines.Line2D([], [], color=style.NEUTRAL_GREY, alpha=style.FAINT_ALPHA * 3, lw=style.LINE_WIDTH * 0.6),
@@ -174,9 +215,11 @@ def plot_drift_tracking(
         handles.append(mpl.patches.Patch(color=style.NEUTRAL_GREY, alpha=style.BAND_ALPHA))
         labels.append(style.DRIFT_PARTIAL_SWEEP_LABEL)
     handles += [mpl.lines.Line2D([], [], ls="", marker="o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE),
-                mpl.lines.Line2D([], [], color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--"),
+                mpl.lines.Line2D([], [], color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH),
+               mpl.lines.Line2D([], [], color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--"),
                 mpl.patches.Patch(color=style.NEUTRAL_GREY, alpha=style.BAND_ALPHA / 2)]
-    labels += [style.DRIFT_TRACKING_MEASURED_LABEL, style.DRIFT_TRACKING_GT_LABEL.format(h=example.gt_half_width),
+    labels += [style.DRIFT_TRACKING_MEASURED_LABEL, style.DRIFT_TRACKING_ORIGIN_LABEL.format(w=example.window),
+               style.DRIFT_TRACKING_GT_LABEL.format(h=example.gt_half_width),
                style.DRIFT_TRACKING_BAND_LABEL.format(c=100.0 * example.coverage)]
     for m in example_models:
         handles.append(mpl.lines.Line2D([], [], **style.plot_kwargs(m, markersize=style.MARKER_SIZE)))

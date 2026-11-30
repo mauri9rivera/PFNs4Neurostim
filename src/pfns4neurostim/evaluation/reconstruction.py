@@ -49,6 +49,7 @@ Dataset-agnostic: everything here consumes a :class:`~pfns4neurostim.data.bed_ta
 from __future__ import annotations
 
 import itertools
+import logging
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Mapping, Sequence
@@ -60,6 +61,7 @@ from ..acquisition.base import BOState, acquire
 from ..acquisition.registry import AcqParams, AcquisitionSpec
 from ..data.bed_tasks import ReconTask
 from ..data.preprocessing import LogYScaler, OnlineYScaler, make_recon_y_scaler
+from ..models.fantasy import BED_LOGGER_NAME
 from ..models.protocol import marginals
 from ..seeding import rng_for
 from .metrics import r2_score
@@ -493,6 +495,10 @@ def run_active_design(
 
     scaler = make_recon_y_scaler(online_y)
     n_steps = budget - n_init
+    log = logging.getLogger(BED_LOGGER_NAME)
+    log.info("design %s on %s: pool %d, n_init %d, budget %d, model %s", spec.name, task.task_id, pool.size, n_init,
+             budget, type(surrogate).__name__ if surrogate is not None else "none")
+    t_design = time.perf_counter()
     for step in range(n_steps):
         t0 = time.perf_counter()
         y_obs = np.asarray(seq.values, dtype=np.float64)              # [t]
@@ -512,6 +518,8 @@ def run_active_design(
         observe(result.index)
         seq.acq_params.append(dict(result.params))
         seq.step_times_s.append(time.perf_counter() - t0)
+    log.info("design %s on %s done: %d step(s) in %.1f s", spec.name, task.task_id, n_steps,
+             time.perf_counter() - t_design)
     return seq
 
 
