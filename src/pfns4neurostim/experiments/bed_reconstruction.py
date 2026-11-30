@@ -63,7 +63,11 @@ TASK_BUILDERS: dict[str, str] = {
     "sparc9": "pfns4neurostim.data.bed_tasks_sparc9:build_sparc9_tasks",
     "ninds_tms": "pfns4neurostim.data.bed_tasks_ninds:build_ninds_from_screening",
     "hbmep_rat": "pfns4neurostim.data.bed_tasks_hbmep:build_hbmep_from_screening",
+    "inhouse_7x7x7x10": "pfns4neurostim.data.bed_tasks_inhouse:build_inhouse_from_screening",
 }
+#: ``tasks.select`` key matched against :attr:`ReconTask.task_id` instead of a ``meta`` entry (2026-11-30), so a config
+#: can list a seeded draw task by task (hbMEP: 2 contacts per rat x muscle).
+TASK_ID_SELECT_KEY: str = "task_id"
 _DESIGN_EXPERIMENT: str = "bed_design"
 _RECON_EXPERIMENT: str = "bed_reconstruction"
 _KEYS: dict[str, set[str]] = {
@@ -238,23 +242,31 @@ def select_tasks(tasks: Sequence[ReconTask], select: dict[str, Any], max_tasks: 
 
     Args:
         tasks: Built tasks (the builder's order).
-        select: ``meta key -> list of accepted values`` (compared as strings) or null.
+        select: ``meta key -> list of accepted values`` (compared as strings) or null. The key
+            :data:`TASK_ID_SELECT_KEY` matches :attr:`ReconTask.task_id`; every id it lists must exist.
         max_tasks: Cap in task order (a declared slice, not a choice by response), or ``None``.
 
     Returns:
         The selected tasks.
 
     Raises:
-        ValueError: If a select key is absent from a task's meta, or the selection is empty.
+        ValueError: If a select key is absent from a task's meta, a listed task id does not exist, or the selection
+            is empty.
     """
     out = list(tasks)
     for key, accepted in select.items():
         if accepted is None:
             continue
+        allowed = {str(v) for v in (accepted if isinstance(accepted, list) else [accepted])}
+        if key == TASK_ID_SELECT_KEY:
+            unknown = sorted(allowed - {t.task_id for t in tasks})
+            if unknown:
+                raise ValueError(f"tasks.select.{key}: {len(unknown)} id(s) not built, e.g. {unknown[:3]}.")
+            out = [t for t in out if t.task_id in allowed]
+            continue
         missing = [t.task_id for t in out if key not in t.meta]
         if missing:
             raise ValueError(f"tasks.select.{key}: not a meta key of {missing[:3]}; meta keys: {sorted(out[0].meta)}.")
-        allowed = {str(v) for v in (accepted if isinstance(accepted, list) else [accepted])}
         out = [t for t in out if t.meta[key] in allowed]
     if max_tasks is not None:
         out = out[: int(max_tasks)]

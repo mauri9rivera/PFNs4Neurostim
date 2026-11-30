@@ -1,0 +1,94 @@
+# BED reconstruction on the in-house 7 x 7 x 7 x 10 waveform sweep (Hyp D; written 2026-11-30, user: in-house first).
+# Plan: memo docs/ideas/bed-watson-like-questions-and-experiments.md (§5 common rules, E1 / E2 / E4); research log
+# 2026-11-30 'Hyp D Reframed: Best-vs-Best Surrogate Systems, One R2 Metric'.
+#
+# Hyp D is EXPLORATORY. Nothing in this file is pre-registered as a gate: there is no margin, no tie rule and no verdict.
+#
+# Task: one rat (rCer1.5), one cortical electrode, fixed current; one task per EMG channel (ECR, FCU, triceps, biceps),
+#   343 sites = pulse width 7 x frequency 7 x train duration 7, 6-10 lab-valid repetitions per site (peak EMG, metric 0;
+#   metric meaning and response window inferred from the 5d_rat README, still to confirm with the lab).
+# Ground truth = split half (data/bed_tasks_inhouse.py): each site's valid repetitions are split once (seed below, never
+#   by response) into half A, which the design queries (requery: true serves its next unused half-A repetition in
+#   delivery order), and half B, whose site mean is the target. The half-A vs half-B R^2 (0.84 biceps, 0.88 ECR,
+#   0.91 FCU, 0.97 triceps at seed 42) is the practical ceiling, recorded in each task's meta.
+# Metric: R^2 of the reconstructed map over all 343 sites after every query (user, 2026-11-30). E1 reads it at budgets
+#   20 / 40 / 80 / 120 (proposed); E2 counts queries to R^2 >= tau, tau = a fraction of each channel's ceiling (fraction
+#   open). The readouts of E2's secondary list are computed later from the stored sequences. figures.readout stays
+#   rmse_norm_all until the R^2 readouts are built.
+# TFM criteria phase (2026-11-30): do max-entropy / EIG / IMSE / EPIG improve on max-variance or random for TabPFN-2.5?
+#   Designs are TabPFN-only; gp_mll returns in the GP phase (local CPU). K (n_strata) and the candidate cap
+#   (n_candidates) are set after the sizing run (user), then written into the eig / imse / epig params below.
+# y scaling: online min-max (user, 2026-11-30: GP-MLL cannot fit raw volts, response variance 1e-9 to 1e-7; TabPFN is
+#   exactly invariant, but the scaler is part of every design cell's key). X: MinMax of the 343-site grid.
+# Declared, not tuned: every value below; models from configs/model/, acquisitions from configs/acquisition/.
+# Phases (2026-11-30). The designs are split by model because a design's params (K) enter its cell key and K for
+#   TabPFN is chosen after sizing; for GP-MLL the fantasy criteria do not depend on K (frozen GP: the posterior
+#   variance does not depend on the fantasy value; max-entropy = max-variance), so its entries keep the default.
+#   Each phase is the same config with overrides (cells are shared through the cache; never mix hardware in a unit):
+#   TabPFN, GPU:  run_designs=[random,max_variance,max_entropy,eig,imse,epig] reconstructors=[tabpfn_v2_5,observed_mean]
+#   GP-MLL, CPU:  run_designs=[random,max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[gp_mll,observed_mean]
+#   cross, GPU:   run_designs=[max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[tabpfn_v2_5,observed_mean]
+#   cross, CPU:   run_designs=[max_variance,max_entropy,eig,imse,epig] reconstructors=[gp_mll,observed_mean] (after TabPFN)
+#   assembly:     no override, --only-cached.
+#
+experiment: bed_reconstruction
+tasks:
+  builder: inhouse_7x7x7x10              # key of experiments/bed_reconstruction.py::TASK_BUILDERS
+  args:
+    screening_config: configs/experiment/bed_screening_inhouse_7x7x7x10.yaml   # its loader block: subject, metric
+    split_seed: 42                       # per-site half split (enters the cohort, hence every cell identity)
+    channels: null                       # all four usable EMG channels
+  select:                                # filters on task meta (lists of values; null keeps all)
+    channel: null
+  max_tasks: null
+data_root: ./data
+output_root: output/bed_reconstruction
+cells_root: output/cells
+tag: criteria
+seed: 42
+device: cpu
+n_reps: 5                                # initial design and tie-breaks
+held_out:
+  fraction: 0.0                          # no held-out set: the split-half ground truth keeps queried sites honest
+requery: true                            # repeat a site: its next unused half-A repetition
+online_y_scaler: minmax
+budget: 120                              # total queries including n_init (35 % of the grid; memo §6)
+n_init: 5
+model_params: {tabpfn_v2_5: {device: cuda}}
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean]   # full set; each phase overrides it (header)
+designs:                                 # model-split entries (2026-11-30): a design's params (K) enter its cell key
+  - {name: random, kind: active, acquisition: random, params: {}, models: null}
+  - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
+  - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}
+  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5]}     # K (n_strata), n_candidates: after sizing
+  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5]}
+  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5]}
+  - {name: max_variance_gp, kind: active, acquisition: max_variance, params: {}, models: [gp_mll]}
+  - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
+  - {name: imse_gp, kind: active, acquisition: imse, params: {}, models: [gp_mll]}
+  - {name: epig_gp, kind: active, acquisition: epig, params: {}, models: [gp_mll]}
+run_designs: null
+cross: true
+readouts:
+  names: [rmse_norm, r2, sigma_spearman]
+  min_sites: 5
+figures:
+  formats: [svg]
+  readout: rmse_norm_all
+  curves_exclude: [observed_mean]
+  fit_summary:
+    design_view: deployment
+    target_error: 0.10
+    paired_model: tabpfn_v2_5
+    paired_against: [gp_mll]
+    calibration_readout: sigma_spearman_all
+  illustration:
+    designs: []                          # enabled at the final assembly (phase overrides would break it)
+    reps: [0]
+    max_tasks: 1
+    snapshots: [n_init, mid, budget]
+    reconstructors: null                 # all configured reconstructors
+    interval: 0.8
+    bands_2d: false
+    dense_points: 120
+    check_atol: 1.0e-9

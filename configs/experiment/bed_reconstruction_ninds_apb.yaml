@@ -1,3 +1,13 @@
+# Amended 2026-11-30 (user; research log 2026-11-30 'Hyp D Reframed: Best-vs-Best Surrogate Systems, One R2 Metric';
+#   memo docs/ideas/bed-watson-like-questions-and-experiments.md). TFM criteria phase: do max-entropy / EIG / IMSE / EPIG
+#   improve on max-variance or random for TabPFN-2.5? Supersedes the y-scaling, design and run_designs lines below.
+#   Subset: APB whole (19 people). Endpoint read on R^2 over all sites (E1: R^2 at budgets; E2: queries to
+#   R^2 >= tau, tau = 0.9); figures.readout stays rmse_norm_all until the R^2 readouts are built.
+#   y scaling: online min-max (GP-MLL fails on raw y: 2026-11-30 scaler check). TabPFN is exactly invariant to it, but the
+#   scaler is part of every design cell's key, so the TFM cells are computed under the GP phase's scaler.
+#   Designs here are TabPFN-only; gp_mll (and boltzmann) return in the GP phase (CPU). K and n_candidates: after sizing.
+#   Tag apb_criteria; the 2026-11-27 runs (tag apb, full set, y none) keep their resolved config.yaml.
+#
 # BED reconstruction on the NINDS TMS input-output curves, APB muscle group, target muscle APB only (Hyp D, task plan Step 10;
 # written 2026-11-26). Task definition: output/bed_screening/ninds_tms/README.md, "BED formalization".
 #
@@ -26,6 +36,16 @@
 # Declared, not tuned: every value below; models from configs/model/, acquisitions from configs/acquisition/.
 # INTEGRATOR: needs TASK_BUILDERS["ninds_tms"] = "pfns4neurostim.data.bed_tasks_ninds:build_ninds_from_screening" in
 #   experiments/bed_reconstruction.py (not added by the NINDS side: that file belongs to the core).
+# Phases (2026-11-30). The designs are split by model because a design's params (K) enter its cell key and K for
+#   TabPFN is chosen after sizing; for GP-MLL the fantasy criteria do not depend on K (frozen GP: the posterior
+#   variance does not depend on the fantasy value; max-entropy = max-variance), so its entries keep the default.
+#   Each phase is the same config with overrides (cells are shared through the cache; never mix hardware in a unit):
+#   TabPFN, GPU:  run_designs=[random,max_variance,max_entropy,eig,imse,epig] reconstructors=[tabpfn_v2_5,observed_mean]
+#   GP-MLL, CPU:  run_designs=[random,max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[gp_mll,observed_mean]
+#   cross, GPU:   run_designs=[max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[tabpfn_v2_5,observed_mean]
+#   cross, CPU:   run_designs=[max_variance,max_entropy,eig,imse,epig] reconstructors=[gp_mll,observed_mean] (after TabPFN)
+#   assembly:     no override, --only-cached.
+#
 experiment: bed_reconstruction
 tasks:
   builder: ninds_tms                     # key of experiments/bed_reconstruction.py::TASK_BUILDERS
@@ -43,25 +63,30 @@ tasks:
 data_root: ./data
 output_root: output/bed_reconstruction
 cells_root: output/cells
-tag: apb
+tag: apb_criteria                  # TFM criteria phase (2026-11-30)
 seed: 42
 device: cpu
 n_reps: 5                                # P2 repetitions (initial design and tie-breaks)
 held_out:
   fraction: 0.0                          # no held-out set (user, 2026-11-27)
 requery: true
-online_y_scaler: none                    # 2026-11-27 (user): TabPFN invariant to affine y scaling, GP-MLL median unchanged
+online_y_scaler: minmax                  # 2026-11-30 (user): GP-MLL fails on raw y; TabPFN invariant
 budget: 30                               # total pulses queried including n_init
 n_init: 5                                 # = Boltzmann min_points, so its first scored prefix is a real fit (user, 2026-11-26)
-model_params: {}                         # per-model overrides of configs/model/<key>.yaml params
-reconstructors: [tabpfn_v2_5, gp_mll, boltzmann, observed_mean]
-designs:
+model_params: {tabpfn_v2_5: {device: cuda}}   # fantasy designs on the GPU (2026-11-30)
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean]   # full set; each phase overrides it (header)
+designs:                                 # model-split entries (2026-11-30): a design's params (K) enter its cell key
   - {name: random, kind: active, acquisition: random, params: {}, models: null}
-  - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5, gp_mll, boltzmann]}
-  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5, gp_mll, boltzmann]}
-  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5, gp_mll]}
-  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5, gp_mll]}
-run_designs: [random, max_variance]      # eig / imse / epig listed, not run until their per-step cost is sized (Step 11 pilot)
+  - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
+  - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}
+  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5]}     # K (n_strata), n_candidates: after sizing
+  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5]}
+  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5]}
+  - {name: max_variance_gp, kind: active, acquisition: max_variance, params: {}, models: [gp_mll]}
+  - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
+  - {name: imse_gp, kind: active, acquisition: imse, params: {}, models: [gp_mll]}
+  - {name: epig_gp, kind: active, acquisition: epig, params: {}, models: [gp_mll]}
+run_designs: null                        # every design above
 cross: true                              # every design x every reconstructor (separates design and reconstruction effects)
 readouts:
   names: [rmse_norm, r2, sigma_spearman]
@@ -74,14 +99,14 @@ figures:
     design_view: deployment              # curves / reach / calibration: each model on its own design + random
     target_error: 0.10                   # queries to reach all-site nRMSE <= 10 % of the target range
     paired_model: tabpfn_v2_5            # per-task AUC difference: this model minus each of
-    paired_against: [gp_mll, boltzmann]
+    paired_against: [gp_mll]
     calibration_readout: sigma_spearman_all   # SD vs |error| rank agreement (no coverage readout recorded)
   illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
-    designs: [random, max_variance]      # design names or name:model labels; [] = none
+    designs: []                          # enabled at the final assembly (phase overrides would break it)
     reps: [0]
     max_tasks: 2                         # first N tasks of the run, or null
     snapshots: [n_init, mid, budget]     # first scored prefix, rounded midpoint, full sequence (or integers)
-    reconstructors: [tabpfn_v2_5, gp_mll, boltzmann]   # drawn (observed_mean, a flat line, is left out); null = all
+    reconstructors: null                 # all configured reconstructors
     interval: 0.8                        # central coverage of the bands (mean +/- z SD), null = no band
     bands_2d: false                      # bands on 2-D tasks
     dense_points: 120                    # prediction grid points per curve
