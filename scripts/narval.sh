@@ -15,6 +15,8 @@
 #   bash scripts/narval.sh do sbatch <gpu|cpu> [--lanes N] [--conda-env E] [--gpu-type T] [--mem M] [--cpus C] [--time T]
 #                                    [--dependency afterany:ID[:ID]] [--job-name N] -- <scripts/run_*.sh> <args...>
 #   bash scripts/narval.sh do cancel <jobid> [<jobid> ...]          # scancel, own jobs only; only on the user's explicit request
+#   bash scripts/narval.sh do clean-cells <dataset>/<experiment> ... # rm -rf cell-cache folders under scratch output/cells/;
+#                                                                    # only on the user's explicit request, folder by folder
 #   bash scripts/narval.sh do push-data <dataset>                    # upload data/external/<dataset>/ files of the manifest
 #                                                                    # into shared_data/ (never overwrites); only on request
 #
@@ -104,6 +106,17 @@ do_cancel() {   # do_cancel <jobid> [<jobid> ...]
   remote_do "cancel" "scancel -u \$(whoami)${ids} && sleep 2 && sacct -X -n -o JobID,JobName%20,State -j $(printf '%s' "${ids# }" | tr ' ' ',')"
 }
 
+do_clean_cells() {   # do_clean_cells <dataset>/<experiment> [...]
+  # Delete whole cell-cache folders of the scratch cache (Narval's scratch caps files at 1M per user; the cache writes two
+  # per cell). Only on the user's explicit request (2026-11-30), naming each folder. The name pattern admits exactly one
+  # <dataset>/<experiment> pair of lowercase words, so nothing outside output/cells/ (no '..', no absolute path, no glob)
+  # can be reached. Each folder reports its entry count before removal, and the audit log records the last line.
+  [ "$#" -ge 1 ] || die "usage: do clean-cells <dataset>/<experiment> [...]"
+  local dirs=""
+  for d in "$@"; do need cell-folder "${d}" '^[a-z0-9_]+/[a-z0-9_]+$'; dirs+=" ${d}"; done
+  remote_do "clean-cells" "cd ${MILA_REMOTE_ROOT}/output/cells && for d in${dirs}; do if [ -d \"\$d\" ]; then n=\$(ls -f \"\$d\" | wc -l); rm -rf -- \"\$d\" && echo \"removed \$d (\$n entries)\"; else echo \"absent \$d\"; fi; done"
+}
+
 do_push_data() {   # do_push_data <dataset>
   # Upload the files of ONE external dataset that scripts/data_manifest.sha256 lists (and only those: the loaders' inputs,
   # never the local extracted/ copies or duplicate archives) into shared_data/, keeping the data/ layout, so the manifest
@@ -148,8 +161,9 @@ case "${1:-}" in
       setup) shift; do_setup "$@" ;;
       sbatch) shift; do_sbatch "$@" ;;
       cancel) shift; do_cancel "$@" ;;
+      clean-cells) shift; do_clean_cells "$@" ;;
       push-data) shift; do_push_data "$@" ;;
-      *) die "usage: do pull | do setup <subcommand> ... | do sbatch <gpu|cpu> ... -- <script> <args> | do cancel <jobid>... | do push-data <dataset>" ;;
+      *) die "usage: do pull | do setup <subcommand> ... | do sbatch <gpu|cpu> ... -- <script> <args> | do cancel <jobid>... | do clean-cells <dataset>/<experiment>... | do push-data <dataset>" ;;
     esac
     exit $? ;;
 esac
