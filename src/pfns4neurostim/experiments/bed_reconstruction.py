@@ -51,6 +51,7 @@ from ..evaluation import reconstruction as rc
 from ..evaluation import shards as _shards
 from ..evaluation.bed_logging import BED_LOG_MODES, configure_bed_logging, device_banner
 from ..evaluation.cache import CellStore, cell_key
+from ..models.fantasy import GP_CLOSED_FORM_ESTIMATOR, GP_CLOSED_FORM_UNUSED_PARAMS, uses_gp_closed_form
 from ..models.registry import MODEL_REGISTRY, build_surrogate, model_version
 from ..seeding import rng_for, set_seed
 
@@ -137,6 +138,21 @@ def _acquisition_block(design: dict[str, Any]) -> dict[str, Any]:
     group = _load_group("acquisition", str(design["acquisition"]))
     params = {**dict(group.get("params") or {}), **dict(design["params"] or {})}
     return {"type": group["type"], "params": params, "schedules": dict(group.get("schedules") or {})}
+
+
+def _identity_acquisition(design: dict[str, Any], model: str | None) -> dict[str, Any]:
+    """The acquisition block as it enters a design cell's identity.
+
+    A GP-family design of a closed-form criterion (:func:`~pfns4neurostim.models.fantasy.uses_gp_closed_form`, the
+    rule the acquisition dispatch reads) records the estimator and drops the parameters the closed form never reads
+    (user, 2026-12-01), so a change of K re-keys only the strata-scored rows. Every other design keeps its block as is.
+    """
+    block = _acquisition_block(design)
+    family = MODEL_REGISTRY[model].family if model is not None else ""
+    if not uses_gp_closed_form(family, str(block["type"])):
+        return block
+    params = {k: v for k, v in block["params"].items() if k not in GP_CLOSED_FORM_UNUSED_PARAMS}
+    return {**block, "params": params, "estimator": GP_CLOSED_FORM_ESTIMATOR}
 
 
 def _is_known_reconstructor(key: str) -> bool:
@@ -340,7 +356,7 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
     if d["kind"] == "fixed":
         identity["rule"] = dict(d["rule"])
         return identity
-    identity.update({"acquisition": _acquisition_block(d), "budget": int(cfg.raw["budget"]),
+    identity.update({"acquisition": _identity_acquisition(d, cell.model), "budget": int(cfg.raw["budget"]),
                      "n_init": int(cfg.raw["n_init"]), "rep": int(cell.rep), "design_model": cell.model})
     if cell.model is not None:
         params = _model_params(cfg, cell.model)

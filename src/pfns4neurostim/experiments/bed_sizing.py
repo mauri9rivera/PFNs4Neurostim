@@ -9,8 +9,8 @@ as it is taken** (``sizing.csv``):
 * wall clock of the whole scoring call, and per candidate;
 * GPU peak memory of the call (``torch.cuda.max_memory_allocated``) and the device the network ran on;
 * agreement with the reference K (Spearman rank correlation of the candidate scores, and whether the top candidate is the
-  same), so a smaller K can be validated against K = 64 (``BEDParams.n_strata``: "64, or a K validated against 64 on
-  the pilot").
+  same), so a smaller K can be validated against a reference K (the 2026-11-30 sizing against K = 64 set the
+  ``BEDParams.n_strata`` default to 32 on 2026-12-01).
 
 ``max_variance`` (one predictive, no fantasy) is timed beside them as the floor. At the end, ``projection.csv``
 extrapolates the cost of one design cell and of the whole config (every task x rep x design model) for each

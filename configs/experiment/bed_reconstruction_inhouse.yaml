@@ -25,6 +25,10 @@
 # Phases (2026-11-30). The designs are split by model because a design's params (K) enter its cell key and K for
 #   TabPFN is chosen after sizing; for GP-MLL the fantasy criteria do not depend on K (frozen GP: the posterior
 #   variance does not depend on the fantasy value; max-entropy = max-variance), so its entries keep the default.
+# GP criteria (user, 2026-12-01): GP-MLL scores eig / imse / epig in CLOSED FORM (models/fantasy.py::gp_closed_form,
+#   no K strata; EIG / IMSE unchanged in value, EPIG exact) over ALL 343 candidates per step (no cap: the closed form
+#   costs 0.02-0.05 s per step). TabPFN scores a seeded 32 per step with the K = 32 strata estimate. The candidate
+#   budget is therefore asymmetric by declaration (each system as it would be deployed); captions say so.
 #   Each phase is the same config with overrides (cells are shared through the cache; never mix hardware in a unit):
 #   TabPFN, GPU:  run_designs=[random,max_variance,max_entropy,eig,imse,epig] reconstructors=[tabpfn_v2_5,observed_mean]
 #   GP-MLL, CPU:  run_designs=[random,max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[gp_mll,observed_mean]

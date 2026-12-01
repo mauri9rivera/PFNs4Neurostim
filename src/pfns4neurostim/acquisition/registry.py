@@ -36,8 +36,8 @@ import numpy as np
 from scipy import stats
 
 from ..models.pfn.bar_acquisition import bar_ei, bar_pi, bar_ucb  # tabpfn is imported lazily inside
-from ..models.fantasy import (BED_LOGGER_NAME, fantasy_eig, fantasy_epig, fantasy_imse, predictive_entropy,
-                              predictive_variance)
+from ..models.fantasy import (BED_LOGGER_NAME, GPFrozenEngine, fantasy_eig, fantasy_epig, fantasy_imse, gp_closed_form,
+                              predictive_entropy, predictive_variance, uses_gp_closed_form)
 from ..models.predictive import TAIL_MEASURES
 from ..models.protocol import marginals
 from .base import BOState
@@ -185,8 +185,9 @@ class BEDParams(AcqParams):
     """Parameters shared by the BED criteria (every field enters the cell identity).
 
     Attributes:
-        n_strata: K, the equal-mass strata of p(y_x | D) averaged over by ``eig``, ``imse`` and ``epig`` (64, or a K validated
-            against 64 on the pilot).
+        n_strata: K, the equal-mass strata of p(y_x | D) averaged over by ``eig``, ``imse`` and ``epig``. Default 32 for
+            every surrogate (user, 2026-12-01; was 64): the 2026-11-30 sizing ranked candidates at K 32 as at K 64
+            (median Spearman >= 0.99, worst >= 0.90). For a frozen-hyperparameter GP, EIG and IMSE do not depend on K.
         tail_measure: Tail convention of a bar predictive (``central`` = G8 convention C, primary; ``uniform`` =
             convention A, the sensitivity). ``halfnormal`` has no entropy and is refused.
         n_candidates: Candidates scored per step, drawn without replacement from the pool with the step's generator;
@@ -194,7 +195,7 @@ class BEDParams(AcqParams):
         fantasy_engine: One of :data:`FANTASY_ENGINES`.
     """
 
-    n_strata: int = 64
+    n_strata: int = 32
     tail_measure: str = "central"
     n_candidates: int = 0
     fantasy_engine: str = "deployed"
@@ -428,6 +429,11 @@ def _bed_score(
     no information about where y varies, so every candidate scores 0 and ``select_argmax``'s random tie-break picks
     the query (a uniform draw).
 
+    **GP closed form (user, 2026-12-01):** for a GP-family surrogate, ``eig`` / ``imse`` / ``epig`` are computed by
+    :func:`~pfns4neurostim.models.fantasy.gp_closed_form` instead of the K-strata estimator
+    (:func:`~pfns4neurostim.models.fantasy.uses_gp_closed_form`, the rule the cell identity also reads). The candidate
+    subsample and the flat-context rule are unchanged, so the step generator draws the same candidates.
+
     Args:
         surrogate: Fitted surrogate (adapter) exposing ``fantasy_engine()``.
         X_pool: Candidates, shape [N, D]; also the IMSE integration sites and the EPIG targets.
@@ -456,10 +462,18 @@ def _bed_score(
     engine = surrogate.fantasy_engine()
     engine.fit(X, y)
     cand = X_pool[chosen]                                            # [n, D]
+    closed = uses_gp_closed_form(str(getattr(surrogate, "family", "")), criterion)
+    if closed and not isinstance(engine, GPFrozenEngine):
+        raise RuntimeError(f"{criterion}: a GP-family surrogate must score through GPFrozenEngine for the closed form, "
+                           f"got {type(engine).__name__}.")
     if criterion == "max_variance":
         vals = predictive_variance(engine, cand, params.tail_measure)
     elif criterion == "max_entropy":
         vals = predictive_entropy(engine, cand, params.tail_measure)
+    elif closed:
+        vals = gp_closed_form(engine, criterion, cand, X_pool)
+        if criterion == "imse":
+            vals = -vals                                             # lower IMSE is better, as for the strata path
     elif criterion == "eig":
         vals = fantasy_eig(engine, cand, int(params.n_strata), params.tail_measure)
     elif criterion == "imse":
@@ -470,7 +484,8 @@ def _bed_score(
         raise ValueError(f"Unknown BED criterion {criterion!r}.")
     if timed:
         peak = f"{torch.cuda.max_memory_allocated() / 2 ** 20:.0f} MiB GPU peak" if cuda else "no CUDA"
-        k = f", K = {int(params.n_strata)}" if criterion in ("eig", "imse", "epig") else ""
+        k = ", closed form" if closed else (f", K = {int(params.n_strata)}" if criterion in ("eig", "imse", "epig")
+                                            else "")
         log.info("%s step %d/%d: t = %d, %d candidate(s)%s, %.2f s on %s (%s), %s", criterion, state.step + 1,
                  state.n_steps, len(y), len(cand), k, time.perf_counter() - t_start, engine.name,
                  getattr(engine, "device_used", "n/a"), peak)

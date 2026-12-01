@@ -8,7 +8,12 @@ A **fantasy engine** conditions a model on the context D and answers two questio
   (x, y_k) to D.
 
 The criteria below are written once over that interface, so every model family is scored by the same estimator
-(research_design section 2, Hyp D; one-pager ``docs/ideas/bed-and-drift-exploration.md``):
+(research_design section 2, Hyp D; one-pager ``docs/ideas/bed-and-drift-exploration.md``), **with one exception since
+2026-12-01 (user): a GP with frozen hyperparameters scores ``eig``, ``imse`` and ``epig`` in closed form**
+(:func:`gp_closed_form`, :func:`uses_gp_closed_form`), with no K strata. For EIG and IMSE this changes no value (the
+strata estimator is already exact for a frozen GP: its post-fantasy variance does not depend on the fantasy y); for
+EPIG the GP gets the exact value, the K -> infinity limit of the strata estimator, while a bar-predictive model
+(TabPFN, which has no joint covariance) keeps the K-strata estimate:
 
 * ``max_variance`` / ``max_entropy``: the predictive variance / differential entropy of y at each candidate.
 * ``eig``: EIG(x) = I(y_x; y'_x), the information an observation at x carries about a replicate at x::
@@ -55,7 +60,8 @@ import numpy as np
 from .predictive import BarSitePredictive, GaussianPredictive, SitePredictive
 
 __all__ = ["FantasyEngine", "GPFrozenEngine", "RefitEngine", "BatchedRefitEngine", "build_engine", "predictive_variance",
-           "predictive_entropy", "fantasy_eig", "fantasy_imse", "fantasy_epig", "EPIG_GRID_POINTS",
+           "predictive_entropy", "fantasy_eig", "fantasy_imse", "fantasy_epig", "gp_closed_form", "uses_gp_closed_form",
+           "GP_CLOSED_FORM_CRITERIA", "GP_CLOSED_FORM_ESTIMATOR", "GP_CLOSED_FORM_UNUSED_PARAMS", "EPIG_GRID_POINTS",
            "EPIG_GRID_HALF_WIDTH_SD", "BED_LOGGER_NAME"]
 
 #: Logger of the BED acquisition path. Silent unless an entry point attaches a handler (``--bed-log``): ``INFO`` = one
@@ -68,6 +74,30 @@ LOGGER: logging.Logger = logging.getLogger(BED_LOGGER_NAME)
 EPIG_GRID_POINTS: int = 2049
 #: Half-width of that grid, in predictive SDs beyond the extreme component means.
 EPIG_GRID_HALF_WIDTH_SD: float = 8.0
+
+#: BED criteria a GP-family surrogate scores in closed form instead of the K-strata estimator (user, 2026-12-01).
+GP_CLOSED_FORM_CRITERIA: tuple[str, ...] = ("eig", "imse", "epig")
+#: Cell-identity tag of that estimator; change it whenever :func:`gp_closed_form` changes a value.
+GP_CLOSED_FORM_ESTIMATOR: str = "gp_closed_form_v1"
+#: BED parameters the closed form does not read; they leave the cell identity of such a design, so a later change of
+#: K or of the bar tail convention never re-keys a GP row.
+GP_CLOSED_FORM_UNUSED_PARAMS: tuple[str, ...] = ("n_strata", "tail_measure")
+
+
+def uses_gp_closed_form(family: str, criterion: str) -> bool:
+    """Whether a design of ``criterion`` scored by a ``family`` surrogate uses :func:`gp_closed_form`.
+
+    The one rule shared by the acquisition dispatch (``acquisition.registry``) and the cell identity
+    (``experiments.bed_reconstruction``), so the two can never disagree.
+
+    Args:
+        family: Model family of the design's surrogate (``models.registry.ModelSpec.family``).
+        criterion: BED acquisition type.
+
+    Returns:
+        True for a GP-family surrogate and a criterion in :data:`GP_CLOSED_FORM_CRITERIA`.
+    """
+    return family == "gp" and criterion in GP_CLOSED_FORM_CRITERIA
 
 
 @runtime_checkable
@@ -127,6 +157,17 @@ class GPFrozenEngine:
             raise RuntimeError("GPFrozenEngine.fantasize called before fit.")
         X = np.vstack([self._X, np.asarray(x, dtype=np.float64).reshape(1, -1)])  # [t + 1, D]
         return [self._gaussian(Q, X, np.append(self._y, float(yk))) for yk in np.atleast_1d(ys)]
+
+    def latent_covariance(self, A: np.ndarray) -> np.ndarray:
+        """Latent posterior covariance over ``A`` [M, D] given this engine's context, shape [M, M]."""
+        if self._X is None or self._y is None:
+            raise RuntimeError("GPFrozenEngine.latent_covariance called before fit.")
+        return np.asarray(self.gp.posterior_covariance(np.asarray(A, dtype=np.float64), X_train=self._X,
+                                                       y_train=self._y), dtype=np.float64)
+
+    def noise_variance(self) -> float:
+        """Observation-noise variance of the fitted GP (the y scale of the fit)."""
+        return float(self.gp.hyperparameters()["noise"])
 
 
 class RefitEngine:
@@ -426,4 +467,58 @@ def fantasy_epig(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_str
         _log_candidate("epig", engine, i, len(X_cand), int(n_strata), t0, t_start)
     if not np.isfinite(out).all():
         raise RuntimeError(f"fantasy_epig: {int((~np.isfinite(out)).sum())} non-finite value(s).")
+    return out
+
+
+def gp_closed_form(engine: GPFrozenEngine, criterion: str, X_cand: np.ndarray, Q: np.ndarray) -> np.ndarray:
+    """EIG, IMSE or EPIG of a frozen-hyperparameter GP in closed form, shape [N] (user, 2026-12-01).
+
+    With C the latent posterior covariance over ``[Q; X_cand]`` given the engine's context, s_n^2 the noise variance,
+    s_f^2(x) = C_xx and s_y^2 = s_f^2 + s_n^2 (the module docstring's forms, checked in ``tests/models/test_fantasy.py``):
+
+    * ``eig``:  1/2 log(s_y^4 / (s_n^2 (s_y^2 + s_f^2))) = I(y_x; y'_x), equal to :func:`fantasy_eig` at any K;
+    * ``imse``: mean_q (C_qq - C_qx^2 / (C_xx + s_n^2)) + s_n^2, equal to :func:`fantasy_imse` at any K (lower is better;
+      the acquisition negates it, as for the strata estimator);
+    * ``epig``: mean_q -1/2 log(1 - rho_xq^2), rho_xq^2 = C_qx^2 / ((C_qq + s_n^2)(C_xx + s_n^2)), the limit of
+      :func:`fantasy_epig` as K grows.
+
+    Args:
+        engine: Fitted :class:`GPFrozenEngine`.
+        criterion: One of :data:`GP_CLOSED_FORM_CRITERIA`.
+        X_cand: Candidates, shape [N, D].
+        Q: Integration sites (``imse``) or targets (``epig``), shape [M, D]; unused by ``eig``.
+
+    Returns:
+        The criterion per candidate, in the units of the strata estimator.
+
+    Raises:
+        ValueError: For a criterion without a closed form here.
+        RuntimeError: On a non-finite value or a non-positive variance.
+    """
+    if criterion not in GP_CLOSED_FORM_CRITERIA:
+        raise ValueError(f"gp_closed_form: no closed form for {criterion!r}; expected one of {GP_CLOSED_FORM_CRITERIA}.")
+    X_cand = np.asarray(X_cand, dtype=np.float64)                                  # [N, D]
+    s_n2 = engine.noise_variance()
+    if not s_n2 > 0.0:
+        raise RuntimeError(f"gp_closed_form: non-positive noise variance {s_n2!r}.")
+    if criterion == "eig":
+        s_f2 = np.diag(engine.latent_covariance(X_cand))                           # [N] latent
+        s_y2 = s_f2 + s_n2                                                         # [N] predictive
+        out = 0.5 * np.log(s_y2 ** 2 / (s_n2 * (s_y2 + s_f2)))                     # [N]
+    else:
+        Q = np.asarray(Q, dtype=np.float64)                                        # [M, D]
+        M = len(Q)
+        C = engine.latent_covariance(np.vstack([Q, X_cand]))                       # [M + N, M + N]
+        var = np.diag(C)                                                           # [M + N] latent
+        c_qx = C[:M, M:]                                                           # [M, N]
+        v_q, v_x = var[:M] + s_n2, var[M:] + s_n2                                  # [M], [N] predictive
+        if not ((v_q > 0.0).all() and (v_x > 0.0).all()):
+            raise RuntimeError("gp_closed_form: non-positive predictive variance.")
+        if criterion == "imse":
+            out = np.mean(var[:M, None] - c_qx ** 2 / v_x[None, :], axis=0) + s_n2  # [N]
+        else:
+            rho2 = c_qx ** 2 / (v_q[:, None] * v_x[None, :])                       # [M, N]
+            out = np.mean(-0.5 * np.log1p(-rho2), axis=0)                          # [N]
+    if not np.isfinite(out).all():
+        raise RuntimeError(f"gp_closed_form ({criterion}): {int((~np.isfinite(out)).sum())} non-finite value(s).")
     return out

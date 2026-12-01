@@ -19,7 +19,8 @@ import pytest
 from pfns4neurostim.acquisition.base import BOState, acquire
 from pfns4neurostim.acquisition.registry import ACQUISITION_REGISTRY, BED_ACQUISITIONS, build_acquisition
 from pfns4neurostim.models import predictive as P
-from pfns4neurostim.models.fantasy import GPFrozenEngine, fantasy_eig, fantasy_epig, fantasy_imse
+from pfns4neurostim.models.fantasy import (GP_CLOSED_FORM_ESTIMATOR, GP_CLOSED_FORM_UNUSED_PARAMS, GPFrozenEngine,
+                                           fantasy_eig, fantasy_epig, fantasy_imse, gp_closed_form, uses_gp_closed_form)
 from pfns4neurostim.models.registry import build_surrogate
 
 GP_FIXED = {"lengthscale": 0.3, "outputscale": 1.0, "noise": 0.05}
@@ -175,6 +176,78 @@ def test_epig_converges_to_gp_closed_form() -> None:
     assert errs[64] < 0.02 * closed.max() and errs[64] < errs[4]
     ranks = fantasy_epig(engine, pool, Q, n_strata=64, tail_measure="central")
     assert int(np.argmax(ranks)) == int(np.argmax(closed))
+
+
+def test_gp_closed_form_reproduces_the_strata_estimator() -> None:
+    """EIG and IMSE equal the strata estimator exactly (y-free GP update); EPIG equals the independent closed form
+    and the K = 64 strata estimate to its tolerance (user, 2026-12-01: the GP scores in closed form)."""
+    gp, pool, obs, y = _fitted_gp(4)
+    engine = GPFrozenEngine(gp._model)
+    engine.fit(pool[obs], y)
+    Q = pool[::2]                                                          # [M, 2]
+    np.testing.assert_allclose(gp_closed_form(engine, "eig", pool, Q),
+                               fantasy_eig(engine, pool, n_strata=8, tail_measure="central"), rtol=1e-6, atol=1e-9)
+    np.testing.assert_allclose(gp_closed_form(engine, "imse", pool, Q),
+                               fantasy_imse(engine, pool, Q, n_strata=4, tail_measure="central"), rtol=1e-6, atol=1e-9)
+    closed = gp_closed_form(engine, "epig", pool, Q)
+    np.testing.assert_allclose(closed, _gp_epig_closed(gp, pool, Q), rtol=1e-10, atol=1e-12)
+    strata = fantasy_epig(engine, pool, Q, n_strata=64, tail_measure="central")
+    assert np.max(np.abs(strata - closed)) < 0.02 * closed.max()
+    with pytest.raises(ValueError, match="no closed form"):
+        gp_closed_form(engine, "max_variance", pool, Q)
+
+
+def test_gp_closed_form_conditions_on_the_engine_context() -> None:
+    """The closed form reads the engine's own context, not the GP's fitted one."""
+    gp, pool, obs, y = _fitted_gp(5)
+    engine = GPFrozenEngine(gp._model)
+    engine.fit(pool[obs[:3]], y[:3])                                       # a shorter context than the fit's
+    s_n2 = gp._model.hyperparameters()["noise"]
+    s_f2 = np.diag(gp._model.posterior_covariance(pool, X_train=pool[obs[:3]], y_train=y[:3]))
+    s_y2 = s_f2 + s_n2
+    np.testing.assert_allclose(gp_closed_form(engine, "eig", pool, pool),
+                               0.5 * np.log(s_y2 ** 2 / (s_n2 * (s_y2 + s_f2))), rtol=1e-10)
+
+
+@pytest.mark.parametrize("name", ["eig", "imse", "epig"])
+def test_gp_bed_score_uses_the_closed_form(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GP-family surrogate never reaches the strata estimators, and scores the closed form on the subsample."""
+    import pfns4neurostim.acquisition.registry as R  # noqa: PLC0415
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the GP must not use the K-strata estimator")
+
+    for fn in ("fantasy_eig", "fantasy_imse", "fantasy_epig"):
+        monkeypatch.setattr(R, fn, boom)
+    gp, pool, obs, y = _fitted_gp(6)
+    assert gp.family == "gp" and uses_gp_closed_form(gp.family, name)
+    spec, params = build_acquisition(name, {"n_candidates": 10})
+    state = BOState(tuple(int(i) for i in obs), tuple(float(v) for v in y), 0, 10, n_dims=2)
+    scores = spec.score_fn(gp, pool, state, np.random.default_rng(3), params)
+    chosen = np.flatnonzero(np.isfinite(scores))
+    assert len(chosen) == 10
+    engine = GPFrozenEngine(gp._model)
+    engine.fit(pool[obs], y)
+    want = gp_closed_form(engine, name, pool[chosen], pool)
+    np.testing.assert_allclose(scores[chosen], -want if name == "imse" else want, rtol=1e-10)
+
+
+def test_closed_form_rule_and_cell_identity() -> None:
+    """GP fantasy rows carry the estimator and drop K / tail; every other row keeps its acquisition block."""
+    from pfns4neurostim.experiments import bed_reconstruction as br  # noqa: PLC0415
+
+    for crit in ("eig", "imse", "epig"):
+        d = {"name": f"{crit}_gp", "kind": "active", "acquisition": crit, "params": {}, "models": ["gp_mll"]}
+        block = br._identity_acquisition(d, "gp_mll")
+        assert block["estimator"] == GP_CLOSED_FORM_ESTIMATOR
+        assert not set(GP_CLOSED_FORM_UNUSED_PARAMS) & set(block["params"])
+        pfn = {**d, "params": {"n_strata": 32}, "models": ["tabpfn_v2_5"]}
+        assert br._identity_acquisition(pfn, "tabpfn_v2_5") == br._acquisition_block(pfn)
+    mv = {"name": "max_variance_gp", "kind": "active", "acquisition": "max_variance", "params": {}, "models": ["gp_mll"]}
+    assert br._identity_acquisition(mv, "gp_mll") == br._acquisition_block(mv)
+    rnd = {"name": "random", "kind": "active", "acquisition": "random", "params": {}, "models": None}
+    assert br._identity_acquisition(rnd, None) == br._acquisition_block(rnd)
+    assert not uses_gp_closed_form("pfn", "epig") and not uses_gp_closed_form("gp", "max_entropy")
 
 
 def test_epig_is_zero_when_the_fantasy_moves_nothing() -> None:

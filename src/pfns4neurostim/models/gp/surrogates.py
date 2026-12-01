@@ -1043,13 +1043,23 @@ class GPSurrogate:
         var = np.maximum(hp["outputscale"] - (v ** 2).sum(0), 0.0)  # [M] latent
         return mean, np.sqrt(var + hp["noise"])                     # [M], [M] predictive
 
-    def posterior_covariance(self, X: np.ndarray) -> np.ndarray:
-        """Float64 latent posterior covariance over ``X`` given the fitted context.
+    def posterior_covariance(
+        self,
+        X: np.ndarray,
+        *,
+        X_train: np.ndarray | None = None,
+        y_train: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Float64 latent posterior covariance over ``X`` with the fitted hyperparameters.
 
-        Used as the ``K_GP`` target kernel of the CKA analysis (task #5, P0.5).
+        Used as the ``K_GP`` target kernel of the CKA analysis (task #5, P0.5) and by the closed-form GP BED criteria
+        (:func:`~pfns4neurostim.models.fantasy.gp_closed_form`), which condition on the fantasy engine's own context.
 
         Args:
             X: Query inputs, shape [M, D].
+            X_train: Conditioning inputs; defaults to the fitted context.
+            y_train: Conditioning targets; defaults to the fitted context (they only enter the jitter check: the
+                covariance does not depend on y).
 
         Returns:
             ``k(X, X) - k(X, C) (K_C + s2 I)^-1 k(C, X)``, shape [M, M].
@@ -1060,8 +1070,10 @@ class GPSurrogate:
         if self._train_X is None or self._train_y is None:
             raise RuntimeError("GPSurrogate.posterior_covariance called before fit.")
         hp = self.hyperparameters()
-        L, _ = self._conditioned(self._train_X, self._train_y, hp)
-        v = np.linalg.solve(L, self._rbf(self._train_X, X, hp))       # [N, M]
+        Xt = self._train_X if X_train is None else np.asarray(X_train, dtype=np.float64)
+        yt = self._train_y if y_train is None else np.asarray(y_train, dtype=np.float64)
+        L, _ = self._conditioned(Xt, yt, hp)
+        v = np.linalg.solve(L, self._rbf(Xt, X, hp))                  # [N, M]
         return self._rbf(X, X, hp) - v.T @ v                          # [M, M]
 
     def _fresh_copy(self) -> "GPSurrogate":
