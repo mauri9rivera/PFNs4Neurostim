@@ -5,7 +5,7 @@
 #   R^2 >= tau, tau = 0.8); figures.readout stays rmse_norm_all until the R^2 readouts are built.
 #   y scaling: online min-max (GP-MLL fails on raw y: 2026-11-30 scaler check). TabPFN is exactly invariant to it, but the
 #   scaler is part of every design cell's key, so the TFM cells are computed under the GP phase's scaler.
-#   Designs here are TabPFN-only; gp_mll (and boltzmann) return in the GP phase (CPU). K and n_candidates: after sizing.
+#   Designs here are TabPFN-only; gp_mll (and boltzmann) return in the GP phase (CPU). K = 32 (user, 2026-11-30, from the sizing run).
 #   Tag monopolar_criteria; the 2026-11-27 runs (tag monopolar, full set, y none) keep their resolved config.yaml.
 #
 # BED reconstruction on the hbMEP rat cervical epidural SCS recruitment curves, monopolar contacts (Hyp D, task plan Step 10;
@@ -171,9 +171,9 @@ designs:                                 # model-split entries (2026-11-30): a d
   - {name: random, kind: active, acquisition: random, params: {}, models: null}
   - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
   - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}
-  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5]}     # K (n_strata), n_candidates: after sizing
-  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5]}
-  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5]}
+  - {name: eig, kind: active, acquisition: eig, params: {n_strata: 32}, models: [tabpfn_v2_5]}
+  - {name: imse, kind: active, acquisition: imse, params: {n_strata: 32}, models: [tabpfn_v2_5]}
+  - {name: epig, kind: active, acquisition: epig, params: {n_strata: 32}, models: [tabpfn_v2_5]}
   - {name: max_variance_gp, kind: active, acquisition: max_variance, params: {}, models: [gp_mll]}
   - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
   - {name: imse_gp, kind: active, acquisition: imse, params: {}, models: [gp_mll]}

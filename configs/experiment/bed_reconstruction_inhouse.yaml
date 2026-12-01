@@ -16,8 +16,9 @@
 #   open). The readouts of E2's secondary list are computed later from the stored sequences. figures.readout stays
 #   rmse_norm_all until the R^2 readouts are built.
 # TFM criteria phase (2026-11-30): do max-entropy / EIG / IMSE / EPIG improve on max-variance or random for TabPFN-2.5?
-#   Designs are TabPFN-only; gp_mll returns in the GP phase (local CPU). K (n_strata) and the candidate cap
-#   (n_candidates) are set after the sizing run (user), then written into the eig / imse / epig params below.
+#   Designs are TabPFN-only; gp_mll returns in the GP phase (local CPU). K (n_strata) = 32 (user, 2026-11-30, from the
+#   sizing run: median Spearman vs K 64 >= 0.996, worst >= 0.95); a seeded 32 of the 343 sites scored per step and
+#   3 reps (user, 2026-11-30: the fantasy criteria are GPU-bound on the RTX 3060, ~4 days at 64 candidates x 5 reps).
 # y scaling: online min-max (user, 2026-11-30: GP-MLL cannot fit raw volts, response variance 1e-9 to 1e-7; TabPFN is
 #   exactly invariant, but the scaler is part of every design cell's key). X: MinMax of the 343-site grid.
 # Declared, not tuned: every value below; models from configs/model/, acquisitions from configs/acquisition/.
@@ -47,7 +48,7 @@ cells_root: output/cells
 tag: criteria
 seed: 42
 device: cpu
-n_reps: 5                                # initial design and tie-breaks
+n_reps: 3                                # initial design and tie-breaks (user, 2026-11-30: 3, not 5, for cost)
 held_out:
   fraction: 0.0                          # no held-out set: the split-half ground truth keeps queried sites honest
 requery: true                            # repeat a site: its next unused half-A repetition
@@ -60,9 +61,9 @@ designs:                                 # model-split entries (2026-11-30): a d
   - {name: random, kind: active, acquisition: random, params: {}, models: null}
   - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
   - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}
-  - {name: eig, kind: active, acquisition: eig, params: {}, models: [tabpfn_v2_5]}     # K (n_strata), n_candidates: after sizing
-  - {name: imse, kind: active, acquisition: imse, params: {}, models: [tabpfn_v2_5]}
-  - {name: epig, kind: active, acquisition: epig, params: {}, models: [tabpfn_v2_5]}
+  - {name: eig, kind: active, acquisition: eig, params: {n_strata: 32, n_candidates: 32}, models: [tabpfn_v2_5]}
+  - {name: imse, kind: active, acquisition: imse, params: {n_strata: 32, n_candidates: 32}, models: [tabpfn_v2_5]}
+  - {name: epig, kind: active, acquisition: epig, params: {n_strata: 32, n_candidates: 32}, models: [tabpfn_v2_5]}
   - {name: max_variance_gp, kind: active, acquisition: max_variance, params: {}, models: [gp_mll]}
   - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
   - {name: imse_gp, kind: active, acquisition: imse, params: {}, models: [gp_mll]}
