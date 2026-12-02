@@ -25,10 +25,12 @@ job_stage_data() {
   # A config with `defaults: dataset` (bo_benchmark, stress_sweep, mechanism) stages its dataset folder and is pointed at
   # it with `dataset.data_root`; a BED reconstruction config (no defaults block; 2026-11-27) stages
   # data/external/<tasks.builder>/ and is pointed at it with the top-level `data_root`. DATA_ROOT_KEY carries the key.
+  # Exception: the in-house builder reads <data_root>/5d_waveform/<subject>/7x7x7x10_raw/ (job 11231865 failed staging
+  # data/external/inhouse_7x7x7x10, 2026-12-01), so its folder is mapped like a named dataset.
   local config="${1:?config path}"
   local dataset subdir
   dataset=$(python -c "import sys,yaml; d=yaml.safe_load(open(sys.argv[1])); print(d['defaults']['dataset'] if 'defaults' in d else 'external/' + d['tasks']['builder'])" "${config}")
-  declare -A data_dirs=( [nhp]=monkeys [rat]=rat [spinal]=spinal [5d_rat]=5d_rat )
+  declare -A data_dirs=( [nhp]=monkeys [rat]=rat [spinal]=spinal [5d_rat]=5d_rat [external/inhouse_7x7x7x10]=5d_waveform )
   subdir="${data_dirs[${dataset}]:-${dataset}}"
   if [[ "${dataset}" == external/* ]]; then DATA_ROOT_KEY=data_root; else DATA_ROOT_KEY=dataset.data_root; fi
   export DATA_ROOT_KEY

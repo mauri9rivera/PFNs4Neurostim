@@ -17,7 +17,9 @@
 #   bash scripts/narval.sh do cancel <jobid> [<jobid> ...]          # scancel, own jobs only; only on the user's explicit request
 #   bash scripts/narval.sh do clean-cells <dataset>/<experiment> ... # rm -rf cell-cache folders under scratch output/cells/;
 #                                                                    # only on the user's explicit request, folder by folder
-#   bash scripts/narval.sh do push-data <dataset>                    # upload data/external/<dataset>/ files of the manifest
+#   bash scripts/narval.sh do clean-logs <jobid> [<jobid> ...]      # rm the scratch logs/*_<jobid>.out|.err of finished jobs;
+#                                                                    # only on the user's explicit request
+#   bash scripts/narval.sh do push-data <dataset>                   # upload data/external/<dataset>/ files of the manifest
 #                                                                    # into shared_data/ (never overwrites); only on request
 #
 # Add NARVAL_DRY_RUN=1 to any `do` call to print the exact remote command and log it as a dry run without touching the cluster.
@@ -117,6 +119,17 @@ do_clean_cells() {   # do_clean_cells <dataset>/<experiment> [...]
   remote_do "clean-cells" "cd ${MILA_REMOTE_ROOT}/output/cells && for d in${dirs}; do if [ -d \"\$d\" ]; then n=\$(ls -f \"\$d\" | wc -l); rm -rf -- \"\$d\" && echo \"removed \$d (\$n entries)\"; else echo \"absent \$d\"; fi; done"
 }
 
+do_clean_logs() {   # do_clean_logs <jobid> [...]
+  # Delete the SLURM logs of finished jobs from the scratch logs/ folder (user request 2026-12-02: the Hyp 0/A/B/C job
+  # logs). Only on the user's explicit request, naming each job id. Ids are digits only and the files are matched as
+  # <prefix>_<jobid>.out / .err inside logs/ (no recursion, no other folder); a job still in the queue is skipped. The
+  # last line reports how many files went, and the audit log records it.
+  [ "$#" -ge 1 ] || die "usage: do clean-logs <jobid> [<jobid> ...]"
+  local ids=""
+  for j in "$@"; do need jobid "${j}" '^[0-9]{1,12}$'; ids+=" ${j}"; done
+  remote_do "clean-logs" "cd ${MILA_REMOTE_ROOT}/logs && active=\" \$(squeue -u \$(whoami) -h -o %A | tr '\n' ' ') \" && n=0 && for j in${ids}; do case \"\$active\" in *\" \$j \"*) echo \"skipped \$j (in the queue)\"; continue ;; esac; for f in *_\"\$j\".out *_\"\$j\".err; do if [ -f \"\$f\" ]; then rm -f -- \"\$f\" && n=\$((n + 1)); fi; done; done; echo \"removed \$n log files\""
+}
+
 do_push_data() {   # do_push_data <dataset>
   # Upload the files of ONE external dataset that scripts/data_manifest.sha256 lists (and only those: the loaders' inputs,
   # never the local extracted/ copies or duplicate archives) into shared_data/, keeping the data/ layout, so the manifest
@@ -162,8 +175,9 @@ case "${1:-}" in
       sbatch) shift; do_sbatch "$@" ;;
       cancel) shift; do_cancel "$@" ;;
       clean-cells) shift; do_clean_cells "$@" ;;
+      clean-logs) shift; do_clean_logs "$@" ;;
       push-data) shift; do_push_data "$@" ;;
-      *) die "usage: do pull | do setup <subcommand> ... | do sbatch <gpu|cpu> ... -- <script> <args> | do cancel <jobid>... | do clean-cells <dataset>/<experiment>... | do push-data <dataset>" ;;
+      *) die "usage: do pull | do setup <subcommand> ... | do sbatch <gpu|cpu> ... -- <script> <args> | do cancel <jobid>... | do clean-cells <dataset>/<experiment>... | do clean-logs <jobid>... | do push-data <dataset>" ;;
     esac
     exit $? ;;
 esac
