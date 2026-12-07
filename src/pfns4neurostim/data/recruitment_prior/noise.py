@@ -163,7 +163,7 @@ def sample_noise_knobs(noise_cfg: dict[str, Any], moment_case: str, rng: np.rand
         return {"beyond_floor_sd": draw_log_uniform(noise_cfg["beyond_floor_sd"], rng, "noise.beyond_floor_sd")}
     snr_lo, snr_hi = (float(v) for v in noise_cfg["snr_db"])
     share_lo, share_hi = (float(v) for v in noise_cfg["floor_share"])
-    if not (snr_lo < snr_hi and 0.0 < share_lo < share_hi < 1.0):
+    if not (snr_lo <= snr_hi and 0.0 < share_lo <= share_hi < 1.0):   # a degenerate range fixes the axis
         raise ValueError(f"noise: invalid snr_db {noise_cfg['snr_db']} or floor_share {noise_cfg['floor_share']}.")
     snr_db = draw_uniform(noise_cfg["snr_db"], rng, "noise.snr_db")
     floor_share = draw_uniform(noise_cfg["floor_share"], rng, "noise.floor_share")

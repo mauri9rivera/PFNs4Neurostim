@@ -1,0 +1,57 @@
+# Prior-predictive check of the recruitment-curve prior (plan Step 4). DECLARED 2026-12-07.
+#
+# Spec: docs/recruitment_curve_finetuning/plan.md, Step 4. Code: src/pfns4neurostim/analysis/recruitment_prior_check.py
+# (statistics, design-matched synthetic draws, read-out); figure: visualization/recruitment_prior.py.
+#
+# DECLARED BEFORE ANY REAL RESPONSE WAS READ. This file, the estimator and its synthetic-only validation tests are
+#   committed before the check is run on hbMEP rat or NINDS. Nothing below was set from those datasets.
+#
+# RULE (user, 2026-12-07). The check is REPORTED, not gated: there is no pass / fail. Any range of
+#   configs/generator/recruitment_prior_mvp.yaml changed after it is a logged revision (research log + that file's
+#   header), and it makes the dataset it was compared to in-sample for every later claim.
+#
+# Method (one estimator on both sides; synthetic knob truths are never compared with real estimates):
+#   1. Real tasks: exactly the tasks the Step 8 replay reconstructs, built by the four bed_reconstruction configs below
+#      (their builders, selections and seed-42 contact subsets), all recorded trials of each task.
+#   2. Design-matched synthetic: for every real task, n_synthetic_per_task curves from the declared generator, observed
+#      at that task's own intensities (MinMax to [0, 1]) with that task's own trial count per intensity.
+#      Stream of draw m: seeding.rng_for(seed_key, config name, task_id, m, base_seed=generator seed).
+#   3. Statistics of a task (statistics block): an increasing isotonic fit of the per-intensity means, weighted by trial
+#      count, normalised by its own range, then the intensity where it crosses half its range, the 10 -> 90 % width,
+#      whether it saturates, and the signal-to-noise ratio.
+#   4. Read-out (readout block): each real task's percentile among its own design-matched synthetic draws, and the
+#      share of real tasks inside the central band, per statistic and config; the flat and saturated shares, real
+#      against synthetic.
+
+name: prior_predictive_check_mvp
+generator_config: configs/generator/recruitment_prior_mvp.yaml
+data_root: ./data                       # as in the bed_reconstruction configs; --data-root on the command line
+output_root: output/recruitment_prior/prior_predictive_check   # run dir: <output_root>/<generator_id>/
+
+real_task_configs:                      # name -> the Step 8 replay config whose tasks are checked
+  hbmep_monopolar: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml
+  hbmep_bipolar:   configs/experiment/bed_reconstruction_hbmep_bipolar.yaml
+  ninds_apb:       configs/experiment/bed_reconstruction_ninds_apb.yaml
+  ninds_adm:       configs/experiment/bed_reconstruction_ninds_adm.yaml
+
+synthetic:
+  seed_key: ppc                         # first part of every synthetic draw's rng_for key
+  n_synthetic_per_task: 100             # design-matched draws per real task
+
+statistics:
+  half_level: 0.5                       # crossing of the normalised fit that defines the half-maximal intensity
+  width_levels: [0.1, 0.9]              # crossings that define the rise width (the generator's rise_fractions)
+  saturation_level: 0.9                 # saturated: the normalised fit reaches this level ...
+  saturation_tail: 0.2                  # ... at an intensity <= 1 - saturation_tail (the top 20 % adds <= 10 %)
+  snr:
+    min_repeated_fraction: 0.5          # data.snr.bias_corrected_snr when >= this share of intensities has >= 2 trials
+    fallback: residual_about_fit        # otherwise: Var over trials of the fit / mean squared residual about the fit
+  flat_snr_db: 0.0                      # below this SNR (or signal below noise) a task is "flat": no position, width or
+                                        # saturation is read from it
+
+readout:
+  central_band: [0.01, 0.99]            # a real task is "inside" when its percentile lies in this band
+  min_synthetic_for_percentile: 20      # fewer non-flat synthetic draws: the percentile is not computed (reported)
+
+figure:
+  synthetic_curves_per_task: 1         # synthetic fits overlaid per real task (display only)

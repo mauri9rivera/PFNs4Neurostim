@@ -112,6 +112,12 @@ __all__ = [
     "mark_nominal",
     "snr_series_label",
     "DEMO_LABELS",
+    "PRIOR_CHECK_COLORS",
+    "PRIOR_CHECK_SOURCE_LABELS",
+    "PRIOR_CHECK_GROUP_TITLES",
+    "PRIOR_CHECK_HIST_BINS",
+    "PRIOR_CHECK_CURVE_ALPHA",
+    "PRIOR_CHECK_HIST_ALPHA",
     "DATASET_LABELS",
     "GT_MODE_LABELS",
     "apply_style",
@@ -744,6 +750,13 @@ def plot_kwargs(model: str, **overrides: object) -> dict[str, object]:
 # Wording (axes, knobs, demos, datasets) - keep identical across all figures.
 # ---------------------------------------------------------------------------
 AXIS_LABELS: dict[str, str] = {
+    # Prior-predictive check of the recruitment-curve prior (finetuning plan Step 4).
+    "ppc_x": "Intensity (MinMax)",
+    "ppc_u": "Isotonic fit (own range)",
+    "s50_hat": "Half-maximal intensity (MinMax)",
+    "width_hat": "Rise width, 10-90 % (MinMax)",
+    "snr_db_hat": "SNR (dB)",
+    "ppc_share": "Share of tasks",
     # Drift diagnostics (Hyp E): every relative quantity is log2 of a ratio to the channel's session value.
     "sweep": "Sweep (64 stimulations)",
     "sweep_short": "Sweep",
@@ -1241,6 +1254,22 @@ DEMO_LABELS: dict[str, str] = {
     "synthetic": "Synthetic",
     "draws": "Draws (in vivo)",
 }
+
+#: Prior-predictive check of the recruitment-curve prior (finetuning plan Step 4): one colour and label per source.
+#: Recorded curves are drawn in the outline colour, synthetic ones in the neutral grey (no model identity is involved).
+PRIOR_CHECK_COLORS: dict[str, str] = {"real": OUTLINE_COLOR, "synthetic": NEUTRAL_GREY}
+PRIOR_CHECK_SOURCE_LABELS: dict[str, str] = {"real": "Recorded", "synthetic": DEMO_LABELS["synthetic"]}
+#: Row titles, one per real-task config of ``configs/generator/prior_predictive_check_mvp.yaml``.
+PRIOR_CHECK_GROUP_TITLES: dict[str, str] = {
+    "hbmep_monopolar": "hbMEP rat, monopolar",
+    "hbmep_bipolar": "hbMEP rat, bipolar",
+    "ninds_apb": "NINDS TMS, APB",
+    "ninds_adm": "NINDS TMS, ADM",
+}
+#: Histogram bins of the prior-predictive statistics, and the opacity of overlaid curves and histograms.
+PRIOR_CHECK_HIST_BINS: int = 20
+PRIOR_CHECK_CURVE_ALPHA: float = FAINT_ALPHA
+PRIOR_CHECK_HIST_ALPHA: float = 0.5
 
 #: Titles of the BED screening views (plan: docs/ideas/bed-dataset-screening-views.md), one per figure file.
 BED_VIEW_TITLES: dict[str, str] = {
