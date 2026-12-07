@@ -46,7 +46,7 @@ go / no-go. Then low-rank adaptation, the epiplexity ablations, and the fitted-p
 Built so far: the declared config `configs/generator/recruitment_prior_mvp.yaml` (Step 1), and
 `data/recruitment_prior/{sampling,families,axes,noise,placement}.py` with `tests/data/test_recruitment_prior_*.py`, the
 hbMEP parity fixture `tests/data/fixtures/hbmep_functional_parity.npz` and its script
-`scripts/make_hbmep_parity_fixture.py` (Step 2). Everything else is planned. Paths follow the package layout of `CLAUDE.md` §5. Each step of [plan.md](plan.md) names the
+`scripts/make_hbmep_parity_fixture.py` (Step 2), and `generator.py` / `shards.py` (Step 3). Everything else is planned. Paths follow the package layout of `CLAUDE.md` §5. Each step of [plan.md](plan.md) names the
 files it creates.
 
 ```

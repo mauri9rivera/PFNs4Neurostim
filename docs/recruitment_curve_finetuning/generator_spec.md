@@ -179,9 +179,13 @@ tasks of different context sizes stack. Queries never repeat a context trial.
 ## What is stored
 
 `data/synthetic-recruitment/<generator_id>/` (gitignored, like all of `data/`):
-- `config.yaml`: the resolved generator config, including the seed and code version.
-- `shard_<k>.npz`: arrays for a block of tasks: x_ctx, y_ctx, x_qry, y_qry, μ on the 100-point grid, and the context
-  length.
+- `config.yaml`: `generator_config` (the resolved config, with its seeds), `generator_id` and `code_version` (git
+  short hash).
+- One folder per split (`train/`, `validation/`), written as `<split>.partial` and renamed only once complete:
+  - `shard_<k:05d>.npz`: x_context and y_context (zero-padded to the shard's longest context) with `n_context`,
+    x_query, y_query, the expected response on the 100-point grid, threshold, s50, `flat_context_flag`,
+    `task_index`. Written uncompressed with fixed zip timestamps, so the same config and seed give byte-identical files;
+  - `_COMPLETE`: written last (task and shard counts, generator id, code version); readers refuse a split without it.
 - `manifest.csv`: one row per task. Columns:
   - `task_index`, `shard`;
   - one column per sampled knob: `family`, `moment_case`, `s50`, `threshold`, `rise_width`, `offset`, `rise`,

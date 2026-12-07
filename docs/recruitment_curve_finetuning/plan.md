@@ -96,7 +96,9 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     - the achieved signal-to-noise ratio is within 0.5 dB of its target (median over 1,000 draws);
     - recruitment-moment shares hold for every family;
     - every axis can be switched off.
-- [ ] **Step 3: Generator and shards** (`data/recruitment_prior/{generator,shards}.py`).
+- [x] **Step 3: Generator and shards** (`data/recruitment_prior/{generator,shards}.py`). *Done 2026-12-07; 51 tests
+  in `tests/data/test_recruitment_prior_{generator,shards}.py`. Single process: about 770 tasks/s written, 5.1 KiB per
+  task; the manifest is streamed, so memory does not grow with the number of tasks.*
   - `sample_curve_task(config, rng)` → one `CurveTask`:
     - context x and y;
     - query x and y (noisy trials);
@@ -106,8 +108,8 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   - `write_shards` writes `data/synthetic-recruitment/<generator_id>/shard_*.npz` and `manifest.csv`, with one row per
     task and one column per knob. `generator_id` is the hash of the resolved generator config, so two configs can never
     share a folder.
-  - Fail fast on NaN or Inf and on a flat context (a context whose standard deviation is below a declared floor is
-    either resampled or kept and flagged, never silently z-scored at 1e-8; see Step 5).
+  - Fail fast on NaN or Inf. A flat context (standard deviation, in rise units, below `store.flat_context_sd`) is
+    **kept and flagged** (`flat_context_flag`), as the YAML declares; it is never silently z-scored at 1e-8 (see Step 5).
   - Curves come from `axes.sample_visible_curve`, which redraws a flat-in-range `late` or `early` mean within its
     family and case (user, 2026-12-07); `n_resampled` is a manifest column.
   - Test: same seed gives the same shards, byte for byte.
