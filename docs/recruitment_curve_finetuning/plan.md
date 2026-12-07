@@ -41,8 +41,10 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
 
 ## Stage 0 — Scope and declarations (no code)
 
-- [ ] **Step 0: Research log reinstating finetuning as an exploratory arm of Hypothesis D (active reconstruction by
-  Bayesian experimental design).**
+- [x] **Step 0: Research log reinstating finetuning as an exploratory arm of Hypothesis D (active reconstruction by
+  Bayesian experimental design).** *Done 2026-12-07:*
+  `.research_assistant/research_logs/2026-12-07_finetuning-reinstated-as-exploratory-hyp-d-arm.md`, indexed in
+  `research_design.md` §4 as *[Open]*.
   - Run `[take-notes]`. The log records:
     - the reversal of the 2026-09-16 cut;
     - the "separate named row" rule;

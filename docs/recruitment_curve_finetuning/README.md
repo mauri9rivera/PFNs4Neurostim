@@ -2,8 +2,9 @@
 
 Branch: `exp/tfm-recruitment-curve-finetuning` (created 2026-12-07 from `main` @ `85188b0`).
 Status: **Planning complete, no code yet.** Exploratory arm of *Hypothesis D: active reconstruction by Bayesian
-experimental design*. Finetuning was cut from the research design on 2026-09-16. Reinstating it needs its own research
-log first ([plan](plan.md), *Step 0*).
+experimental design*. Finetuning was cut from the research design on 2026-09-16. It was reinstated for this arm by the
+research log of 2026-12-07 ([plan](plan.md), *Step 0*, done):
+`.research_assistant/research_logs/2026-12-07_finetuning-reinstated-as-exploratory-hyp-d-arm.md`.
 
 This folder is the map for everything this branch adds. Start here, then read the file that matches your question.
 
