@@ -1,0 +1,17 @@
+# Archival paper: the two items built for the AAAI-27 workshop, re-rendered as submitted into the paper-draft folder
+# (research_design section 0 figure plan; figures are named by title, never by number):
+#   *Multi-PFN benchmark table*  (item benchmark: PFNs ts_marginal, GP-MLL / GP-fixed ts_joint, one baseline run per
+#                                 dataset), and
+#   *How TabPFN updates*         (item update: the double-column C1 / C2 figure as submitted).
+#
+#   python scripts/workshop_figures.py --config configs/paper/workshop_items.yaml --only benchmark update
+#
+# Only the keys that change are listed; every run directory and layout setting comes from the submitted configs.
+# SVG only (CLAUDE.md section 7): the kit config also writes PDFs. Never render this file without --only: its other
+# items (task, stress, ...) are superseded by the configs/paper/<title>.yaml drafts.
+extends: ../workshop/aaai27_neuroai_tsj.yaml
+out_dir: output/paper-draft
+formats: [svg]
+
+benchmark:
+  name_suffix: ""

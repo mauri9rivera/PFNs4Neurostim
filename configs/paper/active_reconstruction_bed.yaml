@@ -1,0 +1,72 @@
+# *Active reconstruction (BED)* (archival paper, Hyp D, exploratory; research_design section 0 figure plan). Draft.
+#
+#   python scripts/paper_figures.py --config configs/paper/active_reconstruction_bed.yaml
+#
+# Metric: R^2 of the reconstructed map over all sites (decided 2026-11-30). Best-vs-best (updated 2026-12-05): each
+# surrogate (TabPFN-2.5, GP-MLL; the comparators are not drawn) is shown on its BEST OWN design, resolved per dataset
+# from the run's tables/cells.csv by the rule every run's config declares (analysis.bed_waveform_curves.best_designs:
+# lowest median AUC of all-site nRMSE over tasks x reps, own active designs only; chosen after the tables were read), never
+# a hardcoded design name. `random`, the shared model-free design, is drawn lighter and thinner as the reference.
+# Row 1: (A) a NINDS TMS APB recruitment curve, each surrogate refitted on its own best design (epig / epig_gp) at half
+#        the budget (the run's illustration code; refits checked against steps.csv); the task is an example chosen for
+#        display (the two final R^2 on those designs: TabPFN-2.5 0.956, GP-MLL 0.965). (B-D) interaction curves after
+#        Watson 2016, in-house 7x7x7x10 left triceps: the half-B truth map and each surrogate's stored map at 90 of 120
+#        queries (waveform_maps.csv; each on its best own design).
+# Row 2: R^2 vs queries per dataset, median and IQR over tasks (reps averaged per task first); the lines are each
+#        surrogate on its best own design (solid, band) and on random (light, no band); the best design's acquisition is
+#        written in the panel in the surrogate's colour (top: GP-MLL, bottom: TabPFN-2.5), not in the legend.
+# No cross-reconstruction (design-effect) row: dropped 2026-12-05 (user); each surrogate appears on its own designs only.
+# Row 3 (added 2026-12-05): E2, the share of tasks (x reps; censored cells stay in the denominator) at R^2 >= tau by
+#        each query count (first crossing), same systems as row 2. tau is read from each dataset's experiment config
+#        (figures.queries_to_tau.tau: NINDS 0.9, SPARC 9 0.6, hbMEP 0.8); the in-house config declares none yet, so its
+#        panel is a placeholder until it does.
+# SPARC 9 is the 35-task subset (min-max y); hbMEP monopolar / bipolar are the 96 + 96-task subsets.
+kind: active_reconstruction
+name: active_reconstruction_bed
+out_dir: output/paper-draft
+formats: [svg]
+recruitment:
+  run: output/bed_reconstruction/ninds_tms/apb
+  task_id: ninds_tms/NT05/APB_NT05_03_PA_IOcurve/APB
+  rep: 0
+  reconstructors: [tabpfn_v2_5, gp_mll]   # each on its best own design (best_design rule below)
+  snapshot: 0.5              # fraction of the sequence
+  interval: 0.8
+  dense_points: 120
+  check_atol: 0.01           # cross-hardware refits (Narval A100 cells, local refit; task plan 2026-12-01)
+  device: cuda
+  title: "NINDS TMS, APB:\n{t} of {total} pulses"
+interactions:
+  run: output/bed_reconstruction/inhouse_7x7x7x10/baseline
+  task_id: inhouse_7x7x7x10/rCer1.5/left_triceps
+  rep: 0
+  reconstructors: [tabpfn_v2_5, gp_mll]
+  x_axis: frequency
+  series_axis: pulse_width
+  x_scale: linear
+  level_format: "{:g}"
+  truth_title: "In-house left triceps:\nground truth (half B)"
+  model_title: "{model} on {design}\n{t} of {total} queries"
+datasets:
+  - {run: output/bed_reconstruction/ninds_tms/apb, title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
+  - {run: output/bed_reconstruction/ninds_tms/adm, title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
+  - {run: output/bed_reconstruction/sparc9/cervical, title: "SPARC 9,\ncervical VNS", tau_config: configs/experiment/bed_reconstruction_sparc9_cervical.yaml}
+  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
+  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
+  - {run: output/bed_reconstruction/inhouse_7x7x7x10/baseline, title: "In-house\n7x7x7x10", tau_config: configs/experiment/bed_reconstruction_inhouse.yaml}
+best_design:                 # the rule every run's config declares (analysis.bed_waveform_curves.best_designs)
+  metric: auc_rmse_norm_all
+  lower_is_better: true
+  references: [random]       # each surrogate also on this shared, model-free design (lighter, thinner)
+convergence:
+  reconstructors: [tabpfn_v2_5, gp_mll]
+  best: {linestyle: "-", legend: "{model}, own best design"}
+  reference: {linestyle: "-", legend: "{model}, {design} design"}
+  design_note: "{design}"    # the best design's acquisition, written in the panel, one line per surrogate in its colour
+  floor: -0.5                # bottom of the R^2 axis (display clip; the in-house GP dips below it at the first queries)
+reach: {readout: r2_all, crossing: first, ylim: [0, 100]}
+width: double
+height: 7.2                  # inches
+row_heights: [1.2, 1.1, 1.0]
+letter_xy: [-0.2, 1.08]
+legend_ncol: 4

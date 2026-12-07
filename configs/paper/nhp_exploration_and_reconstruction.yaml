@@ -1,0 +1,38 @@
+# *NHP exploration and reconstruction* (archival paper, Hyp A; research_design section 0 figure plan). Draft.
+#
+#   python scripts/paper_figures.py --config configs/paper/nhp_exploration_and_reconstruction.yaml
+#
+# (A) the setup graphic is the user's (placeholder here). (B) ground truth vs TabPFN-2.5 vs GP-MLL posterior mean after
+# t BO queries on one NHP channel, as the workshop's *BO on one NHP channel*, but recomputed from the archival baseline
+# run: every model with its own acquisition (TabPFN-2.5 ts_marginal, GP-MLL ts_joint via the run's
+# acquisition_overrides) and its own per-cell seed, so GP-MLL's map is no longer the workshop's ts_marginal one.
+# Channel nhp-s1-e2, rep 3 was CHOSEN FOR DISPLAY on the workshop's ts_marginal run (user, 2026-11-11); whether it is
+# still a fair illustration under ts_joint is the user's call (README). (C, D) exploration and R^2 vs BO iterations,
+# TabICL, TabPFN-2.5, GP-MLL, GP-fixed only, from the same run (22 channels x 20 reps).
+# Captions must name each row's acquisition: PFNs ts_marginal, GP-MLL / GP-fixed ts_joint.
+kind: bo_overview
+name: nhp_exploration_and_reconstruction
+out_dir: output/paper-draft
+formats: [svg]
+run: output/benchmark/nhp/baseline
+series: {tabicl: ts_marginal, tabpfn_v2_5: ts_marginal, gp_mll: ts_joint, gp_naive: ts_joint}   # model -> acq_label
+fields: [exploration_per_step, r2_per_step]   # panels C, D
+placeholder: "Setup graphic (user):\narray, stimulation, EMG"
+task:
+  benchmark_run: output/benchmark/nhp/baseline   # BO settings and acquisition_overrides read from its config.yaml
+  subject: 1
+  emg: 2
+  rep: 3
+  t: 40
+  models: [tabpfn_v2_5, gp_mll]
+  cache: output/paper-draft/cache/nhp_task_maps_s1_e2_r3_t40.npz   # delete to recompute (G2-checked on load)
+  gt_title: "Ground truth\n"
+  model_title: "{label}\n$R^2$ = {r2:.2f}"
+  colorbar_shrink: 0.8
+  legend: {best: Best electrode, recommended: Recommendation}
+width: double
+height: 4.6                  # inches
+row_heights: [1.0, 1.0]
+map_fraction: 0.68           # share of row 1 taken by the maps (B); the rest is the placeholder (A)
+letter_xy: [-0.12, 1.08]
+legend_ncol: 4

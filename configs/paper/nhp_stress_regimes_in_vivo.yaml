@@ -1,0 +1,43 @@
+# *NHP stress regimes (in vivo)* (archival paper, Hyp B; research_design section 0 figure plan). Draft, 3 x 3.
+#
+#   python scripts/paper_figures.py --config configs/paper/nhp_stress_regimes_in_vivo.yaml
+#
+# Row 1: what each knob does, drawn by the knob's own code (data/stress.py, the parameters its run recorded) on one real
+# channel, nhp-s1-e2 (the channel of *NHP exploration and reconstruction*): K2 amplifies within-site residuals (trials
+# before / after), K5 replaces a fraction of trial slots with Student-t artefacts (only the replaced trials drawn), K6
+# fails a fraction of electrodes mid-run (crossed out). A data-driven sketch, not the final schematic (README).
+# Rows 2-3: R^2 then exploration against each knob's x-axis, the submitted runs (TabPFN-2.5 ts_marginal, GP-MLL /
+# GP-fixed ts_joint). The K2 x-axis is achieved SNR (dB); the snr.py signal-power bias check is still open (README).
+kind: stress_regimes
+name: nhp_stress_regimes_in_vivo
+out_dir: output/paper-draft
+formats: [svg]
+knobs:
+  k2_channel: output/stress/k2_channel/nhp/baseline
+  k5_outliers: output/stress/k5_outliers/nhp/baseline
+  k6_failure: output/stress/k6_failure/nhp/baseline
+knob_titles: {k2_channel: Noise amplification, k5_outliers: Outliers, k6_failure: Electrode failure}
+models: [tabpfn_v2_5, gp_mll, gp_naive]
+metrics: [r2, exploration_score]   # row 2, row 3 (the plan's order)
+min_snr_db: null
+default_marker_knobs: [k2_channel]
+schematic:
+  channel: {dataset: nhp, subject: 1, emg: 2, data_root: ./data, normalization: pfn}
+  n_sites: 9                 # electrodes drawn in the K2 / K5 strips, evenly spaced in ground-truth rank
+  levels: {k2_channel: 4.0, k5_outliers: 0.1, k6_failure: 0.25}   # one level of each run's ladder
+  labels:
+    k2_channel: "Amplified ($\\alpha$ = {level:g}, {db:+.0f} dB)"   # db = -20 log10(alpha)
+    k5_outliers: "Replaced ($\\varepsilon$ = {level:g})"
+    k6_failure: "Failed electrode ($\\varphi$ = {level:g})"
+  nominal_label: Recorded trials
+  changed_only: {k5_outliers: true}
+  level_color: 0.8           # position on style.LEVEL_CMAP of the stressed trials
+  colorbar_shrink: 0.8
+  legend_loc: upper left
+  seed: 42
+  stamp: "row 1 is a data-driven sketch on nhp-s1-e2, not the final schematic"
+width: double
+height: 6.6                  # inches
+row_heights: [1.0, 2.0]
+letter_xy: [-0.16, 1.06]
+legend_ncol: 3

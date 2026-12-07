@@ -1,0 +1,12 @@
+# *Drift forecast with fewer stimulations per window* (archival paper, Hyp E, provisional title 2026-11-30;
+# research_design section 0 figure plan). The context-sampling run's own figures (pooled, then one per animal), rendered
+# under the paper name: CRPS per forecast / response range, pick regret and PIT coverage against the stimulations kept
+# per 64-stimulation window.
+#
+#   python scripts/paper_figures.py --config configs/paper/drift_forecast_with_fewer_stimulations_per_window.yaml
+kind: drift_context_sensitivity
+name: drift_forecast_with_fewer_stimulations_per_window
+out_dir: output/paper-draft
+formats: [svg]
+run: output/drift/spinal/context_sensitivity
+data_root: null              # null = the run's data_root

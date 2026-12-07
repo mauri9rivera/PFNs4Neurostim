@@ -51,6 +51,9 @@ __all__ = [
     "render_update",
     "render_task",
     "compute_task_maps",
+    "load_task_maps",
+    "draw_task_maps",
+    "task_map_legend_handles",
     "render_beta_supplement",
     "render_all",
 ]
@@ -582,7 +585,8 @@ def _benchmark_settings(run_dir: str) -> dict[str, Any]:
     """The BO settings a benchmark run recorded in its resolved ``config.yaml`` (never retyped in the workshop config)."""
     with open(os.path.join(run_dir, "config.yaml"), encoding="utf-8") as fh:
         rc = yaml.safe_load(fh)
-    return {"acq": rc["acquisition"], "n_init": int(rc["n_init"]), "seed": int(rc["seed"]),
+    return {"acq": rc["acquisition"], "acq_overrides": rc.get("acquisition_overrides") or {},
+            "n_init": int(rc["n_init"]), "seed": int(rc["seed"]),
             "device": rc["device"], "model_params": rc.get("model_params") or {},
             "online_y_scaler": str(rc["online_y_scaler"]), "dataset": rc["dataset"]}
 
@@ -593,6 +597,8 @@ def compute_task_maps(cfg: dict[str, Any]) -> str:
     Each model runs its own repetition exactly as the benchmark did (same acquisition, initial-design size, causal y
     scaler, model parameters and per-cell seed ``seed_for(channel, acquisition, model, rep)``), but stops at ``t``
     total queries, so the first ``t`` queries are the benchmark's own (no schedule or K6 knob depends on the budget).
+    A model named in the run's ``acquisition_overrides`` (e.g. GP-MLL on ``ts_joint``) runs, and is seeded, with its
+    override, as in the benchmark.
 
     Args:
         cfg: The ``task`` block of the workshop config (``benchmark_run``, ``subject``, ``emg``, ``rep``, ``t``,
@@ -600,7 +606,7 @@ def compute_task_maps(cfg: dict[str, Any]) -> str:
 
     Returns:
         The cache path. Holds the ground truth ``y_gt`` [N], grid ``ch2xy`` [N, 2], and per model ``mean_<m>`` [N],
-        ``queried_<m>`` [t], ``r2_<m>``, ``version_<m>``; plus ``host``.
+        ``queried_<m>`` [t], ``r2_<m>``, ``version_<m>``, ``acq_<m>``; plus ``host``.
     """
     import platform  # noqa: PLC0415
 
@@ -613,10 +619,10 @@ def compute_task_maps(cfg: dict[str, Any]) -> str:
     ds = bench["dataset"]
     channel = load_channel(str(ds["name"]), int(cfg["subject"]), int(cfg["emg"]), data_root=str(ds["data_root"]),
                            normalization=str(ds["normalization"]))
-    acq = bench["acq"]
     out: dict[str, Any] = {"y_gt": channel.y_gt, "ch2xy": channel.ch2xy, "channel": channel.label,
                            "t": int(cfg["t"]), "host": platform.node()}
     for model in cfg["models"]:
+        acq = bench["acq_overrides"].get(model, bench["acq"])
         seed = seed_for(channel.label, acq["type"], model, int(cfg["rep"]), base_seed=bench["seed"])
         res = run_channel_bo(model, channel, acq_fn=acq["type"], acq_params=acq.get("params"),
                              acq_schedules=acq.get("schedules"), budget=int(cfg["t"]), n_init=bench["n_init"],
@@ -627,6 +633,7 @@ def compute_task_maps(cfg: dict[str, Any]) -> str:
         out[f"queried_{model}"] = np.asarray(traj["observed_indices"], dtype=int)                     # [t]
         out[f"r2_{model}"] = float(res.row["r2"])
         out[f"version_{model}"] = model_version(model)
+        out[f"acq_{model}"] = str(acq["type"])
     path = str(cfg["cache"])
     os.makedirs(os.path.dirname(path), exist_ok=True)
     np.savez(path, **out)
@@ -640,42 +647,50 @@ def _grid(values: np.ndarray, xy: np.ndarray) -> np.ndarray:
     return grid.T
 
 
-def render_task(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
-    """*BO on one NHP channel*: the ground-truth response map and each model's posterior mean after ``t`` BO queries.
-
-    One shared sequential colour scale (the maps compare in z-units); each model's map marks its recommendation (the
-    argmax of its mean, a cross; the queries are not drawn, user 2026-11-11, but stay in the cache); the ground-truth
-    map marks the best electrode (a ring). The BO is run once by :func:`compute_task_maps` and cached; delete the cache to
-    re-run it.
+def load_task_maps(cfg: dict[str, Any]) -> Any:
+    """The cached maps of :func:`compute_task_maps` (computed first when the cache is missing), version-checked.
 
     Args:
-        cfg: The ``task`` block of the workshop config.
-        out_dir: Destination directory.
-        formats: Figure formats.
+        cfg: The ``task`` block (``cache``, ``models`` and the keys :func:`compute_task_maps` reads).
 
     Returns:
-        Written paths.
+        The loaded ``.npz``.
+
+    Raises:
+        ValueError: If a cached map predates the registry's ``model_version`` of its model (G2).
     """
     if not os.path.exists(str(cfg["cache"])):
         compute_task_maps(cfg)
     ex = np.load(str(cfg["cache"]))
-    models = list(cfg["models"])
-    stale = [m for m in models if str(ex[f"version_{m}"]) != MODEL_REGISTRY[m].version]
+    stale = [m for m in cfg["models"] if str(ex[f"version_{m}"]) != MODEL_REGISTRY[m].version]
     if stale:
-        raise ValueError(f"render_task: cached maps of {stale} predate the registry's model_version (G2); "
+        raise ValueError(f"load_task_maps: cached maps of {stale} predate the registry's model_version (G2); "
                          f"delete {cfg['cache']} to recompute.")
+    return ex
+
+
+def draw_task_maps(container: Any, axes: Sequence[Any], ex: Any, cfg: dict[str, Any]) -> None:
+    """Draw the ground-truth map and each model's posterior-mean map into ``axes``, with one shared colour bar.
+
+    One shared sequential colour scale (the maps compare in z-units); each model's map marks its recommendation (the
+    argmax of its mean, a cross); the ground-truth map marks the best electrode (a ring).
+
+    Args:
+        container: Figure or subfigure that owns ``axes`` (it draws the colour bar).
+        axes: One axes per map: the ground truth, then ``cfg['models']`` in order.
+        ex: Maps from :func:`load_task_maps`.
+        cfg: The ``task`` block (``models``, ``gt_title``, ``model_title``, ``colorbar_shrink``).
+    """
     xy, gt = ex["ch2xy"].astype(int), ex["y_gt"]
     panels = [(str(cfg["gt_title"]), gt, True)] + [
         (str(cfg["model_title"]).format(label=S.model_label(m), r2=float(ex[f"r2_{m}"])), ex[f"mean_{m}"], False)
-        for m in models]
+        for m in cfg["models"]]
     vmin = min(float(np.nanmin(v)) for _, v, _ in panels)
     vmax = max(float(np.nanmax(v)) for _, v, _ in panels)
-    fig, axes = S.figure(cfg["width"], nrows=1, ncols=len(panels), squeeze=False,
-                         panel_aspect=float(cfg["panel_aspect"]), layout=S.LAYOUT_ENGINE)
     im = None
     # white markers with a dark outline: an edge electrode's marker reaches past the array onto the white page
     outline = [patheffects.withStroke(linewidth=S.LINE_WIDTH * 3.0, foreground=S.OUTLINE_COLOR)]
-    for ax, (title, values, is_gt) in zip(axes[0], panels):
+    for ax, (title, values, is_gt) in zip(axes, panels):
         im = ax.imshow(_grid(values, xy), origin="lower", cmap=S.SEQUENTIAL_CMAP, vmin=vmin, vmax=vmax)
         best = int(np.argmax(values))                     # ground truth: best electrode; model: its recommendation
         if is_gt:
@@ -688,13 +703,38 @@ def render_task(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> li
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_frame_on(False)
-    fig.colorbar(im, ax=list(axes[0]), shrink=float(cfg["colorbar_shrink"]), label=S.axis_label("y_gt_z"))
-    _panel_letters(cfg, axes[0], x=float(cfg["letter_x"]), y=float(cfg["letter_y"]))
+    container.colorbar(im, ax=list(axes), shrink=float(cfg["colorbar_shrink"]), label=S.axis_label("y_gt_z"))
+
+
+def task_map_legend_handles(cfg: dict[str, Any]) -> list[Line2D]:
+    """Legend proxies of the two map markers (best electrode, recommendation), labelled by ``cfg['legend']``."""
     marks = dict(cfg["legend"])
-    handles = [Line2D([], [], ls="", marker="o", markerfacecolor="none", markeredgecolor=S.NEUTRAL_GREY,
-                      markersize=np.sqrt(S.MARKER_SIZE * 12), label=marks["best"]),
-               Line2D([], [], ls="", marker="x", color=S.NEUTRAL_GREY, markersize=np.sqrt(S.MARKER_SIZE * 12),
-                      label=marks["recommended"])]
+    return [Line2D([], [], ls="", marker="o", markerfacecolor="none", markeredgecolor=S.NEUTRAL_GREY,
+                   markersize=np.sqrt(S.MARKER_SIZE * 12), label=marks["best"]),
+            Line2D([], [], ls="", marker="x", color=S.NEUTRAL_GREY, markersize=np.sqrt(S.MARKER_SIZE * 12),
+                   label=marks["recommended"])]
+
+
+def render_task(cfg: dict[str, Any], out_dir: str, formats: Sequence[str]) -> list[str]:
+    """*BO on one NHP channel*: the ground-truth response map and each model's posterior mean after ``t`` BO queries.
+
+    The maps are drawn by :func:`draw_task_maps` (the queries are not drawn, user 2026-11-11, but stay in the cache).
+    The BO is run once by :func:`compute_task_maps` and cached; delete the cache to re-run it.
+
+    Args:
+        cfg: The ``task`` block of the workshop config.
+        out_dir: Destination directory.
+        formats: Figure formats.
+
+    Returns:
+        Written paths.
+    """
+    ex = load_task_maps(cfg)
+    fig, axes = S.figure(cfg["width"], nrows=1, ncols=1 + len(cfg["models"]), squeeze=False,
+                         panel_aspect=float(cfg["panel_aspect"]), layout=S.LAYOUT_ENGINE)
+    draw_task_maps(fig, axes[0], ex, cfg)
+    _panel_letters(cfg, axes[0], x=float(cfg["letter_x"]), y=float(cfg["letter_y"]))
+    handles = task_map_legend_handles(cfg)
     fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False,
                fontsize=S.FONT_SIZES["legend"], **{k: float(v) for k, v in cfg["legend_spacing"].items()})
     return S.save_figure(fig, out_dir, FIGURE_NAMES["task"], formats=formats)

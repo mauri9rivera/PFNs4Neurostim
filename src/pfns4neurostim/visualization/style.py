@@ -812,6 +812,12 @@ AXIS_LABELS: dict[str, str] = {
     "rmse_norm_all": "RMSE, all sites\n(norm. task target range)",
     "auc_rmse_norm_all": "AUC of all-site nRMSE\n(norm. task target range)",
     "r2_all": "$R^2$, all sites",
+    # Archival-paper drafts (2026-12-03): *Active reconstruction (BED)* and the stress-regime schematics.
+    "r2_all_median": "$R^2$, all sites\n(median, IQR over tasks)",
+    "n_queries_wrapped": "Queries\n(incl. $n_\\mathrm{init}$)",   # two lines: six dataset columns at double width
+    "r2_reach_share": "Tasks at $R^2 \\geq \\tau$ (%)\n(tasks x reps, first crossing)",
+    "sites_by_ground_truth": "Electrodes (sorted by ground truth)",
+    "ground_truth_tick": "Ground truth",
     "sigma_spearman_all": r"Spearman $\rho$ (SD vs |error|), all sites",
     "rmse_norm_heldout": "Held-out RMSE\n(norm. task target range)",
     "rmse_norm_unqueried": "Unqueried-pool RMSE\n(norm. task target range)",

@@ -1,0 +1,21 @@
+# *Spinal and rat-cortical exploration and reconstruction* (archival paper, Hyp A; research_design section 0). Draft.
+#
+#   python scripts/paper_figures.py --config configs/paper/spinal_and_rat_cortical_exploration_and_reconstruction.yaml
+#
+# 2 x 2: rows = Rat spinal, Rat cortical (5d_rat); columns = R^2 and exploration vs BO iterations, the four models of
+# *NHP exploration and reconstruction* (the plan does not name them; same four assumed). Spinal caveat: every spinal
+# baseline run predates the per-electrode-trials loader fix (output/README.md: sessions 0, 2, 5, 7), so its numbers are
+# the published old-loader ones until the spinal cells are recomputed.
+# Captions must name each row's acquisition: PFNs ts_marginal, GP-MLL / GP-fixed ts_joint.
+kind: bo_grid
+name: spinal_and_rat_cortical_exploration_and_reconstruction
+out_dir: output/paper-draft
+formats: [svg]
+runs: {spinal: output/benchmark/spinal/baseline, 5d_rat: output/benchmark/5d_rat/baseline}
+row_titles: {spinal: Rat spinal, 5d_rat: Rat cortical}     # the benchmark table's dataset titles (user, 2026-11-06)
+series: {tabicl: ts_marginal, tabpfn_v2_5: ts_marginal, gp_mll: ts_joint, gp_naive: ts_joint}
+fields: [r2_per_step, exploration_per_step]
+width: double
+panel_aspect: 0.62
+letter_xy: [-0.14, 1.06]
+legend_ncol: 4
