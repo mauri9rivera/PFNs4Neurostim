@@ -113,7 +113,16 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   - Curves come from `axes.sample_visible_curve`, which redraws a flat-in-range `late` or `early` mean within its
     family and case (user, 2026-12-07); `n_resampled` is a manifest column.
   - Test: same seed gives the same shards, byte for byte.
-- [ ] **Step 4: Prior-predictive check, declared then compared.**
+- [x] **Step 4: Prior-predictive check, declared then compared.** *Done 2026-12-07. Method declared in
+  `configs/generator/prior_predictive_check_mvp.yaml` and committed (`45be815`) before any real response was read;
+  run `output/recruitment_prior/prior_predictive_check/759e57389c38/`. Reported, no range changed:*
+  - *half-maximal intensity and rise width: every non-flat real task inside the central 98 % of its design-matched
+    synthetic draws (hbMEP rat 180 / 180, NINDS 43 / 43);*
+  - *SNR: 14 of 180 hbMEP rat tasks lie above the synthetic 99th percentile (residual SNR up to about 42 dB against a
+    synthetic maximum near 26 dB); NINDS all inside;*
+  - *saturated share lower than the prior's (hbMEP 25-27 % against 44 %, NINDS ADM 29 % against 53 %, APB 58 % against
+    57 %); flat share higher in the prior (10-19 %) than in the recordings (0-8 %).*
+  - Command: `python -m pfns4neurostim.analysis.recruitment_prior_check --config configs/generator/prior_predictive_check_mvp.yaml --data-root <data>`
   - Figure `visualization/recruitment_prior.py::prior_predictive_check`: synthetic curves against the normalised
     hbMEP rat and NINDS curves, plus histograms of the knob-level statistics (recruitment moment, rise width,
     signal-to-noise ratio, saturation share) on both.
