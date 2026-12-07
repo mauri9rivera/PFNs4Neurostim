@@ -6,9 +6,11 @@
     python -m pfns4neurostim drift_diagnostics --config configs/experiment/drift_diagnostics_spinal.yaml --replot
 
 Writes ``<output_root>/spinal/<tag>/``: ``config.yaml`` (resolved, with the loader cohort), ``tables/`` (the ordered
-trial table and the ``per_sweep``, ``map_similarity`` and ``similarity_by_lag`` tables) and ``figures/``: the three
-summary views once per animal, named ``<view>_<animal>`` (e.g. ``response_drift_rat3.svg``), and in
-``per_channel_drift/`` one figure per EMG channel (``<implant>__<muscle>.svg``; user, 2026-11-27). ``--replot``
+trial table and the ``per_sweep``, ``map_similarity`` and ``similarity_by_lag`` tables) and
+``figures/stimulation_sweep/`` (views aggregated per sweep or 64-stimulation block) and ``figures/time_sweep/`` (the
+same views on the stimulation index: running gain and temporal variogram, recording track, hit raster; user,
+2026-12-01): in each, the summary views once per animal, named ``<view>_<animal>`` (e.g. ``response_drift_rat3.svg``),
+and in ``per_channel_drift/`` one figure per EMG channel (``<implant>__<muscle>.svg``; user, 2026-11-27). ``--replot``
 rebuilds the figures from ``tables/`` alone. Nothing here is a test: there is no criterion, null or
 decision (log 2026-11-25, "pure diagnosis").
 """
@@ -30,18 +32,25 @@ from ..seeding import set_seed
 from ..visualization import drift as viz
 from ..visualization import style
 
-__all__ = ["CHANNEL_DIR", "DriftDiagnosticsConfig", "channel_file", "load_drift_diagnostics_config", "main", "run",
-           "replot"]
+__all__ = ["CHANNEL_DIR", "DriftDiagnosticsConfig", "channel_file", "load_drift_diagnostics_config", "main", "run", "VIEW_DIR",
+           "TIME_VIEW_DIR", "replot"]
 
 _KEYS: dict[str, set[str]] = {
     "": {"experiment", "implants", "block_implants", "response", "data_root", "output_root", "tag", "seed", "analysis",
          "figures"},
-    "analysis": {"n_extreme", "min_common"},
-    "figures": {"formats", "sweep_means_rows"},
+    "analysis": {"n_extreme", "min_common", "track_width", "track_min_hits", "variogram_edges"},
+    "figures": {"formats", "sweep_means_rows", "variogram_min_electrodes"},
 }
 _DATASET: str = "spinal"
-_TABLES: tuple[str, ...] = ("per_sweep", "map_similarity", "similarity_by_lag")
-#: Sub-folder of ``figures/`` holding one figure per EMG channel.
+#: Tables of a run and their file names (the two per-stimulation tables are compressed).
+_TABLES: dict[str, str] = {"per_sweep": "per_sweep.csv", "map_similarity": "map_similarity.csv",
+                           "similarity_by_lag": "similarity_by_lag.csv", "per_trial": "per_trial.csv.gz",
+                           "time_track": "time_track.csv.gz", "variogram": "variogram.csv"}
+#: Sub-folders of ``figures/`` (user, 2026-12-01; the forecast illustrations' names): the views aggregated per sweep /
+#: 64-stimulation block, and the views on the stimulation index.
+VIEW_DIR: str = style.DRIFT_ILLUSTRATION_X_AXES["window"]
+TIME_VIEW_DIR: str = style.DRIFT_ILLUSTRATION_X_AXES["stimulation"]
+#: Sub-folder of ``figures/<VIEW_DIR>/`` and ``figures/<TIME_VIEW_DIR>/`` holding one figure per EMG channel.
 CHANNEL_DIR: str = "per_channel_drift"
 
 
@@ -58,6 +67,14 @@ class DriftDiagnosticsConfig:
     @property
     def formats(self) -> tuple[str, ...]:
         return tuple(self.raw["figures"]["formats"])
+
+    @property
+    def track_width(self) -> int:
+        return int(self.raw["analysis"]["track_width"])
+
+    @property
+    def variogram_min_electrodes(self) -> int:
+        return int(self.raw["figures"]["variogram_min_electrodes"])
 
     @property
     def sweep_means_rows(self) -> dict[str, list[list[str]]]:
@@ -146,21 +163,25 @@ def run(cfg: DriftDiagnosticsConfig) -> str:
     trials = load_trials(cfg)
     a = cfg.raw["analysis"]
     sim = dd.map_similarity_table(trials, int(a["min_common"]))
+    per_trial = dd.per_trial_table(trials, int(a["n_extreme"]))
     tables = {
         "per_sweep": dd.per_sweep_table(trials, int(a["n_extreme"])),
         "map_similarity": sim,
         "similarity_by_lag": dd.similarity_by_lag(sim),
+        "per_trial": per_trial,
+        "time_track": dd.time_track_table(per_trial, int(a["track_width"]), int(a["track_min_hits"])),
+        "variogram": dd.variogram_table(trials, [float(e) for e in a["variogram_edges"]]),
     }
     tdir = os.path.join(cfg.run_dir, "tables")
     os.makedirs(tdir, exist_ok=True)
     trials.to_csv(os.path.join(tdir, "trials.csv.gz"), index=False)
     for name, df in tables.items():
-        df.to_csv(os.path.join(tdir, f"{name}.csv"), index=False)
+        df.to_csv(os.path.join(tdir, _TABLES[name]), index=False)
     resolved = copy.deepcopy(cfg.raw)
     resolved["resolved"] = {"data_cohort": spinal_ordered.COHORT}
     with open(os.path.join(cfg.run_dir, "config.yaml"), "w", encoding="utf-8") as handle:
         yaml.safe_dump(resolved, handle, sort_keys=False, allow_unicode=True)
-    replot(cfg.run_dir, cfg.formats, cfg.sweep_means_rows)
+    replot(cfg.run_dir, cfg.formats, cfg.track_width, cfg.variogram_min_electrodes, cfg.sweep_means_rows)
     return cfg.run_dir
 
 
@@ -172,15 +193,20 @@ def channel_file(implant: str, muscle: str) -> str:
 def replot(
     run_dir: str,
     formats: Sequence[str],
+    track_width: int,
+    variogram_min_electrodes: int,
     sweep_means_rows: Mapping[str, Sequence[Sequence[str]]] | None = None,
 ) -> list[str]:
-    """Rebuild every figure from a run's ``tables/``.
+    """Rebuild every figure from a run's ``tables/``: per-sweep views in ``figures/<VIEW_DIR>/``, stimulation-index
+    views in ``figures/<TIME_VIEW_DIR>/``.
 
     Args:
         run_dir: Run directory.
         formats: Figure formats (SVG only unless the user asks for another).
-        sweep_means_rows: Row layout of the sweep-mean heatmap per animal (implants per row); an animal not listed
-            gets one row.
+        track_width: The run's ``analysis.track_width`` (stimulation-index titles).
+        variogram_min_electrodes: Fewest electrodes behind a drawn variogram bin (``figures.variogram_min_electrodes``).
+        sweep_means_rows: Row layout of the sweep-mean heatmap and of the hit raster per animal (implants per row); an
+            animal not listed gets one row.
 
     Returns:
         Written figure paths.
@@ -191,10 +217,11 @@ def replot(
     tdir = os.path.join(run_dir, "tables")
     if not os.path.isdir(tdir):
         raise FileNotFoundError(f"--replot: no tables under {tdir}. Run without --replot first.")
-    t = {name: pd.read_csv(os.path.join(tdir, f"{name}.csv")) for name in _TABLES}
+    t = {name: pd.read_csv(os.path.join(tdir, f)) for name, f in _TABLES.items()}
     layouts = dict(sweep_means_rows or {})
     written: list[str] = []
-    fdir = os.path.join(run_dir, "figures")
+    fdir = os.path.join(run_dir, "figures", VIEW_DIR)
+    tfdir = os.path.join(run_dir, "figures", TIME_VIEW_DIR)
     fmts = tuple(formats)
     per_rat = t["per_sweep"]["implant"].map(viz.rat_of)
     for rat in dict.fromkeys(per_rat):
@@ -206,12 +233,24 @@ def replot(
             "recording_track": lambda: viz.plot_recording_track(sub["per_sweep"]),
             "sweep_means": lambda: viz.plot_sweep_means(sub["per_sweep"], layouts.get(rat)),
         }
+        time_figs = {
+            "response_drift": lambda: viz.plot_response_drift_time(sub["time_track"], sub["variogram"], track_width,
+                                                           variogram_min_electrodes),
+            "recording_track": lambda: viz.plot_recording_track_time(sub["time_track"], track_width),
+            "hit_raster": lambda: viz.plot_hit_raster(sub["per_trial"], layouts.get(rat)),
+        }
         for name, make in figs.items():
             written.extend(style.save_figure(make(), fdir, f"{name}_{rat}", formats=fmts))
+        for name, make in time_figs.items():
+            written.extend(style.save_figure(make(), tfdir, f"{name}_{rat}", formats=fmts))
     cdir = os.path.join(fdir, CHANNEL_DIR)
     for implant, muscle in t["per_sweep"][["implant", "muscle"]].drop_duplicates().itertuples(index=False):
         fig = viz.plot_channel_drift(t["per_sweep"], t["map_similarity"], implant, muscle)
         written.extend(style.save_figure(fig, cdir, channel_file(implant, muscle), formats=fmts))
+        fig = viz.plot_channel_drift_time(t["per_trial"], t["time_track"], t["variogram"], implant, muscle, track_width,
+                                          variogram_min_electrodes)
+        written.extend(style.save_figure(fig, os.path.join(tfdir, CHANNEL_DIR), channel_file(implant, muscle),
+                                         formats=fmts))
     return written
 
 
@@ -231,7 +270,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(list(argv) if argv is not None else None)
     cfg = load_drift_diagnostics_config(args.config, args.set)
     if args.replot:
-        for path in replot(cfg.run_dir, cfg.formats, cfg.sweep_means_rows):
+        for path in replot(cfg.run_dir, cfg.formats, cfg.track_width, cfg.variogram_min_electrodes,
+                           cfg.sweep_means_rows):
             print(path)
         return 0
     print(run(cfg))

@@ -20,14 +20,25 @@ explicit ``*_defined = False`` flag, never dropped silently.
 
 All tables are tidy: one row per (implant, muscle, sweep), per (implant, muscle, sweep pair) or per (implant, muscle,
 lag).
+
+**Stimulation-index views** (user, 2026-12-01; the ``time_sweep`` figures). The tables above bin time into sweeps or
+64-stimulation blocks. Three more tables keep the delivery index ``j``: :func:`per_trial_table` (each trial's response
+relative to its electrode's session mean, and its recording track), :func:`time_track_table` (the per-sweep quantities
+as running statistics over a centred window of stimulations; the width is a display choice, not a time step of any
+model) and :func:`variogram_table`. A map-shape similarity needs every electrode measured at about the same time, which
+the stimulation index gives only by binning; its binning-free counterpart is the standardised temporal variogram of each
+electrode's own hits, the quantity the GP drift / forgetting time kernels model.
 """
 from __future__ import annotations
+
+from typing import Sequence
 
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
-__all__ = ["per_sweep_table", "map_similarity_table", "similarity_by_lag", "electrode_ranks"]
+__all__ = ["per_sweep_table", "map_similarity_table", "similarity_by_lag", "electrode_ranks", "per_trial_table",
+           "time_track_table", "variogram_table"]
 
 _KEYS: tuple[str, ...] = ("implant", "muscle")
 
@@ -57,7 +68,7 @@ def electrode_ranks(trials: pd.DataFrame, n_extreme: int) -> pd.DataFrame:
         n_extreme: Number of electrodes in each of the top and floor sets.
 
     Returns:
-        One row per (implant, muscle, electrode): ``mean_y``, ``top``, ``floor``.
+        One row per (implant, muscle, electrode): ``mean_y``, ``top``, ``floor``, ``electrode_rank`` (1 = strongest).
 
     Raises:
         ValueError: If a muscle has fewer than ``2 * n_extreme`` electrodes (the sets would overlap).
@@ -69,6 +80,7 @@ def electrode_ranks(trials: pd.DataFrame, n_extreme: int) -> pd.DataFrame:
         raise ValueError(f"fewer than 2 x {n_extreme} electrodes in a muscle: top and floor sets would overlap")
     el["top"] = rank <= n_extreme
     el["floor"] = rank > size - n_extreme
+    el["electrode_rank"] = rank.astype(int)
     return el
 
 
@@ -179,3 +191,152 @@ def similarity_by_lag(sim: pd.DataFrame) -> pd.DataFrame:
     """
     s = sim[(sim["sweep_b"] > sim["sweep_a"]) & sim["defined"]].assign(lag=lambda t: t["sweep_b"] - t["sweep_a"])
     return s.groupby([*_KEYS, "lag"])["rho"].agg(mean_rho="mean", n_pairs="size").reset_index()
+
+
+def per_trial_table(trials: pd.DataFrame, n_extreme: int) -> pd.DataFrame:
+    """Per (implant, muscle, stimulation j): the response relative to its electrode, and the recording track.
+
+    Columns: ``j``, ``electrode``, ``ratio`` = y / (the electrode's session-mean y) (NaN with ``ratio_defined = False``
+    if that mean is not positive), ``log2_ratio`` (NaN where the ratio is not positive; display only, never averaged),
+    ``electrode_rank`` (1 = strongest session mean) and ``top`` / ``floor`` (the electrode is in the strongest / weakest
+    ``n_extreme``, :func:`electrode_ranks`),
+    ``baseline_sd``, ``baseline_sd_session`` (the channel's median) and ``baseline_slope_rel`` (slope times the
+    pre-onset window, in session-median SDs, as in :func:`per_sweep_table`).
+
+    Args:
+        trials: Ordered trial table with ``implant`` and ``window_ms`` columns.
+        n_extreme: Size of the top and floor electrode sets.
+
+    Returns:
+        One row per trial, sorted by implant, muscle and ``j``.
+
+    Raises:
+        ValueError: If a required column is missing or a channel repeats a stimulation index.
+    """
+    need = {"implant", "muscle", "j", "electrode", "y", "baseline_sd", "baseline_slope", "window_ms"}
+    if not need <= set(trials.columns):
+        raise ValueError(f"trial table lacks columns {sorted(need - set(trials.columns))}")
+    if trials.duplicated([*_KEYS, "j"]).any():
+        raise ValueError("a channel has two trials at one stimulation index j")
+    ranks = electrode_ranks(trials, n_extreme).set_index([*_KEYS, "electrode"])
+    d = trials[[*_KEYS, "j", "electrode", "y", "baseline_sd", "baseline_slope", "window_ms"]].join(
+        ranks, on=[*_KEYS, "electrode"])
+    ok = (d["mean_y"] > 0).to_numpy()                                           # [N]
+    ratio = np.full(len(d), np.nan)
+    ratio[ok] = d["y"].to_numpy(dtype=float)[ok] / d["mean_y"].to_numpy(dtype=float)[ok]
+    positive = np.isfinite(ratio) & (ratio > 0)
+    log2_ratio = np.full(len(d), np.nan)
+    log2_ratio[positive] = np.log2(ratio[positive])
+    sd_session = d.groupby(list(_KEYS))["baseline_sd"].transform("median")
+    out = d[[*_KEYS, "j", "electrode", "electrode_rank", "top", "floor", "baseline_sd"]].assign(
+        ratio=ratio, ratio_defined=ok, log2_ratio=log2_ratio, baseline_sd_session=sd_session,
+        baseline_slope_rel=d["baseline_slope"] * d["window_ms"] / sd_session)
+    return out.sort_values([*_KEYS, "j"], ignore_index=True)
+
+
+def time_track_table(per_trial: pd.DataFrame, width: int, min_hits: int) -> pd.DataFrame:
+    """Per (implant, muscle, j): the per-sweep quantities as running statistics over ``width`` stimulations around j.
+
+    * ``gain_rel`` / ``floor_rel`` -- log2 of the mean ratio of the top / floor electrodes' hits in the window (the
+      per-sweep definition without the sweep); NaN with ``*_defined = False`` if the mean is not positive or fewer than
+      ``min_hits`` such hits fall in the window.
+    * ``response_rel`` -- log2 of the mean ratio over every hit in the window (each hit relative to its own electrode,
+      so which electrodes a window happens to hold does not enter).
+    * ``baseline_sd_rel`` -- log2(running median pre-onset SD / session median); ``baseline_slope_rel`` -- the running
+      median of the trial slopes.
+
+    The window is centred (``width // 2`` stimulations on each side) and shrinks at the session's ends.
+
+    Args:
+        per_trial: :func:`per_trial_table`.
+        width: Window width in stimulations (a display choice; config ``analysis.track_width``).
+        min_hits: Fewest top / floor hits for a defined gain / floor value (config ``analysis.track_min_hits``).
+
+    Returns:
+        One row per stimulation of each channel, with ``n_top`` / ``n_floor`` (hits behind the value).
+
+    Raises:
+        ValueError: If ``width`` < 1 or ``min_hits`` < 1.
+    """
+    if width < 1 or min_hits < 1:
+        raise ValueError(f"width and min_hits must be >= 1, got {width}, {min_hits}")
+    roll = {"window": 2 * (width // 2) + 1, "center": True, "min_periods": 1}
+    rows: list[pd.DataFrame] = []
+    for (implant, muscle), d in per_trial.groupby(list(_KEYS), sort=True):
+        d = d.set_index("j").sort_index()
+        full = pd.RangeIndex(int(d.index.min()), int(d.index.max()) + 1)
+        d = d.reindex(full)                                                     # one row per stimulation, [J]
+        out = pd.DataFrame({"implant": implant, "muscle": muscle, "j": full.to_numpy()})
+        for name, col in (("top", "gain_rel"), ("floor", "floor_rel"), ("all", "response_rel")):
+            mask = d["ratio"].notna() if name == "all" else d[name].fillna(False).astype(bool)
+            sel = d["ratio"].where(mask)                                        # [J]
+            mean = sel.rolling(**roll).mean().to_numpy()
+            n = sel.notna().astype(float).rolling(**roll).sum().to_numpy()
+            out[col], out[f"{col}_defined"] = _log2_ratio(np.where(n >= min_hits, mean, np.nan), 1.0)
+            out[f"n_{name}"] = n.astype(int)
+        sd = d["baseline_sd"].rolling(**roll).median().to_numpy()
+        out["baseline_sd_rel"], out["baseline_sd_rel_defined"] = _log2_ratio(
+            sd, float(d["baseline_sd_session"].dropna().iloc[0]))
+        out["baseline_slope_rel"] = d["baseline_slope_rel"].rolling(**roll).median().to_numpy()
+        rows.append(out)
+    return pd.concat(rows, ignore_index=True)
+
+
+def variogram_table(trials: pd.DataFrame, edges: Sequence[float]) -> pd.DataFrame:
+    """Standardised temporal variogram of each electrode's own hits, binned by the lag between hits, per channel.
+
+    For every pair of hits of one electrode at stimulations ``j_a < j_b``, the semivariance ``(y_a - y_b)^2 / 2`` is
+    divided by the electrode's response variance over its hits (``ddof = 1``), so that the mean over ALL of an
+    electrode's pairs is exactly 1. Within a lag bin, the value is the mean over electrodes of each electrode's mean
+    over its pairs in the bin (electrodes weighted equally). Below 1 at short lags: hits close in time are more alike
+    than two random hits of the electrode (slow change); flat at 1: no temporal structure. Descriptive: no null band.
+
+    Args:
+        trials: Ordered trial table with an ``implant`` column.
+        edges: Strictly increasing lag-bin edges in stimulations, bins ``[edges[i], edges[i + 1])``; the last edge must
+            exceed the longest lag of every session.
+
+    Returns:
+        One row per (implant, muscle, bin) with at least one pair: ``lag_lo``, ``lag_hi``, ``lag_mean`` (mean lag of
+        the bin's pairs), ``gamma``, ``n_electrodes``, ``n_pairs``, and ``n_excluded`` (electrodes with fewer than two
+        hits or zero variance, left out).
+
+    Raises:
+        ValueError: If ``edges`` is not strictly increasing from >= 1, or a lag reaches the last edge.
+    """
+    e = np.asarray(edges, dtype=float)
+    if e.ndim != 1 or e.size < 2 or e[0] < 1 or np.any(np.diff(e) <= 0):
+        raise ValueError(f"variogram edges must be strictly increasing from >= 1, got {list(edges)}")
+    n_bins = e.size - 1
+    rows: list[dict[str, object]] = []
+    for (implant, muscle), d in trials.groupby(list(_KEYS), sort=True):
+        g_sum = np.zeros(n_bins)                         # sum over electrodes of their per-bin mean gamma, [B]
+        n_el = np.zeros(n_bins, dtype=int)
+        n_pairs = np.zeros(n_bins, dtype=int)
+        lag_sum = np.zeros(n_bins)
+        excluded = 0
+        for _, de in d.groupby("electrode", sort=True):
+            j = de["j"].to_numpy(dtype=float)                                   # [H] hits
+            y = de["y"].to_numpy(dtype=float)
+            var = float(np.var(y, ddof=1)) if y.size >= 2 else 0.0
+            if not var > 0:
+                excluded += 1
+                continue
+            a, b = np.triu_indices(y.size, k=1)                                # [P] pairs
+            lag = np.abs(j[b] - j[a])
+            if lag.max() >= e[-1]:
+                raise ValueError(f"{implant} | {muscle}: a lag of {lag.max():.0f} reaches the last edge {e[-1]:.0f}")
+            gamma = 0.5 * (y[a] - y[b]) ** 2 / var                              # [P]
+            k = np.searchsorted(e, lag, side="right") - 1                       # [P] bin; -1 below the first edge
+            keep = k >= 0
+            cnt = np.bincount(k[keep], minlength=n_bins)                        # [B]
+            has = cnt > 0
+            g_sum[has] += np.bincount(k[keep], weights=gamma[keep], minlength=n_bins)[has] / cnt[has]
+            n_el += has
+            n_pairs += cnt
+            lag_sum += np.bincount(k[keep], weights=lag[keep], minlength=n_bins)
+        for i in np.flatnonzero(n_el > 0):
+            rows.append({"implant": implant, "muscle": muscle, "lag_lo": float(e[i]), "lag_hi": float(e[i + 1]),
+                         "lag_mean": lag_sum[i] / n_pairs[i], "gamma": g_sum[i] / n_el[i],
+                         "n_electrodes": int(n_el[i]), "n_pairs": int(n_pairs[i]), "n_excluded": excluded})
+    return pd.DataFrame(rows)

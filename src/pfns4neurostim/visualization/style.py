@@ -760,6 +760,13 @@ AXIS_LABELS: dict[str, str] = {
     "sweep_mean_rel_short": "Sweep mean\n(log$_2$ vs session)",
     "emg_response_unit_short": "EMG response\n(0-1 per channel)",
     "emg_channel": "EMG channel",
+    # Drift diagnostics on the stimulation index (user, 2026-12-01; the time_sweep views).
+    "hit_ratio": "log$_2$(response / the electrode's\nsession mean)",
+    "electrode_rank": "Electrode\n(1 = strongest session mean)",
+    "hit_lag": "Lag between two hits of one electrode\n(stimulations, log scale)",
+    "variogram": "Semivariance /\nelectrode variance",
+    "forecast_stimulation": "First forecast stimulation, T + 1\n(delivery order)",
+    "forecast_stimulation_pooled": "First forecast stimulation, T + 1\n(while >= {pct:.0f} % of channels reach it)",
     # Drift forecasts (Hyp E): raw evoked peak, the data file states no unit.
     "emg_response": "EMG response (file units)",
     "emg_response_unit": "EMG response (0-1, channel min-max)",
@@ -1531,6 +1538,37 @@ DRIFT_HEATMAP_CLIP: float = 1.5
 DRIFT_OFFSCALE_MARKERS: tuple[str, str] = ("v", "^")
 #: Panel height / width of each heatmap row of the sweep-mean figure (taller than a line panel, user 2026-11-25).
 DRIFT_HEATMAP_ROW_ASPECT: float = 1.0
+#: Drift diagnostics on the stimulation index (user, 2026-12-01): the ``time_sweep`` views, one title per figure file.
+#: ``{w}`` is the running window (config ``analysis.track_width``).
+DRIFT_TIME_VIEW_TITLES: dict[str, str] = {
+    "response": ("Response drift on the stimulation index: gain (running mean over {w} stimulations) and each "
+                 "electrode's temporal variogram"),
+    "recording": "Recording track on the stimulation index (running mean / median over {w} stimulations)",
+    "raster": "Every stimulation's response relative to its electrode's session mean, per EMG channel",
+    "channel": "{implant} - {muscle}: gain (running mean over {w} stimulations), every hit, temporal variogram",
+}
+DRIFT_VARIOGRAM_REFERENCE_LABEL: str = "No temporal structure (= 1)"
+DRIFT_VARIOGRAM_REFERENCE: float = 1.0
+DRIFT_VARIOGRAM_HIDDEN_NOTE: str = "{n} bins with < {m} electrodes not drawn"
+#: Most major ticks on a stimulation-index axis (rat3 C6 runs to 2,560).
+DRIFT_TIME_X_NBINS: int = 5
+#: Major ticks of the variogram's log lag axis within each decade (1, 3, 10, 30, ...), printed as plain numbers.
+DRIFT_LAG_TICK_SUBS: tuple[float, ...] = (1.0, 3.0)
+#: Panel height / width of the line rows of the time_sweep figures (sessions are 700-2,600 stimulations long).
+DRIFT_TIME_LINE_ASPECT: float = 0.5
+#: Per-channel time_sweep figure: width token, row heights relative to the width (gain line, then the electrode raster
+#: beside the variogram) and the width split of row 2 (raster with its colorbar, variogram).
+DRIFT_TIME_CHANNEL_FIG_WIDTH: str = "double"
+DRIFT_TIME_CHANNEL_ROW_ASPECTS: tuple[float, float] = (0.22, 0.42)
+DRIFT_TIME_CHANNEL_SPLIT: tuple[float, float] = (2.4, 1.2)
+DRIFT_RASTER_COLORBAR_PAD: float = 0.01
+DRIFT_RASTER_COLORBAR_FRACTION: float = 0.05
+#: Marker area (pt^2) of one hit in the per-channel electrode raster.
+DRIFT_RASTER_MARKER_AREA: float = 3.0
+#: Background of the raster panels, so that a hit at its electrode's mean (white) differs from no hit.
+DRIFT_RASTER_BACKGROUND: str = "#DADADA"
+#: Title of the pooled cumulative-regret panel when the x axis is the stimulation index (origins share one grid).
+DRIFT_POOLED_TITLE_STIMULATION: str = "All {n} channels (aligned on the stimulation index)"
 
 # --- Drift-forecast figures (Hyp E, ``visualization/drift_forecast.py``) -------------------------------------------
 #: Row order of every per-model drift figure: TabPFN family, GP family, then the non-learning reference.
@@ -1563,6 +1601,8 @@ DRIFT_MAP_RING_SIZE: float = 40.0
 #: height (inches) of its footer (legend and caption).
 DRIFT_ILLUSTRATION_WIDTH: str = "full"
 DRIFT_ILLUSTRATION_FOOTER_HEIGHT: float = 1.3
+#: Footer height (in) of an illustration without caption (the stimulation-index view, user 2026-12-02): legend only.
+DRIFT_ILLUSTRATION_LEGEND_FOOTER_HEIGHT: float = 0.6
 #: Fraction of a model row spanned by a model's mean bar in the score strip, and the alpha of its channel dots.
 DRIFT_STRIP_BAR_HALF_HEIGHT: float = 0.38
 DRIFT_STRIP_DOT_ALPHA: float = 0.8
@@ -1625,6 +1665,8 @@ DRIFT_ILLUSTRATION_TEXT: dict[str, str] = {
     "map_measured": "measured, window {window}\n({n} electrodes)",
     "map_gt": "hit-mean ground truth\nstimulations {lo}-{hi}",
     "map_seen": "mean of the data seen\nwindows 0-{k}",
+    "map_seen_stimulation": "mean of the data seen\nstimulations 0-{t}",
+    "row_label_stimulation": "forecast at stimulation {t1}\nfrom stimulations 0-{t}",
     "map_model": "{model}\nregret {regret:.2f}, log score {log_score:.2f}",
     "row_label": "forecast from windows 0-{k}\nfor window {window}",
     "no_forecast": "no forecast",

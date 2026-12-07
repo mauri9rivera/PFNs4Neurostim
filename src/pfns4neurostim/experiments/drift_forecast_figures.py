@@ -11,8 +11,8 @@ the tables do not hold: the responses of the windows before the first origin, th
 window ground truth. Two consistency checks fail fast: the loaded responses must equal the run's ``y`` on every target,
 and the relative regret recomputed from the loaded ground truth and each model's pick must equal ``origins.csv``.
 
-Writes ``<run_dir>/figures/``: ``forecast_scores``, ``forecast_ranks``, ``crps_over_session``, ``pit_histograms``,
-``cumulative_regret``
+Writes ``<run_dir>/figures/``: ``forecast_scores``, ``forecast_ranks``, ``pit_histograms``; ``crps_over_session`` and
+``cumulative_regret`` once per x axis, in ``time_sweep/`` (stimulation index) and ``stimulation_sweep/`` (window count)
 and, in ``forecast_illustration/``, one figure per EMG channel in each of ``time_sweep/`` (top row on the stimulation
 index) and ``stimulation_sweep/`` (one point per window), plus ``candidates.csv`` (the sortable gallery index); a
 context-sampling run writes ``context_sensitivity`` (every channel pooled) and, with several animals,
@@ -36,7 +36,7 @@ from ..visualization import style
 from ..visualization.drift import rat_of
 from ..visualization.drift_tracking import plot_forecast_ranks
 from ..seeding import seed_for
-from .drift_forecast import CONTEXT_SEED_NAME, scale_xy, sobol_context_mask, window_ground_truth
+from .drift_forecast import CONTEXT_SEED_NAME, GZ_TABLES, scale_xy, sobol_context_mask, window_ground_truth
 
 __all__ = [
     "TABLE_NAMES",
@@ -51,6 +51,9 @@ __all__ = [
 ]
 
 TABLE_NAMES: tuple[str, ...] = ("obs", "origins", "channel_scores", "channel_contrasts", "contrasts", "pit_hist")
+#: Read when present: ``grid`` (each cell's mean over the whole grid at T + 1, written since 2026-12-02) feeds the
+#: stimulation-index illustration maps; a context-sampling run never draws them.
+OPTIONAL_TABLES: tuple[str, ...] = ("grid",)
 #: Sub-folder of ``figures/`` holding the per-channel illustrations and the candidates table.
 ILLUSTRATION_DIR: str = "forecast_illustration"
 CANDIDATES_FILE: str = "candidates.csv"
@@ -70,7 +73,8 @@ def load_run(run_dir: str) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
         run_dir: ``<output_root>/spinal/<tag>``.
 
     Returns:
-        ``(config, tables)``; ``tables`` has the keys of :data:`TABLE_NAMES`.
+        ``(config, tables)``; ``tables`` has the keys of :data:`TABLE_NAMES`, plus those of :data:`OPTIONAL_TABLES`
+        the run wrote.
 
     Raises:
         FileNotFoundError: If the run has no ``config.yaml`` or ``tables/``.
@@ -80,7 +84,12 @@ def load_run(run_dir: str) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
         raise FileNotFoundError(f"--replot: {run_dir} has no config.yaml / tables/. Run without --replot first.")
     with open(cfg_path, "r", encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle)
-    tables = {n: pd.read_csv(os.path.join(tdir, f"{n}.csv.gz" if n == "obs" else f"{n}.csv")) for n in TABLE_NAMES}
+
+    def path(name: str) -> str:
+        return os.path.join(tdir, f"{name}.csv.gz" if name in GZ_TABLES else f"{name}.csv")
+
+    tables = {n: pd.read_csv(path(n)) for n in TABLE_NAMES}
+    tables.update({n: pd.read_csv(path(n)) for n in OPTIONAL_TABLES if os.path.isfile(path(n))})
     return cfg, tables
 
 
@@ -183,6 +192,45 @@ def _by_window(tr: pd.DataFrame, windows: np.ndarray, n_electrodes: int) -> tupl
     return sums, counts
 
 
+def _grid_means(
+    grid: pd.DataFrame,
+    implant: str,
+    muscle: str,
+    ks: np.ndarray,
+    n_electrodes: int,
+    picks: Mapping[str, np.ndarray],
+) -> dict[str, np.ndarray]:
+    """Per model, the predicted mean at every electrode at ``T + 1`` of each origin, shape [K, E].
+
+    Args:
+        grid: The run's ``grid`` table.
+        implant: Implant id.
+        muscle: Muscle name.
+        ks: The channel's origins, ascending, shape [K].
+        n_electrodes: Electrodes of the array.
+        picks: Per model, the pick recorded in ``origins`` at each origin, shape [K].
+
+    Returns:
+        ``{model: [K, E]}`` for every model of ``picks``.
+
+    Raises:
+        RuntimeError: If a (model, origin, electrode) is missing or repeated, or an argmax differs from the pick.
+    """
+    g = grid[(grid["implant"] == implant) & (grid["muscle"] == muscle)]
+    out = {}
+    for model, pick in picks.items():
+        gm = g[g["model"] == model]
+        if gm.duplicated(["origin", "electrode"]).any():
+            raise RuntimeError(f"{implant}/{muscle} {model}: repeated (origin, electrode) rows in the grid table")
+        arr = gm.pivot(index="origin", columns="electrode", values="grid_mean").reindex(index=ks, columns=np.arange(n_electrodes)).to_numpy(float)   # [K, E]
+        if not np.isfinite(arr).all():
+            raise RuntimeError(f"{implant}/{muscle} {model}: the grid table misses an origin or electrode")
+        if not np.array_equal(np.argmax(arr, axis=1), pick):
+            raise RuntimeError(f"{implant}/{muscle} {model}: the grid table's argmax differs from the recorded picks")
+        out[model] = arr
+    return out
+
+
 def build_channel_forecasts(
     trials: pd.DataFrame,
     xy: Mapping[str, np.ndarray],
@@ -196,7 +244,8 @@ def build_channel_forecasts(
     Args:
         trials: Loaded trials of the run's implants.
         xy: Integer grid positions per implant, shape [E, 2].
-        tables: The run's tables (``obs`` and ``origins`` are used).
+        tables: The run's tables (``obs`` and ``origins`` are used, and ``grid`` when present: each channel's
+            ``grid_mean``, checked against the recorded picks).
         gt_half_width: The run's ``gt_window_stimulations``; the ground truth at window ``s`` is
             :func:`~pfns4neurostim.experiments.drift_forecast.window_ground_truth` centred on its first stimulation
             ``s * window`` (``T + 1`` of origin ``s - 1``).
@@ -208,8 +257,10 @@ def build_channel_forecasts(
 
     Raises:
         ValueError: If ``obs`` has no ``q_lo`` / ``q_hi`` columns (a run that predates the stored interval bounds).
+        RuntimeError: If a ``grid`` table does not cover every (model, origin, electrode) of a channel, or its argmax
+            is not the pick recorded in ``origins``.
     """
-    obs, origins = tables["obs"], tables["origins"]
+    obs, origins, grid = tables["obs"], tables["origins"], tables.get("grid")
     missing = sorted({"q_lo", "q_hi"} - set(obs.columns))
     if missing:
         raise ValueError(f"obs.csv.gz lacks {missing}: the run predates the stored predictive-interval bounds "
@@ -241,11 +292,12 @@ def build_channel_forecasts(
             pick[model] = po["pick"].to_numpy(int)
             regret[model] = po["regret_rel"].to_numpy(float)
             log_score[model] = om.groupby("origin")["log_score"].mean().reindex(ks).to_numpy(float)
+        grid_mean = None if grid is None else _grid_means(grid, implant, muscle, ks, n_e, pick)
         out.append(viz.ChannelForecast(implant, muscle, pos_xy, windows, measured, gt, ks, mean, lo, hi, pick,
                                        regret, log_score, seen, gt_half_width, coverage, window,
                                        hits=tr[["j", "electrode", "y"]].reset_index(drop=True),
                                        targets=o[["model", "origin", "j", "electrode", "mean", "q_lo", "q_hi"]]
-                                       .reset_index(drop=True)))
+                                       .reset_index(drop=True), grid_mean=grid_mean))
     return out
 
 
@@ -303,6 +355,7 @@ def _sensitivity_figures(
     nominal_coverage: float,
     fdir: str,
     formats: tuple[str, ...],
+    name: str = SENSITIVITY_FIGURE,
 ) -> list[str]:
     """Context-size sensitivity figures: every channel pooled, then one per animal when the run has several.
 
@@ -313,20 +366,52 @@ def _sensitivity_figures(
         nominal_coverage: Nominal central PIT coverage.
         fdir: ``figures/`` of the run.
         formats: Figure formats.
+        name: Basename of the pooled figure; the per-animal figures append ``_<animal>``.
 
     Returns:
-        Written paths: ``context_sensitivity`` (pooled) and ``context_sensitivity_<animal>`` per animal.
+        Written paths: ``<name>`` (pooled) and ``<name>_<animal>`` per animal.
     """
     written = style.save_figure(viz.plot_context_sensitivity(channel_scores, ranges, kept,
                                                              nominal_coverage=nominal_coverage),
-                                fdir, SENSITIVITY_FIGURE, formats=formats)
+                                fdir, name, formats=formats)
     animals = channel_scores["implant"].map(rat_of)
     if animals.nunique() > 1:
         for animal in dict.fromkeys(animals):
             fig = viz.plot_context_sensitivity(channel_scores[animals == animal], ranges, kept,
                                                nominal_coverage=nominal_coverage)
-            written += style.save_figure(fig, fdir, f"{SENSITIVITY_FIGURE}_{animal}", formats=formats)
+            written += style.save_figure(fig, fdir, f"{name}_{animal}", formats=formats)
     return written
+
+
+def build_context_sensitivity(run_dir: str, out_dir: str, name: str, formats: Sequence[str] = ("svg",),
+                              *, data_root: str | None = None) -> list[str]:
+    """The context-size sensitivity figures of a context-sampling run, written under another name and folder.
+
+    Same tables, same masks and same drawing as the run's own ``--replot`` (:func:`replot`); used by the archival
+    figure *Drift forecast with fewer stimulations per window* (``configs/paper``).
+
+    Args:
+        run_dir: A drift-forecast run with a ``context_sampling`` block.
+        out_dir: Destination directory.
+        name: Basename of the pooled figure (per animal: ``<name>_<animal>``).
+        formats: Figure formats.
+        data_root: Overrides the run config's ``data_root``.
+
+    Returns:
+        Written paths.
+
+    Raises:
+        ValueError: If the run is not a context-sampling run.
+    """
+    cfg, t = load_run(run_dir)
+    block = cfg.get("context_sampling")
+    if block is None:
+        raise ValueError(f"{run_dir}: not a context-sampling run (no context_sampling block).")
+    implants = list(dict.fromkeys(t["obs"]["implant"]))
+    trials, xy = load_trials(cfg, implants, data_root=data_root)
+    kept = context_kept_per_window(trials, xy, block["n_per_window"], int(block["n_draws"]), int(cfg["seed"]))
+    return _sensitivity_figures(t["channel_scores"], viz.response_ranges(trials), kept,
+                                float(cfg["scores"]["pit_coverage"]), out_dir, tuple(formats), name=name)
 
 
 def replot(
@@ -381,12 +466,18 @@ def replot(
     written: list[str] = []
 
     figures = {"forecast_scores": lambda: viz.plot_forecast_scores(t["channel_scores"], nominal_coverage=nominal),
-               "crps_over_session": lambda: viz.plot_crps_over_session(t["origins"], ranges),
                "forecast_ranks": lambda: plot_forecast_ranks(t["channel_scores"], nominal_coverage=nominal),
-               "pit_histograms": lambda: viz.plot_pit_histograms(t["pit_hist"]),
-               "cumulative_regret": lambda: viz.plot_cumulative_regret(t["origins"])}
+               "pit_histograms": lambda: viz.plot_pit_histograms(t["pit_hist"])}
     for name, make in figures.items():
         written += style.save_figure(make(), fdir, name, formats=fmts)
+    # The two per-origin figures, once per x axis (user, 2026-12-01): time_sweep/ on the stimulation index (each
+    # forecast at its first target stimulation T + 1), stimulation_sweep/ on the window count; same values.
+    for x_axis, sub in style.DRIFT_ILLUSTRATION_X_AXES.items():
+        per_origin = {"crps_over_session": lambda: viz.plot_crps_over_session(t["origins"], ranges, window=window,
+                                                                              x_axis=x_axis),
+                      "cumulative_regret": lambda: viz.plot_cumulative_regret(t["origins"], window=window, x_axis=x_axis)}
+        for name, make in per_origin.items():
+            written += style.save_figure(make(), os.path.join(fdir, sub), name, formats=fmts)
 
     channels = build_channel_forecasts(trials, xy, t, half, nominal, window)
     for cf in channels:

@@ -24,6 +24,7 @@ N_EXTREME = 4
 GAINS = np.array([1.0, 2.0, 0.5, 1.0, 4.0])            # one value per sweep
 WINDOW_MS = 20.0
 REPO = Path(__file__).resolve().parents[2]
+LAG_EDGES = [1, 4, 16, 64, 256, 1024]
 
 
 def _session(gains: np.ndarray = GAINS, partial: dict[int, int] | None = None, implant: str = "imp",
@@ -173,20 +174,25 @@ class TestFigures:
             viz.plot_channel_drift(P, S, "ratA_x", "nope")
 
     def test_replot_writes_one_summary_set_per_animal_and_one_figure_per_channel(self, tmp_path: Path) -> None:
-        from pfns4neurostim.experiments.drift_diagnostics import CHANNEL_DIR, replot
+        from pfns4neurostim.experiments.drift_diagnostics import CHANNEL_DIR, TIME_VIEW_DIR, VIEW_DIR, replot
         T = pd.concat([_session(implant=i) for i in ("ratA_x", "ratA_y", "ratB_z")], ignore_index=True)
         P = dd.per_sweep_table(T, N_EXTREME)
         S = dd.map_similarity_table(T, min_common=8)
+        PT = dd.per_trial_table(T, N_EXTREME)
         tdir = tmp_path / "tables"
         tdir.mkdir()
-        for name, df in (("per_sweep", P), ("map_similarity", S), ("similarity_by_lag", dd.similarity_by_lag(S))):
-            df.to_csv(tdir / f"{name}.csv", index=False)
-        replot(str(tmp_path), ["svg"], {"ratA": [["ratA_x"], ["ratA_y"]]})
-        top = {f for f in os.listdir(tmp_path / "figures") if f.endswith(".svg")}
-        want = {f"{v}_{r}.svg" for v in ("response_drift", "recording_track", "sweep_means") for r in ("ratA", "ratB")}
-        assert top == want
+        tables = (("per_sweep.csv", P), ("map_similarity.csv", S), ("similarity_by_lag.csv", dd.similarity_by_lag(S)),
+                  ("per_trial.csv.gz", PT), ("time_track.csv.gz", dd.time_track_table(PT, 8, 1)),
+                  ("variogram.csv", dd.variogram_table(T, LAG_EDGES)))
+        for name, df in tables:
+            df.to_csv(tdir / name, index=False)
+        replot(str(tmp_path), ["svg"], 8, 1, {"ratA": [["ratA_x"], ["ratA_y"]]})
         n_channels = len(P[["implant", "muscle"]].drop_duplicates())
-        assert len(os.listdir(tmp_path / "figures" / CHANNEL_DIR)) == n_channels
+        for sub, views in ((VIEW_DIR, ("response_drift", "recording_track", "sweep_means")),
+                           (TIME_VIEW_DIR, ("response_drift", "recording_track", "hit_raster"))):
+            top = {f for f in os.listdir(tmp_path / "figures" / sub) if f.endswith(".svg")}
+            assert top == {f"{v}_{r}.svg" for v in views for r in ("ratA", "ratB")}
+            assert len(os.listdir(tmp_path / "figures" / sub / CHANNEL_DIR)) == n_channels
         matplotlib.pyplot.close("all")
 
     def test_gain_axis_range_is_fixed(self) -> None:
@@ -202,6 +208,94 @@ class TestFigures:
         assert viz.implant_label("ratX_C9_1uA") == "ratX C9 1uA"
 
 
+class TestStimulationIndex:
+    """per_trial / time_track / variogram tables and the time_sweep figures (user, 2026-12-01)."""
+
+    def test_per_trial_ratio_is_the_sweep_gain_over_its_mean(self) -> None:
+        T = _session()
+        PT = dd.per_trial_table(T, N_EXTREME)
+        sweep = T.set_index(["muscle", "j"])["sweep"]
+        want = GAINS[sweep.loc[list(zip(PT["muscle"], PT["j"]))].to_numpy()] / GAINS.mean()
+        np.testing.assert_allclose(PT["ratio"], want, rtol=1e-12)
+        assert PT["ratio_defined"].all() and (PT.groupby("muscle")["electrode_rank"].min() == 1).all()
+        np.testing.assert_allclose(PT["baseline_slope_rel"], 0.05 * WINDOW_MS / 1.0)
+
+    def test_per_trial_refuses_a_repeated_index(self) -> None:
+        T = _session()
+        with pytest.raises(ValueError, match="two trials"):
+            dd.per_trial_table(pd.concat([T, T.iloc[:1]], ignore_index=True), N_EXTREME)
+
+    def test_time_track_width_one_is_each_top_hit_and_a_whole_session_window_is_zero(self) -> None:
+        PT = dd.per_trial_table(_session(), N_EXTREME)
+        one = dd.time_track_table(PT, 1, 1)
+        m0 = PT[PT["muscle"] == "m0"].set_index("j")
+        t0 = one[one["muscle"] == "m0"].set_index("j")
+        top = m0["top"].astype(bool)
+        np.testing.assert_allclose(t0.loc[top, "gain_rel"], np.log2(m0.loc[top, "ratio"]), atol=1e-12)
+        assert t0.loc[~top, "gain_rel"].isna().all() and not t0.loc[~top, "gain_rel_defined"].any()
+        whole = dd.time_track_table(PT, 10 * len(m0), 1)                 # every window holds the whole session
+        np.testing.assert_allclose(whole["gain_rel"], 0.0, atol=1e-12)
+        few = dd.time_track_table(PT, 1, 2)                               # one hit per window < min_hits
+        assert few["gain_rel"].isna().all()
+        with pytest.raises(ValueError, match=">= 1"):
+            dd.time_track_table(PT, 0, 1)
+
+    def test_variogram_over_all_pairs_is_exactly_one(self) -> None:
+        T = _session()
+        V = dd.variogram_table(T, [1, 10_000])                            # one bin holding every pair
+        np.testing.assert_allclose(V["gamma"], 1.0, rtol=1e-12)
+        assert (V["n_electrodes"] == N_ELEC).all() and (V["n_excluded"] == 0).all()
+        n_hits = len(GAINS)
+        assert (V["n_pairs"] == N_ELEC * n_hits * (n_hits - 1) // 2).all()
+
+    def test_variogram_bins_and_errors(self) -> None:
+        T = _session()
+        V = dd.variogram_table(T, LAG_EDGES)
+        assert ((V["lag_mean"] >= V["lag_lo"]) & (V["lag_mean"] < V["lag_hi"])).all()
+        assert V.groupby("muscle")["n_pairs"].sum().eq(N_ELEC * 10).all()   # 5 hits -> 10 pairs per electrode
+        T2 = T.copy()
+        T2.loc[T2["electrode"] == 0, "y"] = 1.0                            # a constant electrode is excluded
+        assert (dd.variogram_table(T2, LAG_EDGES)["n_excluded"] == 1).all()
+        with pytest.raises(ValueError, match="strictly increasing"):
+            dd.variogram_table(T, [4, 2])
+        with pytest.raises(ValueError, match="last edge"):
+            dd.variogram_table(T, [1, 8])
+
+    def test_time_sweep_figures_render(self) -> None:
+        T = pd.concat([_session(implant="a"), _session(implant="b")], ignore_index=True)
+        T.loc[(T["implant"] == "a") & (T["sweep"] == 0), "y"] *= 1e-4      # an onset below the axis floor
+        PT = dd.per_trial_table(T, N_EXTREME)
+        TR = dd.time_track_table(PT, 8, 1)
+        V = dd.variogram_table(T, LAG_EDGES)
+        fig = viz.plot_response_drift_time(TR, V, 8, 1)
+        assert fig.axes[0].get_ylim() == pytest.approx(style.DRIFT_LOG2_YLIM)
+        assert fig.axes[0].get_xlabel() == style.axis_label("stimulation")
+        assert any(ax.get_xscale() == "log" for ax in fig.axes)
+        matplotlib.pyplot.close(fig)
+        fig = viz.plot_recording_track_time(TR, 8)
+        assert len(fig.axes) == 3 * 2
+        matplotlib.pyplot.close(fig)
+        fig = viz.plot_hit_raster(PT, [["a"], ["b"]])
+        assert fig.axes[0].images[0].get_array().shape == (2, PT[PT["implant"] == "a"]["j"].nunique())
+        matplotlib.pyplot.close(fig)
+        with pytest.raises(ValueError, match="exactly once"):
+            viz.plot_hit_raster(PT, [["a"]])
+        fig = viz.plot_channel_drift_time(PT, TR, V, "a", "m0", 8, 1)
+        assert style.DRIFT_THIS_CHANNEL_LABEL in [ln.get_label() for ln in fig.axes[0].lines]
+        matplotlib.pyplot.close(fig)
+        with pytest.raises(ValueError, match="missing"):
+            viz.plot_channel_drift_time(PT, TR, V, "a", "nope", 8, 1)
+
+    def test_sparse_variogram_bins_are_hidden_and_counted(self) -> None:
+        T = _session(implant="a")
+        PT = dd.per_trial_table(T, N_EXTREME)
+        V = dd.variogram_table(T, LAG_EDGES)
+        fig = viz.plot_response_drift_time(dd.time_track_table(PT, 8, 1), V, 8, N_ELEC + 1)   # every bin too thin
+        note = style.DRIFT_VARIOGRAM_HIDDEN_NOTE.format(n=len(V), m=N_ELEC + 1)
+        assert note in [t.get_text() for ax in fig.axes for t in ax.texts]
+        matplotlib.pyplot.close(fig)
+
+
 def test_recorded_run(tmp_path: Path) -> None:
     """The whole experiment on the four rat3 sessions, written to a temporary output root."""
     if not os.path.isfile(REPO / "data" / "spinal" / "rat3_C4_300uA.pkl"):
@@ -215,7 +309,10 @@ def test_recorded_run(tmp_path: Path) -> None:
     assert sorted(P["implant"].unique()) == sorted(cfg.raw["implants"])
     c4 = P[P["implant"] == "rat3_C4_300uA"]
     assert c4.loc[~c4["sweep_complete"], "sweep"].unique().tolist() == [1]
-    fdir = os.path.join(run_dir, "figures")
+    tdir = os.path.join(run_dir, "figures", "time_sweep")
+    assert set(os.listdir(tdir)) == {f"{v}_{r}.svg" for v in ("response_drift", "recording_track", "hit_raster")
+                                     for r in {viz.rat_of(i) for i in cfg.raw["implants"]}} | {"per_channel_drift"}
+    fdir = os.path.join(run_dir, "figures", "stimulation_sweep")
     rats = {viz.rat_of(i) for i in cfg.raw["implants"]}
     assert set(os.listdir(fdir)) == {f"{v}_{r}.svg" for v in ("response_drift", "recording_track", "sweep_means")
                                      for r in rats} | {"per_channel_drift"}

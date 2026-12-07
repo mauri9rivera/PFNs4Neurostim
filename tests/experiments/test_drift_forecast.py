@@ -133,8 +133,8 @@ def run_fake(cfg: df_mod.DriftForecastConfig, log: list[tuple[Any, ...]], **kw: 
 
 def tables(run_dir: str) -> dict[str, pd.DataFrame]:
     tdir = os.path.join(run_dir, "tables")
-    return {n: pd.read_csv(os.path.join(tdir, f"{n}.csv.gz" if n == "obs" else f"{n}.csv"))
-            for n in ("obs", "origins", "channel_scores", "channel_contrasts", "contrasts", "pit_hist")}
+    return {n: pd.read_csv(os.path.join(tdir, f"{n}.csv.gz" if n in ("obs", "grid") else f"{n}.csv"))
+            for n in ("obs", "origins", "channel_scores", "channel_contrasts", "contrasts", "pit_hist", "grid")}
 
 
 # ------------------------------------------------------------------------------------------------- pure functions

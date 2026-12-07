@@ -39,8 +39,9 @@ def files(root: str) -> list[str]:
 def test_replot_writes_every_figure_one_illustration_per_channel_and_only_svg(run_dir: str) -> None:
     written = ff.replot(run_dir, sessions=sessions())
     rel = files(os.path.join(run_dir, "figures"))
-    top = {"cumulative_regret.svg", "crps_over_session.svg", "forecast_scores.svg", "forecast_ranks.svg",
-           "pit_histograms.svg"}
+    top = {"forecast_scores.svg", "forecast_ranks.svg", "pit_histograms.svg"} | {
+        f"{sub}/{name}.svg" for sub in ("time_sweep", "stimulation_sweep") for name in ("cumulative_regret",
+                                                                                        "crps_over_session")}
     assert "contrasts.svg" not in rel and "crps_by_steps_ahead.svg" not in rel     # removed 2026-11-27 / 11-30
     ill = [f for f in rel if f.startswith("forecast_illustration/") and f.endswith(".svg")]
     assert top <= set(rel) and len(ill) == 2 * N_CHANNELS                       # time_sweep/ + stimulation_sweep/
@@ -94,6 +95,29 @@ def test_channel_forecasts_reproduce_the_tables(run_dir: str) -> None:
     # the data seen at an origin is the per-electrode mean of windows <= origin, from windows the tables do not hold
     tr = trials[(trials["implant"] == "synthA") & (trials["muscle"] == "m0") & (trials["window"] <= cf.origins[0])]
     np.testing.assert_allclose(cf.seen[0], tr.groupby("electrode")["y"].mean().reindex(range(GRID.shape[0])).to_numpy())
+    # grid table (2026-12-02): every electrode of every origin, its argmax the recorded pick
+    g = t["grid"]
+    assert len(g) == len(o) * GRID.shape[0]
+    gm = cf.grid_mean["gp_static"]                                                       # [K, E]
+    assert gm.shape == (cf.origins.size, GRID.shape[0]) and np.isfinite(gm).all()
+    np.testing.assert_array_equal(np.argmax(gm, axis=1), cf.pick["gp_static"])
+    row = g[(g["implant"] == "synthA") & (g["muscle"] == "m0") & (g["model"] == "gp_static")].iloc[3]
+    assert gm[int(np.flatnonzero(cf.origins == row["origin"])[0]), int(row["electrode"])] == pytest.approx(row["grid_mean"])
+
+
+def test_a_grid_table_that_disagrees_with_the_picks_fails_fast(run_dir: str) -> None:
+    cfg, t = ff.load_run(run_dir)
+    trials, xy = ff.load_trials(cfg, ["synthA", "synthB"], sessions=sessions())
+    args = (int(cfg["gt_window_stimulations"]), float(cfg["scores"]["pit_coverage"]), int(cfg["window"]))
+    g = t["grid"].copy()
+    first = g.index[(g["implant"] == "synthA") & (g["muscle"] == "m0") & (g["model"] == "gp_static")
+                    & (g["origin"] == g["origin"].min())]
+    g.loc[first[0], "grid_mean"] = g.loc[first, "grid_mean"].max() + 1.0 if g.loc[first, "grid_mean"].idxmax() != first[0] \
+        else g.loc[first, "grid_mean"].min() - 1.0
+    with pytest.raises(RuntimeError, match="argmax differs"):
+        ff.build_channel_forecasts(trials, xy, {**t, "grid": g}, *args)
+    with pytest.raises(RuntimeError, match="misses an origin or electrode"):
+        ff.build_channel_forecasts(trials, xy, {**t, "grid": t["grid"].drop(index=first[1])}, *args)
 
 
 def test_replot_fails_fast_on_recordings_that_differ_from_the_run(run_dir: str) -> None:

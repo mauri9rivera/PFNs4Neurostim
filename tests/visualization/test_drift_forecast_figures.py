@@ -49,8 +49,9 @@ def make_cf(implant: str = "rat3_C5_200uA", muscle: str = "Left Biceps", models:
     targets = pd.DataFrame([dict(model=m, origin=int(k), j=int((k + 1) * N_E + e), electrode=e, mean=mean[m][ki, e],
                                  q_lo=lo[m][ki, e], q_hi=hi[m][ki, e])
                             for m in models for ki, k in enumerate(ORIGINS) for e in range(N_E)])
+    grid_mean = {m: v + 0.05 for m, v in mean.items()}                          # [K, E] at T + 1, != target means
     return viz.ChannelForecast(implant, muscle, GRID, sweeps, measured, gt, ORIGINS, mean, lo, hi, pick, regret,
-                               log_score, seen, 1, 0.8, N_E, hits=hits, targets=targets)
+                               log_score, seen, 1, 0.8, N_E, hits=hits, targets=targets, grid_mean=grid_mean)
 
 
 def make_tables(implants: tuple[str, ...] = ("imp_a", "imp_b"), muscles: tuple[str, ...] = ("m0", "m1", "m2"),
@@ -106,12 +107,15 @@ class TestIllustration:
         fig = viz.plot_channel_illustration(make_cf())
         titles = [ax.get_title() for ax in fig.axes if ax.get_title()]
         assert titles[:3] == ["best electrode (#5)", "2nd best (#4)", "3rd best (#3)"]
-        # 3 top panels, 2 rows x (measured, ground truth, 3 models, data seen) maps, a colorbar and the footer
-        assert len(fig.axes) == 3 + 2 * (2 + 3 + 1) + 1 + 1
+        # 3 top panels, 2 rows x (data seen, ground truth, 3 models) maps, a colorbar and the footer
+        assert len(fig.axes) == 3 + 2 * (2 + 3) + 1 + 1
         assert fig.axes[0].get_xlabel() == style.axis_label("stimulation")
+        assert not [t for ax in fig.axes for t in ax.texts]                          # no caption on the stimulation index
+        save(fig, tmp_path, "ill")
+        fig = viz.plot_channel_illustration(make_cf(), x_axis="window")
+        assert len(fig.axes) == 4 + 2 * (2 + 3 + 1) + 1 + 1                          # measured ... data seen; + mean panel
         text = " ".join(t.get_text() for ax in fig.axes for t in ax.texts)
         assert "not causal" in text and "central 80 % interval" in text and "quantiles of its bar distribution" in text
-        save(fig, tmp_path, "ill")
 
     def test_model_labels_and_colours_come_from_style(self) -> None:
         fig = viz.plot_channel_illustration(make_cf())
@@ -125,7 +129,7 @@ class TestIllustration:
     def test_only_present_models_are_drawn(self) -> None:
         cf = make_cf(models=("gp_static", "gp_drift"))
         fig = viz.plot_channel_illustration(cf)
-        assert len(fig.axes) == 3 + 2 * (2 + 2 + 1) + 1 + 1
+        assert len(fig.axes) == 3 + 2 * (2 + 2) + 1 + 1
         with pytest.raises(ValueError, match="none of"):
             viz.plot_channel_illustration(cf, models=("tabpfn_v2_5_t",))
 
@@ -231,7 +235,7 @@ class TestIllustration:
         mean = {m: v.copy() for m, v in cf.mean.items()}
         mean["gp_static"][-1, [0, int(cf.pick["gp_static"][-1])]] = np.nan          # last origin: the pick itself is NaN
         cf = replace(cf, mean=mean)
-        fig = viz.plot_channel_illustration(cf, map_origins=[ORIGINS[-1]])
+        fig = viz.plot_channel_illustration(cf, map_origins=[ORIGINS[-1]], x_axis="window")
         maps = [ax for ax in fig.axes if len(ax.collections) == 3
                 and isinstance(ax.collections[0], matplotlib.collections.QuadMesh)]
         gp = [ax for ax in maps if ax.get_title().startswith("GP static")][0]
@@ -239,6 +243,39 @@ class TestIllustration:
         assert gp.collections[0].get_cmap()(np.ma.masked)[:3] == matplotlib.colors.to_rgb(style.NEUTRAL_GREY)
         np.testing.assert_allclose(gp.collections[2].get_offsets()[0], GRID[int(cf.pick["gp_static"][-1])])   # ring drawn
         save(fig, tmp_path, "nan_cells")
+
+    def test_stimulation_maps_are_the_full_grid_forecast_after_the_data_seen(self) -> None:
+        """On the stimulation index every model map is grid_mean at T + 1 (no grey cell, even where the target means are
+        NaN), the first map is the data seen through T, and labels count stimulations."""
+        cf = make_cf()
+        mean = {m: v.copy() for m, v in cf.mean.items()}
+        mean["gp_static"][-1, :2] = np.nan                                           # targets missed: maps unaffected
+        cf = replace(cf, mean=mean)
+        k = int(ORIGINS[-1])
+        fig = viz.plot_channel_illustration(cf, map_origins=[k], unit_scale=False)
+        maps = [ax for ax in fig.axes if ax.collections and isinstance(ax.collections[0], matplotlib.collections.QuadMesh)]
+        assert len(maps) == 2 + len(style.DRIFT_ILLUSTRATION_MODELS)
+        t = (k + 1) * N_E - 1
+        assert maps[0].get_title() == style.DRIFT_ILLUSTRATION_TEXT["map_seen_stimulation"].format(t=t)
+        assert maps[0].get_ylabel() == style.DRIFT_ILLUSTRATION_TEXT["row_label_stimulation"].format(t=t, t1=t + 1)
+        assert not any("window" in ax.get_title() for ax in maps)
+        gp = [ax for ax in maps if ax.get_title().startswith(style.model_label("gp_static"))][0]
+        arr = gp.collections[0].get_array()
+        assert not np.ma.getmaskarray(arr).any()
+        want = viz._grid_image(cf.grid_mean["gp_static"][-1], GRID)
+        np.testing.assert_allclose(np.ma.getdata(arr).ravel(), np.ma.getdata(want).ravel())
+
+    def test_stimulation_maps_need_a_complete_grid_mean(self) -> None:
+        cf = make_cf()
+        with pytest.raises(ValueError, match="need grid_mean"):
+            viz.plot_channel_illustration(replace(cf, grid_mean=None))
+        viz.plot_channel_illustration(replace(cf, grid_mean=None), x_axis="window")   # the window view does not
+        holed = {m: v.copy() for m, v in cf.grid_mean.items()}
+        holed["gp_static"][0, 0] = np.nan
+        with pytest.raises(ValueError, match="every electrode"):
+            replace(cf, grid_mean=holed)
+        with pytest.raises(ValueError, match="grid_mean models"):
+            replace(cf, grid_mean={"gp_static": cf.grid_mean["gp_static"]})
 
     def test_one_illustration_per_channel(self, tmp_path: Path) -> None:
         channels = [make_cf("imp_a", m, seed=i) for i, m in enumerate(("m0", "m1", "m2"))]
@@ -278,14 +315,22 @@ class TestSummaries:
     def test_crps_over_session_one_panel_per_implant(self, tmp_path: Path) -> None:
         t = make_tables()
         ranges = t["channel_scores"][["implant", "muscle"]].drop_duplicates().assign(response_range=2.0)
-        fig = viz.plot_crps_over_session(t["origins"], ranges, models=("tabpfn_v2_5_t", "gp_static", "absent"))
+        fig = viz.plot_crps_over_session(t["origins"], ranges, window=64, models=("tabpfn_v2_5_t", "gp_static", "absent"))
         assert len(fig.axes) == 2
         x = fig.axes[0].lines[0].get_xdata()
-        np.testing.assert_array_equal(x, ORIGINS + 1)                          # the forecast sweep
+        np.testing.assert_array_equal(x, ORIGINS + 1)                          # the forecast window
+        y = fig.axes[0].lines[0].get_ydata()
+        on_j = viz.plot_crps_over_session(t["origins"], ranges, window=64, x_axis="stimulation",
+                                          models=("tabpfn_v2_5_t", "gp_static"))
+        np.testing.assert_array_equal(on_j.axes[0].lines[0].get_xdata(), 64 * (ORIGINS + 1))   # T + 1, same values
+        np.testing.assert_array_equal(on_j.axes[0].lines[0].get_ydata(), y)
+        assert on_j.axes[0].get_xlabel() == style.axis_label("forecast_stimulation")
+        with pytest.raises(ValueError, match="x_axis"):
+            viz.plot_crps_over_session(t["origins"], ranges, window=64, x_axis="sweep")
         assert [ln.get_label() for ln in fig.axes[0].lines] == [style.model_label(m) for m in ("tabpfn_v2_5_t", "gp_static")]
         save(fig, tmp_path, "session")
         with pytest.raises(ValueError, match="none of"):
-            viz.plot_crps_over_session(t["origins"], ranges, models=("absent",))
+            viz.plot_crps_over_session(t["origins"], ranges, window=64, models=("absent",))
 
     def test_pit_histograms_one_panel_per_implant_and_model(self, tmp_path: Path) -> None:
         t = make_tables()
@@ -297,7 +342,7 @@ class TestSummaries:
 
     def test_cumulative_regret_counts_the_undefined_picks(self, tmp_path: Path) -> None:
         t = make_tables(with_nan_regret=True)
-        fig = viz.plot_cumulative_regret(t["origins"])
+        fig = viz.plot_cumulative_regret(t["origins"], window=64)
         notes = [tx.get_text() for ax in fig.axes for tx in ax.texts]
         assert notes == [style.DRIFT_REGRET_UNDEFINED_NOTE.format(n=1)] * 2              # its implant + the pooled panel
         assert len(fig.axes) == t["origins"]["implant"].nunique() + 1
@@ -310,7 +355,7 @@ class TestSummaries:
 
     def test_cumulative_regret_one_channel_has_no_band(self) -> None:
         t = make_tables(implants=("imp_a",), muscles=("m0",), with_nan_regret=False)
-        fig = viz.plot_cumulative_regret(t["origins"])
+        fig = viz.plot_cumulative_regret(t["origins"], window=64)
         assert not [c for c in fig.axes[0].collections]
 
     def test_cumulative_regret_pooled_panel_and_band_free_models(self) -> None:
@@ -319,7 +364,8 @@ class TestSummaries:
         t = make_tables(with_nan_regret=False)
         o = t["origins"]
         model = [m for m in MODELS if m not in style.DRIFT_REGRET_NO_BAND_MODELS][0]
-        fig = viz.plot_cumulative_regret(o, models=[model, "gp_static"] if "gp_static" in set(o["model"]) else [model])
+        fig = viz.plot_cumulative_regret(o, window=64,
+                                         models=[model, "gp_static"] if "gp_static" in set(o["model"]) else [model])
         pooled = fig.axes[-1]
         line = pooled.lines[0]
         d = o[o["model"] == model].sort_values("origin")
@@ -441,3 +487,22 @@ class TestDriftModelStyle:
         c = style.implant_colors(["a", "b", "c", "d"])
         assert len(set(c.values())) == 4 and list(c) == ["a", "b", "c", "d"]
         assert style.implant_colors(["only"]) == {"only": style.implant_colors(["only", "x"])["only"]}
+
+
+
+def test_cumulative_regret_on_the_stimulation_index_is_the_window_figure_relabelled() -> None:
+    """x = window * (origin + 1) on every panel (the pooled one aligned on T + 1); the y values do not change."""
+    o = make_tables(with_nan_regret=True)["origins"]
+    a = viz.plot_cumulative_regret(o, window=64)
+    b = viz.plot_cumulative_regret(o, window=64, x_axis="stimulation")
+    for ax_a, ax_b in zip(a.axes[:-1], b.axes[:-1]):
+        for la, lb in zip(ax_a.lines, ax_b.lines):
+            np.testing.assert_array_equal(lb.get_xdata(), 64 * np.asarray(la.get_xdata()))
+            np.testing.assert_allclose(lb.get_ydata(), la.get_ydata())
+        assert ax_b.get_xlabel() == style.axis_label("forecast_stimulation")
+    first = o["origin"].min()                                   # every synthetic channel starts at the same origin
+    for la, lb in zip(a.axes[-1].lines, b.axes[-1].lines):
+        np.testing.assert_array_equal(lb.get_xdata(), 64 * (np.asarray(la.get_xdata()) + first))
+        np.testing.assert_allclose(lb.get_ydata(), la.get_ydata())
+    assert b.axes[-1].get_title() == style.DRIFT_POOLED_TITLE_STIMULATION.format(n=o[["implant", "muscle"]]
+                                                                              .drop_duplicates().shape[0])

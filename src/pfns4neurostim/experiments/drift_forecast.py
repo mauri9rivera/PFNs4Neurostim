@@ -28,7 +28,7 @@ from the mean and SD).
 
 Writes ``<output_root>/spinal/<tag>/``: ``config.yaml`` (resolved, with the loader cohort and model versions) and
 ``tables/`` (``obs.csv.gz``, ``origins.csv``, ``channel_scores.csv``, ``channel_contrasts.csv``, ``contrasts.csv``,
-``pit_hist.csv``). A run writes no figures; ``--replot`` (module ``drift_forecast_figures``) rebuilds ``figures/`` from
+``pit_hist.csv``, ``grid.csv.gz``: each cell's predicted mean over the whole electrode grid at ``t = T + 1``). A run writes no figures; ``--replot`` (module ``drift_forecast_figures``) rebuilds ``figures/`` from
 the tables, fitting nothing (the *Within-session drift tracking* figure itself is task-plan Step 7). Nothing here is a
 test: there is no margin, tie rule or verdict (log 2026-11-25, "pure diagnosis").
 """
@@ -78,6 +78,8 @@ __all__ = [
 
 #: Bump to invalidate every cached drift-forecast cell (a change to the cell computation or its scoring).
 DRIFT_FORECAST_CACHE_VERSION: int = 2       # 2: stimulation-index time axis (2026-11-28)
+#: Tables written gzipped (the per-target and per-electrode ones).
+GZ_TABLES: frozenset[str] = frozenset({"obs", "grid"})
 _DATASET: str = "spinal"
 _CELL_EXPERIMENT: str = "drift_forecast"
 _KEYS: dict[str, set[str]] = {
@@ -672,14 +674,16 @@ def assemble_tables(
         cfg: Resolved config.
 
     Returns:
-        ``obs``, ``origins``, ``channel_scores``, ``channel_contrasts``, ``contrasts`` and ``pit_hist`` tables.
+        ``obs``, ``origins``, ``channel_scores``, ``channel_contrasts``, ``contrasts``, ``pit_hist`` and ``grid`` tables;
+        ``grid`` holds each cell's predicted mean at every electrode at ``t = T + 1`` (the map the pick is the argmax of;
+        added 2026-12-02 for the illustrations' full forecast maps).
 
     Raises:
         RuntimeError: If two models of one channel were run on different origin sets, or a CRPS sum is not positive.
     """
     sc, half = cfg.raw["scores"], int(cfg.raw["gt_window_stimulations"])
     z_lo, z_hi = (float(stats.norm.ppf(u)) for u in band_levels(cfg))
-    obs_parts, origin_rows = [], []
+    obs_parts, origin_rows, grid_parts = [], [], []
     origin_sets: dict[tuple[str, str, str], set[int]] = {}
     for spec, payload, arr in cells:
         ch, k, model = spec.channel, spec.origin, spec.model
@@ -692,8 +696,11 @@ def assemble_tables(
             "mean": arr["mean"], "sd": arr["sd"], "crps": arr["crps"], "log_score": arr["log_score"],
             "log_floored": arr["log_floored"], "pit": arr["pit"], "outer": arr["outer"], "q_lo": q_lo, "q_hi": q_hi,
         }))
+        grid_mean = np.asarray(arr["grid_mean"], dtype=float)                       # [E] mean at t = T + 1
+        grid_parts.append(pd.DataFrame({"implant": ch.implant, "muscle": ch.muscle, "model": model, "origin": k,
+                                        "electrode": np.arange(grid_mean.size), "grid_mean": grid_mean}))
         gt = window_ground_truth(ch.trials, (k + 1) * cfg.window, ch.grid_X.shape[0], half)   # [E] around T + 1
-        pick, pick_gt, regret, has_gt = electrode_choice(np.asarray(arr["grid_mean"]), gt)
+        pick, pick_gt, regret, has_gt = electrode_choice(grid_mean, gt)
         origin_rows.append({
             "implant": ch.implant, "muscle": ch.muscle, "model": model, "origin": k,
             "n_targets": payload["n_targets"], "crps_sum": payload["crps_sum"], "pick": pick, "pick_gt": pick_gt,
@@ -757,6 +764,7 @@ def assemble_tables(
         "obs": obs.drop(columns="in_cov"), "origins": origins, "channel_scores": ch_scores,
         "channel_contrasts": pd.DataFrame(cc_rows, columns=["implant", "role", "a", "b", "muscle", "log_ratio"]),
         "contrasts": pd.DataFrame(c_rows, columns=contrast_cols), "pit_hist": pd.DataFrame(hist_rows),
+        "grid": pd.concat(grid_parts, ignore_index=True),
     }
 
 
@@ -890,7 +898,7 @@ def run(
     tdir = os.path.join(cfg.run_dir, "tables")
     os.makedirs(tdir, exist_ok=True)
     for name, df in tables.items():
-        df.to_csv(os.path.join(tdir, f"{name}.csv.gz" if name == "obs" else f"{name}.csv"), index=False)
+        df.to_csv(os.path.join(tdir, f"{name}.csv.gz" if name in GZ_TABLES else f"{name}.csv"), index=False)
     resolved = copy.deepcopy(cfg.raw)
     resolved["resolved"] = {"data_cohort": spinal_ordered.COHORT, "model_versions": versions,
                             "cache_version": DRIFT_FORECAST_CACHE_VERSION}

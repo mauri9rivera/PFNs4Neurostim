@@ -19,10 +19,23 @@ seed: 42
 analysis:
   n_extreme: 10
   min_common: 8
+  # Stimulation-index views (figures/time_sweep/; user, 2026-12-01). Display choices, not model time steps: a centred
+  # running window of 64 stimulations (the forecast's horizon and one rat3 sweep) for the gain, floor and recording
+  # tracks, with at least 3 top / floor hits behind a value (~10 per 64 stimulations on average); the variogram's lag
+  # bins double from 1 stimulation (rat3's lags cluster near multiples of 64, so its short bins hold few pairs; the
+  # pair counts are in variogram.csv). The last edge must exceed the longest session (2,560 stimulations).
+  track_width: 64
+  track_min_hits: 3
+  variogram_edges: [1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 figures:
   formats: [svg]
-  # Sweep-mean heatmap rows per animal (user, 2026-11-25): the three short rat3 sessions side by side, rat3 C6
-  # (40 sweeps, ~3-4x the others) on a row of its own so each panel is closer to square. An animal not listed gets one
+  # time_sweep variogram panels draw only lag bins backed by >= 10 electrodes (display only; variogram.csv keeps every
+  # bin and its counts). rat3's shortest bins hold 1-9 electrodes (2026-12-01). Set AFTER the first drawing showed
+  # erratic values in those thin bins (rat3 C4: 1.7 then 0.05 over two adjacent short bins).
+  variogram_min_electrodes: 10
+  # Sweep-mean heatmap rows per animal (user, 2026-11-25), also the layout of the time_sweep hit raster: the three short
+  # rat3 sessions side by side, rat3 C6 (40 sweeps, ~3-4x the others) on a row of its own so each panel is closer to
+  # square. An animal not listed gets one
   # row. Summary figures are written once per animal as <view>_<animal>.svg, and per_channel_drift/ holds one figure
   # per EMG channel (user, 2026-11-27).
   sweep_means_rows:
