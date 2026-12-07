@@ -1,7 +1,7 @@
 # Generator Specification: Synthetic Recruitment-Curve Prior
 
-Status: **proposal, 2026-12-07.** Values become binding when they are written into
-the `generator:` block of `configs/experiment/finetune_recruitment_mvp.yaml` (Step 1 of the [plan](plan.md)). Navigation: [README.md](README.md).
+Status: **declared 2026-12-07** in `configs/generator/recruitment_prior_mvp.yaml` (Step 1 of the [plan](plan.md)).
+That file is the binding record; where this page and the file differ, the file wins and this page is the bug. Navigation: [README.md](README.md).
 Source of each choice: [decisions_2026-12-07.md](decisions_2026-12-07.md).
 
 ## Design principles
@@ -82,7 +82,7 @@ and its threshold follows from *s* and the steepness.
 | Early: already recruited at the lowest intensity | 0.05 | s ~ Uniform[−0.3, 0.1] | starts on the rise or the plateau |
 
 User's answer: about 80 % inside, some outside, "that either never saturate or aren't targeted". The split of the 20 %
-into late / beyond / early is a proposal to confirm in Step 1. *Ablation:* Stage 3, experiment 1 (first).
+into late / beyond / early was confirmed in Step 1 (user, 2026-12-07). *Ablation:* Stage 3, experiment 1 (first).
 
 ### Axis 3: Steepness
 
@@ -106,14 +106,15 @@ The hbMEP Gamma likelihood plus an additive floor:
 - **Gamma part, on the rise only:** the response is y = g + r + e. Here r ~ Gamma with mean μ(x) − g, the rise above
   the offset, with rate β = 1/c1 + 1/(c2 (μ − g)) and shape α = β (μ − g). Its variance (μ − g) / β grows with the rise.
   Where μ − g is below a declared ε (default 1e-6, hbMEP's own `EPS` is 1e-3), r is set to 0 rather than sampled,
-  because β diverges as the rise goes to 0 (proposal; it avoids the divergence that a Gamma on μ itself hits when the
+  because β diverges as the rise goes to 0 (declared in Step 1; it avoids the divergence that a Gamma on μ itself hits when the
   offset is 0).
 - **Additive floor e:** an independent positive baseline term with standard deviation σ₀. It carries the baseline, so
   sub-threshold trials are not noise-free. The proposed form is a Gamma with mean σ₀ and a fixed coefficient of
-  variation, which keeps responses positive. To be fixed in Step 1.
+  variation, which keeps responses positive. Declared in Step 1 with coefficient of variation 1 (first principles).
 - **Signal-to-noise target:** a target ratio in decibels is drawn log-uniformly over [−3, 20] dB: 10 log₁₀ of the
   variance of μ over the grid divided by the mean noise variance. Then (c1, c2, σ₀) are solved for it, with their split
-  drawn from a declared ratio. The decibel definition is the one in `data/snr.py`, and solving for a target follows stress knob 2 (signal-to-noise
+  drawn per curve. The floor's share of the noise variance is uniform in [0.1, 0.9] (user, Step 1), and the c1 / c2
+  ratio is log-uniform in [0.1, 10] (first principles). The decibel definition is the one in `data/snr.py`, and solving for a target follows stress knob 2 (signal-to-noise
   degradation, channel level) in `data/stress.py`.
 - **Beyond-range curves:** μ is flat, so the signal-to-noise ratio is undefined. Their noise scale is drawn directly
   from the floor range.
@@ -140,7 +141,7 @@ diversity.
 
 | Mode | Weight | Rule |
 |---|---|---|
-| Nested equispaced grid with repeats | 0.5 | K levels equispaced on [0, 1] (K drawn from {4, 6, 8, 12, 16, 24, 32, 48, 64}, capped by n), r repeats per level (r ∈ {1, 2, 4, 8}); nested subsampling of a 64-level master grid with `round(linspace(0, len−1, K))` indices, as hbMEP's simulations do (below); truncated to n trials in random order |
+| Equispaced grid with repeats | 0.5 | K drawn uniformly from {4, 6, 8, 12, 16, 24, 32, 48, 64} among the values with ceil(n / K) ≤ 8 repeats; the K levels are `round(linspace(0, 63, K))` of a 64-level master grid, as hbMEP's simulations subsample theirs (below). If K > n, n of those K levels are taken the same way (one trial each); otherwise the K levels are cycled in random order until n trials |
 | Uniform random | 0.5 | n intensities drawn independently from Uniform[0, 1] |
 | Clustered around the rise | 0.0 (Stage 3) | mixture of a uniform and a narrow distribution around s, mimicking what active designs query |
 
@@ -160,12 +161,13 @@ the model unfamiliar with our contexts. The user chose both modes, named and wei
 ### Axis 9: Query intensities (training targets)
 
 The query trials are drawn from the same noise model. Where they sit is a design choice, so it is a named axis like the
-others. **Proposal (not from the question sessions; to confirm in Step 1):**
+others. **Declared in Step 1 (user, 2026-12-07): uniform only in the minimal first version**, the second mode kept at
+weight 0 for Stage 3:
 
 | Mode | Weight | Rule |
 |---|---|---|
-| Uniform random | 0.5 | Uniform[0, 1] |
-| Dense around the rise | 0.5 | Normal around the threshold and the half-maximal intensity, width a declared fraction of the rise width. This is the idea document's cheaper alternative to the half-maximal-intensity auxiliary loss |
+| Uniform random | 1.0 | Uniform[0, 1]; 128 query trials per task |
+| Dense around the rise | 0.0 | Normal around the threshold and the half-maximal intensity, width a declared fraction of the rise width. This is the idea document's cheaper alternative to the half-maximal-intensity auxiliary loss |
 
 Off switch: uniform random only. Manifest column `query_mode_share`. The number of query trials is fixed per batch, so
 tasks of different context sizes stack. Queries never repeat a context trial.
@@ -180,7 +182,7 @@ tasks of different context sizes stack. Queries never repeat a context trial.
   - `task_index`, `shard`;
   - one column per sampled knob: `family`, `moment_case`, `s50`, `threshold`, `rise_width`, `offset`, `rise`,
     `snr_db_target`, `snr_db_achieved`, `c1`, `c2`, `sigma_floor`, `outlier_share`, `context_regime`, `n_context`,
-    `placement`, `n_levels`, `n_repeats`, `gp_lengthscale`, `query_mode_share`;
+    `placement`, `n_levels`, `n_repeats`, `gp_lengthscale`, `floor_share`, `c1_over_c2`, `query_mode_share`;
   - `flat_context_flag`.
 
 `generator_id` = short hash of the resolved generator config. A finetuning run records it, so every checkpoint traces

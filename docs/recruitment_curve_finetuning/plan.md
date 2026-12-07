@@ -4,7 +4,7 @@ Written 2026-12-07 from the idea document (`.research_assistant/docs/ideas/tfm-f
 three question sessions with the user ([decisions_2026-12-07.md](decisions_2026-12-07.md)). Navigation:
 [README.md](README.md). Generator details: [generator_spec.md](generator_spec.md).
 
-Every numeric setting below is a **proposal** until it is written into the config header. Stage 1 must be done before
+Every numeric setting below is a **proposal** until it is written into a config header (the generator was declared in Step 1). Stage 1 must be done before
 Stage 2 starts. Within a stage, steps run in order unless marked *parallel*.
 
 ---
@@ -50,15 +50,29 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     - the "separate named row" rule;
     - the three overrides of 2026-12-05 decisions listed in [decisions_2026-12-07.md § Changes to earlier decisions](decisions_2026-12-07.md#changes-to-earlier-decisions).
   - *User action.*
-- [ ] **Step 1: Declare the generator ranges.**
-  - Write the `generator:` block of `configs/experiment/finetune_recruitment_mvp.yaml` with every axis of
-    [generator_spec.md](generator_spec.md): weights, ranges and seed. Its header states the blind rule: "ranges fixed
-    from first principles and the 2026-12-07 session answers, not set or tuned from the curve statistics of hbMEP rat
-    or NINDS. The authors had seen both datasets in earlier screening (Sprint #6, Step 12)."
-  - The block lives inside the experiment YAML, not in a new `configs/generator/` group. `config.py` composes only the
-    dataset, model and acquisition groups, and `--set` refuses unknown keys, so a new group would need a `config.py`
-    change. Move it to its own group only if Stage 3 needs many generator variants; that change then goes into Step 6.
-  - Commit it **before** Step 4 runs, so the git history proves the order.
+- [x] **Step 1: Declare the generator ranges.** *Done 2026-12-07.*
+  - Declared in `configs/generator/recruitment_prior_mvp.yaml`: every axis of [generator_spec.md](generator_spec.md),
+    with weights, ranges and seeds. Its header states the blind rule: the ranges were fixed from first principles and
+    the 2026-12-07 answers, and were not set or tuned from the curve statistics of hbMEP rat or NINDS. The authors had
+    seen both datasets in earlier screening (Sprint #6, Step 12).
+  - **Location changed from the earlier plan:** the generator is its own file, not a block inside an experiment YAML.
+    - Every file in `configs/experiment/` must load through a registered loader (`tests/test_experiment_configs.py`),
+      and that loader is Step 6 work.
+    - A separate file also makes each Stage 3 ablation arm a committed sibling file whose diff names the arm.
+    - The Step 6 experiment config refers to it by path (`generator_config:`). It is read as plain YAML, outside
+      `config.py`'s group composition, so `--set` never edits a declared prior.
+  - The header records who chose each value:
+    - the question sessions;
+    - the four Step 1 confirmations (off-range split 0.10 / 0.05 / 0.05; query trials uniform only; floor share drawn
+      per curve in [0.1, 0.9]; family weights 0.4 / 0.3 / 0.3);
+    - values marked "first principles".
+  - Guarded by `tests/data/test_recruitment_prior_config.py`. It checks that:
+    - every mixture sums to 1;
+    - every range is ordered, and log-uniform ranges are positive;
+    - the session answers are pinned;
+    - the context regimes tile 3–120;
+    - a grid level count exists for every context size.
+  - Committed **before** Step 4 runs, so the git history proves the order.
 
 ## Stage 1 — Minimal first version
 
@@ -126,10 +140,10 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     - the penalty is zero at initialisation;
     - a saved and reloaded checkpoint predicts identically.
 - [ ] **Step 6: Command-line entry point and config** (`experiments/finetune_recruitment.py`,
-  `configs/experiment/finetune_recruitment_mvp.yaml`).
+  `configs/experiment/finetune_recruitment_mvp.yaml`, which names the generator file by path).
   - Subcommands `generate | finetune`, wired into `__main__.py` as `python -m pfns4neurostim finetune_recruitment`.
-  - The experiment's own keys (the `generator:` and `finetune:` blocks) are registered with the config validator, so
-    `--set` accepts them and still refuses typos.
+  - The experiment's own keys (`generator_config:` and the `finetune:` block) are registered with the config validator,
+    so `--set` accepts them and still refuses typos. A loader is added to `tests/test_experiment_configs.py`'s dispatch.
   - The resolved config is dumped to the run directory with the generator id and the base `model_version`.
   - One-line commands only.
 - [ ] **Step 7: Synthetic sanity run.**

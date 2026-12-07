@@ -43,7 +43,8 @@ go / no-go. Then low-rank adaptation, the epiplexity ablations, and the fitted-p
 
 ## Module map (planned)
 
-Nothing below exists yet. Paths follow the package layout of `CLAUDE.md` §5. Each step of [plan.md](plan.md) names the
+Only `configs/generator/recruitment_prior_mvp.yaml` and its test
+`tests/data/test_recruitment_prior_config.py` exist so far (Step 1); everything else is planned. Paths follow the package layout of `CLAUDE.md` §5. Each step of [plan.md](plan.md) names the
 files it creates.
 
 ```
@@ -66,8 +67,9 @@ src/pfns4neurostim/
 └── visualization/recruitment_prior.py   ← prior-predictive check figure, training curves, epiplexity-vs-gain figure
 
 configs/
-└── experiment/finetune_recruitment_mvp.yaml      ← `generator:` block (every axis, weights, ranges; declared before any
-                                                     real comparison) + `finetune:` block + the evaluation hand-off
+├── generator/recruitment_prior_mvp.yaml          ← DECLARED 2026-12-07 (Step 1): every generator axis, weights, ranges,
+│                                                    blind-rule header; one sibling file per Stage 3 ablation arm
+└── experiment/finetune_recruitment_mvp.yaml      ← `generator_config:` path + `finetune:` block + the evaluation hand-off
 
 tests/data/recruitment_prior/  tests/models/pfn/finetune/   ← mirror the package
 ```

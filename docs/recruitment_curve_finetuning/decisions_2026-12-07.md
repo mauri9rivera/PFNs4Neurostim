@@ -35,6 +35,26 @@ research log records them (plan Step 0).
 | 4 | Which axis to ablate first? | "I like those 4 experiments, but do recruitment moment first." Order: recruitment moment, then context-size mix, shape-family mix, noise level and placement |
 | 5 | Go / no-go for the minimal first version? | The small-budget mean improves with no forgetting. On both hbMEP rat and NINDS the finetuned row beats off-the-shelf TabPFN-2.5 on all-site R² and normalised root mean squared error at 5–12 queries; it does not lose expected log predictive density; and it stays within the pre-registered margin on the non-human-primate and spinal Bayesian-optimisation tasks |
 
+## Step 1 confirmations (same day)
+
+Four open proposals were confirmed before the ranges were declared in `configs/generator/recruitment_prior_mvp.yaml`:
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Split of the 20 % off-range curves (late / beyond / early)? | 0.10 / 0.05 / 0.05 |
+| 2 | Where do the query trials (training targets) sit? | Uniform random only; the dense-around-the-rise mode stays at weight 0 for Stage 3 |
+| 3 | How is the noise variance shared between the Gamma part and the floor? | The floor's share is drawn per curve, uniform in [0.1, 0.9] |
+| 4 | Family weights and warp lengthscale? | Kept: 0.4 / 0.3 / 0.3, lengthscale log-uniform in [0.05, 0.5] |
+
+The remaining values were declared from first principles and are marked so in the config header: the rectified-logistic
+inflection range, the logistic-5 asymmetry range, the c1 / c2 ratio, the floor coefficient of variation, the floor scale
+of beyond-range curves, the grid level set and repeat cap, the query count, the grid resolution, the flat-context
+threshold and the seeds.
+
+**Location.** The generator is declared in its own file, not as a block of the experiment YAML. Every file in
+`configs/experiment/` must load through a registered loader, which only exists from Step 6. A separate file also makes
+each ablation arm a committed sibling file.
+
 ## Changes to earlier decisions
 
 These override parts of the idea document's "Decided so far" (2026-12-05) and must be recorded by the research log of
