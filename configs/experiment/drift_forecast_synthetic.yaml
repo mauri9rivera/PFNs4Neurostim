@@ -44,8 +44,10 @@
 # noise gate passed or failed as recorded in output/drift_synthetic/a3_noise.
 experiment: drift_forecast
 dataset: synthetic
-implants: [synth_null_sweeps, synth_null_shuffle, synth_gain_sweeps, synth_gain_shuffle, synth_migration_sweeps,
-           synth_migration_shuffle, synth_swap_fast_sweeps, synth_swap_fast_shuffle, synth_swap_slow_sweeps,
+# First run: the shuffle protocol only (user, 2026-12-07); the sweeps protocol is deferred to a later item. Selected here,
+# NOT by editing synthetic.protocols: the synthetic block (protocols included) is hashed into data_cohort, so leaving it
+# unchanged keeps these cells valid when the five synth_*_sweeps implants are added back to this list.
+implants: [synth_null_shuffle, synth_gain_shuffle, synth_migration_shuffle, synth_swap_fast_shuffle,
            synth_swap_slow_shuffle]
 muscles: null            # null = every draw of the implant; a list of draw names splits a run
 response: evoked         # unused by the generator; kept in the cell identity like every drift_forecast run

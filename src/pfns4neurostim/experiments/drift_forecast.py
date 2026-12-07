@@ -4,6 +4,7 @@
 
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --dry-run
+    python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_synthetic.yaml --progress
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --set implants=[rat3_C6_300uA] tag=c6
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --replot
     python -m pfns4neurostim drift_forecast --run-dir output/drift/spinal/baseline --replot
@@ -63,7 +64,7 @@ from scipy.stats import qmc
 from ..config import apply_overrides
 from ..data.loaders import spinal_ordered
 from ..evaluation import forecast_scores as fs
-from ..evaluation.cache import CellStore, cell_key, load_cell
+from ..evaluation.cache import CLAIM_SUFFIX, CellStore, cell_key, cell_path, load_cell
 from ..models.forecast import DRIFT_MODEL_KEYS, DRIFT_PREDICTIVE_KIND, DriftForecaster
 from ..seeding import rng_for, seed_for, set_seed
 
@@ -89,6 +90,8 @@ __all__ = [
     "build_channels",
     "band_levels",
     "enumerate_cells",
+    "cell_progress",
+    "format_progress",
     "compute_cell",
     "bootstrap_mean_ci",
     "assemble_tables",
@@ -1091,6 +1094,7 @@ def run(
     cfg: DriftForecastConfig,
     *,
     dry_run: bool = False,
+    progress_bar_width: int | None = None,
     sessions: Mapping[str, DriftSession] | None = None,
     build_model: ModelFactory | None = None,
     model_version: VersionFn | None = None,
@@ -1106,6 +1110,8 @@ def run(
     Args:
         cfg: Resolved config.
         dry_run: Only print the number of cells per model and how many are cached; fit nothing.
+        progress_bar_width: With ``dry_run``: print the :func:`format_progress` dashboard (bars of this width) instead
+            of the per-model counts.
         cells_only: Compute (or find) the cells and stop: no tables, no ``config.yaml`` (a lane of a shared run).
         claim_ttl_s: Work-pool mode: claim lifetime in seconds (longer than the slowest cell); ``None`` computes
             every miss.
@@ -1135,6 +1141,9 @@ def run(
     specs = enumerate_cells(cfg, channels, versions)
     root = str(cfg.raw["cells_root"])
 
+    if dry_run and progress_bar_width is not None:
+        print(format_progress(cfg, cell_progress(cfg, specs, root), progress_bar_width))
+        return None
     if dry_run:
         for m in cfg.model_keys:
             ms = [s for s in specs if s.model == m]
@@ -1171,6 +1180,94 @@ def run(
     return cfg.run_dir
 
 
+#: Characters of a progress bar: computed, claimed by a running lane, still to compute.
+_BAR_DONE, _BAR_RUNNING, _BAR_TODO = "#", ">", "-"
+
+
+def cell_progress(cfg: DriftForecastConfig, specs: Sequence[CellSpec], root: str) -> pd.DataFrame:
+    """Per implant and model: how many cells exist in the cache, are claimed by a running lane, or are still to compute.
+
+    A cell counts as done when its ``.json`` and ``.pkl`` exist for its own device or one of ``accept_devices`` (the key
+    is a hash of the full identity, so a file under that key was written for that identity); it counts as running when
+    it is not done and a work-pool claim exists. Only file existence is checked: no cell is read, nothing is written.
+
+    Args:
+        cfg: Resolved config.
+        specs: :func:`enumerate_cells` output.
+        root: Cell cache root.
+
+    Returns:
+        Columns ``implant``, ``model``, ``n_cells``, ``n_done``, ``n_running`` (one row per implant x model, in grid
+        order).
+    """
+    rows = []
+    for spec in specs:
+        devices = dict.fromkeys([spec.identity["device"], *(cfg.raw["accept_devices"] or [])])
+        paths = [cell_path(root, cfg.dataset, _CELL_EXPERIMENT, cell_key({**spec.identity, "device": d}))
+                 for d in devices]                                                   # .../<key>.json
+        done = any(os.path.exists(j) and os.path.exists(j[:-len(".json")] + ".pkl") for j in paths)
+        running = not done and any(os.path.exists(j + CLAIM_SUFFIX) for j in paths)
+        rows.append({"implant": spec.channel.implant, "model": spec.model, "done": done, "running": running})
+    table = pd.DataFrame(rows)
+    return (table.groupby(["implant", "model"], sort=False)
+            .agg(n_cells=("done", "size"), n_done=("done", "sum"), n_running=("running", "sum")).reset_index())
+
+
+def _bar(done: int, running: int, total: int, width: int) -> str:
+    """``[###>>-----]  42%    123/290``: the done, running and to-compute shares of ``total`` cells."""
+    n_done = round(width * done / total) if total else 0
+    n_run = min(width - n_done, round(width * running / total)) if total else 0
+    bar = _BAR_DONE * n_done + _BAR_RUNNING * n_run + _BAR_TODO * (width - n_done - n_run)
+    pct = 100.0 * done / total if total else 0.0
+    return f"[{bar}] {pct:4.0f}% {done:>6}/{total:<6}"
+
+
+def format_progress(cfg: DriftForecastConfig, progress: pd.DataFrame, bar_width: int) -> str:
+    """Text dashboard of :func:`cell_progress`.
+
+    A scenario x protocol grid (synthetic) or one row per implant (spinal), then one bar per model and the total.
+
+    Args:
+        cfg: Resolved config.
+        progress: :func:`cell_progress` output.
+        bar_width: Characters per bar.
+
+    Returns:
+        The dashboard, lines joined by newlines.
+    """
+    cols = ["n_cells", "n_done", "n_running"]
+
+    def bar(r: pd.Series) -> str:
+        return _bar(int(r["n_done"]), int(r["n_running"]), int(r["n_cells"]), bar_width)
+
+    per_implant = progress.groupby("implant", sort=False)[cols].sum()
+    legend = f"{_BAR_DONE} done  {_BAR_RUNNING} running (claimed)  {_BAR_TODO} to compute"
+    lines = [f"drift_forecast cells: {cfg.dataset} / {cfg.raw['tag']}  ({cfg.raw['cells_root']})   {legend}", ""]
+    if cfg.dataset == "synthetic":
+        block = cfg.raw["synthetic"]
+        protocols, scenarios = list(block["protocols"]), list(block["scenarios"])
+        label = max(len("scenario"), *(len(sc) for sc in scenarios))
+        cell_w = bar_width + 26
+        lines.append(f"{'scenario':<{label}}  " + "".join(f"{p:<{cell_w}}" for p in protocols))
+        for scenario in scenarios:
+            row = []
+            for protocol in protocols:
+                implant = f"synth_{scenario}_{protocol}"
+                text = bar(per_implant.loc[implant]) if implant in per_implant.index else "(not in this run)"
+                row.append(f"{text:<{cell_w}}")
+            lines.append(f"{scenario:<{label}}  " + "".join(row))
+    else:
+        label = max(len("implant"), *(len(i) for i in per_implant.index))
+        lines.append(f"{'implant':<{label}}")
+        lines += [f"{implant:<{label}}  {bar(r)}" for implant, r in per_implant.iterrows()]
+    per_model = progress.groupby("model", sort=False)[cols].sum()
+    label = max(len("model"), len("TOTAL"), *(len(m) for m in per_model.index))
+    lines += ["", f"{'model':<{label}}"]
+    lines += [f"{model:<{label}}  {bar(r)}" for model, r in per_model.iterrows()]
+    lines += ["", f"{'TOTAL':<{label}}  {bar(per_model.sum())}"]
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point (``python -m pfns4neurostim drift_forecast``).
 
@@ -1184,6 +1281,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--config", help="experiment YAML (required unless --replot is given with --run-dir)")
     p.add_argument("--set", nargs="*", default=[], help="dotted key=value overrides")
     p.add_argument("--dry-run", action="store_true", help="print the cell counts and the cached share; fit nothing")
+    p.add_argument("--progress", nargs="?", type=int, const=30, default=None, metavar="BAR_WIDTH",
+                   help="read-only dashboard of computed / running / missing cells per scenario x protocol (synthetic) "
+                        "or implant (spinal), per model and in total; fits nothing (default bar width 30)")
     p.add_argument("--replot", action="store_true",
                    help="rebuild the figures and the candidates table from the run's tables only; fits nothing")
     p.add_argument("--run-dir", help="with --replot: the run directory to replot (instead of --config's)")
@@ -1199,8 +1299,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error("--claim-ttl requires --cells-only")
     if args.run_dir and not args.replot:
         p.error("--run-dir is only meaningful with --replot")
-    if args.replot and args.dry_run:
-        p.error("--replot and --dry-run are exclusive")
+    if args.replot and (args.dry_run or args.progress is not None):
+        p.error("--replot excludes --dry-run and --progress")
+    if args.progress is not None and (args.cells_only or args.progress < 1):
+        p.error("--progress needs a bar width >= 1 and excludes --cells-only")
     if args.replot and args.run_dir:
         run_dir = args.run_dir
     elif args.config:
@@ -1213,7 +1315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(path)
         return 0
     cfg = load_drift_forecast_config(args.config, args.set)
-    out = run(cfg, dry_run=args.dry_run, cells_only=args.cells_only, claim_ttl_s=args.claim_ttl)
+    out = run(cfg, dry_run=args.dry_run or args.progress is not None, progress_bar_width=args.progress,
+              cells_only=args.cells_only, claim_ttl_s=args.claim_ttl)
     if out is not None:
         print(out)
     return 0

@@ -154,7 +154,9 @@ def test_the_real_synthetic_config_loads() -> None:
     assert cfg.dataset == "synthetic" and cfg.window == 64 and cfg.raw["gt_window_stimulations"] == 128
     assert cfg.raw["gt_future_window_stimulations"] == 128 and cfg.raw["scores"]["expected_quantiles"] == 64
     assert cfg.raw["synthetic"]["n_draws"] == 20 and cfg.model_keys == list(DRIFT_MODEL_KEYS)
-    assert len(cfg.raw["implants"]) == len(cfg.raw["synthetic"]["scenarios"]) * len(cfg.raw["synthetic"]["protocols"])
+    block = cfg.raw["synthetic"]
+    assert block["protocols"] == ["sweeps", "shuffle"]           # the hashed block keeps both protocols ...
+    assert cfg.raw["implants"] == [f"synth_{s}_shuffle" for s in block["scenarios"]]   # ... the first run is shuffle only
 
 
 # ------------------------------------------------------------------------------------------------- cell identity
@@ -412,3 +414,33 @@ def test_synthetic_replot_fails_fast_on_a_changed_recording_or_cohort(
     (copy_dir / "config.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
     with pytest.raises(RuntimeError, match="data cohort"):
         replot(str(copy_dir), sessions=synthetic_sessions())
+
+
+# ------------------------------------------------------------------------------------------------ progress view
+def test_progress_counts_cached_and_claimed_cells_per_scenario_and_protocol(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    block = {"n_draws": 2, "scenarios": {"null": {}, "gain": {}, "swap_fast": {}}, "protocols": ["sweeps", "shuffle"]}
+    path = write_synthetic_config(tmp_path, synthetic=block)
+    run_synthetic(df_mod.load_drift_forecast_config(path, ["run_models=[persistence]"]), [], cells_only=True)
+    cfg = df_mod.load_drift_forecast_config(path)
+    sessions = synthetic_sessions()
+    channels = [ch for i in cfg.raw["implants"] for ch in df_mod.build_channels(sessions[i], None, cfg.window)]
+    specs = df_mod.enumerate_cells(cfg, channels, {m: fake_version(m, cfg.raw["models"][m]) for m in cfg.model_keys})
+    claimed = next(s for s in specs if s.model == "gp_static")
+    claim = df_mod.cell_path(cfg.raw["cells_root"], "synthetic", "drift_forecast", df_mod.cell_key(claimed.identity))
+    Path(claim + df_mod.CLAIM_SUFFIX).write_text("{}", encoding="utf-8")
+
+    progress = df_mod.cell_progress(cfg, specs, cfg.raw["cells_root"])
+    per_model = progress.groupby("model")[["n_cells", "n_done", "n_running"]].sum()
+    n_model = len(specs) // len(cfg.model_keys)
+    assert per_model.loc["persistence"].tolist() == [n_model, n_model, 0]
+    assert per_model.loc["gp_static"].tolist() == [n_model, 0, 1]
+    assert per_model.drop(index=["persistence", "gp_static"])["n_done"].sum() == 0
+
+    assert run_synthetic(cfg, [], dry_run=True, progress_bar_width=10) is None
+    out = capsys.readouterr().out
+    gain_row = next(line for line in out.splitlines() if line.startswith("gain "))
+    assert gain_row.count("[") == 1 and "(not in this run)" in gain_row          # sweeps in the run, shuffle not
+    assert "(not in this run)" in next(line for line in out.splitlines() if line.startswith("swap_fast "))
+    total = f"{int(per_model['n_done'].sum())}/{len(specs)}"
+    assert total in next(line for line in out.splitlines() if line.startswith("TOTAL"))
