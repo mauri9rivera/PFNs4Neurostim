@@ -16,7 +16,7 @@ The smallest end-to-end experiment that can say yes or no to the hypothesis:
 | Piece | Minimal first version | Deferred to |
 |---|---|---|
 | Generator | Hand-set, unit-free ranges, plain numpy, main environment; already-normalised magnitudes | Raw-magnitude mixture: Stage 3. Fitted-posterior generator: Stage 4 |
-| Curve shapes | Rectified-logistic, logistic with 5 parameters, monotone Gaussian-process draws | Two-step and non-monotone shapes: not planned |
+| Curve shapes | Rectified-logistic and logistic with 5 parameters, 0.5 / 0.5 (user, 2026-12-07, after Step 1) | Monotone Gaussian-process warp: generator version 2, Stage 3 Step 16 experiment 3. Two-step and non-monotone shapes: not planned |
 | Recruitment moment | About 80 % inside the tested range, about 20 % outside (never saturating, or never recruited) | Widened or narrowed in Stage 3 |
 | Steepness | Rise width log-uniform, saturation optional | – |
 | Noise | Gamma (heteroscedastic) plus additive floor; signal-to-noise ratio drawn per curve | Noise-family mixture: Stage 3 |
@@ -64,7 +64,8 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   - The header records who chose each value:
     - the question sessions;
     - the four Step 1 confirmations (off-range split 0.10 / 0.05 / 0.05; query trials uniform only; floor share drawn
-      per curve in [0.1, 0.9]; family weights 0.4 / 0.3 / 0.3);
+      per curve in [0.1, 0.9]; family weights 0.4 / 0.3 / 0.3, later changed to 0.5 / 0.5 / 0 with the Gaussian-process
+      warp moved to generator version 2);
     - values marked "first principles".
   - Guarded by `tests/data/test_recruitment_prior_config.py`. It checks that:
     - every mixture sums to 1;
@@ -76,12 +77,14 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
 
 ## Stage 1 — Minimal first version
 
-- [ ] **Step 2: Curve families and axes** (`data/recruitment_prior/{families,axes,noise,placement}.py`).
+- [x] **Step 2: Curve families and axes** (`data/recruitment_prior/{sampling,families,axes,noise,placement}.py`). *Done
+  2026-12-07; 93 tests in `tests/data/test_recruitment_prior_{families,axes,noise,placement,compose}.py`. Conventions fixed while building it are listed in
+  [generator_spec.md § Conventions fixed in Step 2](generator_spec.md#conventions-fixed-in-step-2).*
   - Rectified-logistic and logistic with 5 parameters, re-implemented in numpy from the paper's equations (Eq. 4.1.5,
     and Eq. 4.1.6 for the half-maximal intensity). Never import `hbmep` in the main environment.
-  - Monotone Gaussian-process warp: a logistic backbone on an intensity axis warped by the cumulative integral of a
-    positive transform of a Gaussian-process sample. The warp fixes the half-maximal intensity, so the recruitment
-    moment and steepness axes still control this family ([generator_spec.md, Axis 1](generator_spec.md#axis-1-shape-family)).
+  - **Not in the minimal first version** (user, 2026-12-07): the monotone Gaussian-process warp. Its family weight is 0
+    in the YAML, and drawing it raises `NotImplementedError`. The family registry is built so that it is one entry in
+    generator version 2 (Stage 3, Step 16, experiment 3).
   - Gamma noise on the rise above the offset, plus an additive floor that carries the baseline (no division by zero at
     offset 0). The noise scale is solved per curve for a target signal-to-noise ratio in decibels,
     the same convention as stress knob 2 (signal-to-noise degradation, channel level): `data/snr.py` for the definition,
@@ -91,7 +94,6 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     - the numpy curves equal `hbmep.functional` to 1e-10 (run once in `pfns4neurostim-hbmep`, stored as a fixture);
     - the half-maximal intensity is recovered from the sampled parameters;
     - the achieved signal-to-noise ratio is within 0.5 dB of its target (median over 1,000 draws);
-    - Gaussian-process-warp curves are non-decreasing and keep their sampled half-maximal intensity;
     - recruitment-moment shares hold for every family;
     - every axis can be switched off.
 - [ ] **Step 3: Generator and shards** (`data/recruitment_prior/{generator,shards}.py`).
@@ -106,6 +108,8 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     share a folder.
   - Fail fast on NaN or Inf and on a flat context (a context whose standard deviation is below a declared floor is
     either resampled or kept and flagged, never silently z-scored at 1e-8; see Step 5).
+  - Curves come from `axes.sample_visible_curve`, which redraws a flat-in-range `late` or `early` mean within its
+    family and case (user, 2026-12-07); `n_resampled` is a manifest column.
   - Test: same seed gives the same shards, byte for byte.
 - [ ] **Step 4: Prior-predictive check, declared then compared.**
   - Figure `visualization/recruitment_prior.py::prior_predictive_check`: synthetic curves against the normalised
@@ -150,7 +154,8 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   - Off-the-shelf against finetuned on held-out synthetic tasks, per context-size regime: R², threshold error,
     half-maximal-intensity error.
   - Predictive standard deviation at queried against unqueried intensities. This is the user's reason for including
-    Gaussian-process draws: the model should learn to shrink its uncertainty where it has observed.
+    Gaussian-process draws: the model should learn to shrink its uncertainty where it has observed. The minimal first
+    version has no Gaussian-process family, so this measurement is its logistic-only baseline for generator version 2.
   - Training on GPU (Mila or Narval; the user submits every job).
 - [ ] **Step 8: Real-data replay.**
   - Run `bed_reconstruction` with the new model name added to the four configs `bed_reconstruction_{hbmep_monopolar,
@@ -212,7 +217,12 @@ learnable structure than curves that differ only in their budget.*
      over an extended range).
   2. **Context-size mix:** scarce-only / minimal-first-version weights / uniform 3–120. This is the control for the
      user's hypothesis.
-  3. **Shape-family mix:** each family alone / the minimal-first-version mixture.
+  3. **Shape-family mix, generator version 2: does the Gaussian-process warp add value?** (user, 2026-12-07)
+     - Implement the monotone Gaussian-process warp family in `families.py` (spec: [generator_spec.md, Axis 1](generator_spec.md#axis-1-shape-family)),
+       with its tests: curves non-decreasing, and the sampled half-maximal intensity kept exactly.
+     - Arms: the minimal first version (logistic only) / logistic + Gaussian-process warp / each logistic family alone.
+     - Read-outs: real-data gain at 5–12 queries, and the shrinkage of the predictive standard deviation at queried
+       intensities (Step 7).
   4. **Noise level and placement:** signal-to-noise range narrow and wide; grid-only, random-only and with the clustered
      mode added.
   - Later axes on the same protocol: the raw-magnitude mixture and outliers.

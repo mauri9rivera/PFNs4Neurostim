@@ -53,15 +53,19 @@ The proposed values below are for the minimal first version. "Ablation" says whi
 
 | Family | Weight | Parameters (normalised units) |
 |---|---|---|
-| Rectified-logistic (hbMEP Eq. 4.1.5) | 0.4 | threshold a, growth b, offset g, rise h, inflection v. hbMEP's rectifier smoothing is fixed at 1e-3, as in the library |
-| Logistic with 5 parameters | 0.3 | half-maximal intensity a, growth b, offset g, rise h, asymmetry v ∈ log-uniform [0.2, 5] (v = 1 is the logistic with 4 parameters) |
-| Monotone Gaussian-process warp | 0.3 | a logistic backbone with the sampled *s*, rise width, g and h, evaluated on a **warped intensity axis** u(x). Here u is the cumulative integral of softplus(Gaussian-process sample) (squared-exponential kernel, lengthscale log-uniform [0.05, 0.5]), with u(s) = s held fixed and the warp's slope at s rescaled to keep the sampled rise width. So the shape is free, but the recruitment moment and steepness are still set by Axes 2 and 3 |
+| Rectified-logistic (hbMEP Eq. 4.1.5) | 0.5 | threshold a, growth b, offset g, rise h, inflection v. hbMEP's rectifier smoothing is fixed at 1e-3, as in the library |
+| Logistic with 5 parameters | 0.5 | half-maximal intensity a, growth b, offset g, rise h, asymmetry v ∈ log-uniform [0.2, 5] (v = 1 is the logistic with 4 parameters) |
+| Monotone Gaussian-process warp | 0.0 (generator version 2) | a logistic backbone with the sampled *s*, rise width, g and h, evaluated on a **warped intensity axis** u(x). Here u is the cumulative integral of softplus(Gaussian-process sample) (squared-exponential kernel, lengthscale log-uniform [0.05, 0.5]), with u(s) = s held fixed and the warp's slope at s rescaled to keep the sampled rise width. So the shape is free, but the recruitment moment and steepness are still set by Axes 2 and 3 |
 
 **Which axes each family uses.** All three families take *s* (Axis 2), the rise width (Axis 3), and g and h (Axis 4).
 Family-specific extras:
 - the rectified-logistic adds its inflection v;
 - the logistic with 5 parameters adds its asymmetry v;
 - the Gaussian-process warp adds its lengthscale.
+
+**The minimal first version uses the two logistic families only** (user, 2026-12-07, after Step 1 and before any
+generator code). The Gaussian-process warp stays declared here and in the YAML at weight 0. It is added in generator
+version 2 (plan Stage 3, Step 16, experiment 3) to test whether it adds value for recruitment-curve modelling.
 
 Why the Gaussian-process family (user, 2026-12-07): it frees the model from the parametric forms, and it teaches the
 model to shrink its predicted uncertainty at queried intensities. Plan Step 7 checks the second effect directly.
@@ -205,13 +209,38 @@ What the generator guarantees so that Stage 3 can rank its own design choices:
 4. **Pre-registered reading.** Rank correlation, across arms, between epiplexity and the real-data gain at 5–12
    queries. Epiplexity is reported as a measure of information, not as proof of transfer.
 
+## Conventions fixed in Step 2
+
+Implementation choices made while building plan Step 2 (2026-12-07). None changes a declared range.
+
+- **Threshold.** Rectified-logistic: the library's threshold, its native `a` (exactly flat below it, up to the
+  rectifier smoothing). Logistic with 5 parameters, which has no threshold: the intensity where the rise reaches
+  `rise_fractions[0]` (10 %). A "beyond" curve of that family can therefore rise up to 10 % at x = 1.
+- **Growth from rise width.** Solved in closed form for both families (no numerical solve).
+- **Rectifier smoothing in rise units.** The YAML `eps` (1e-3) is a fraction of the rise h; the library receives
+  `eps · h`. Identical to hbMEP at h = 1 (the normalised mode); it keeps raw-magnitude curves from being flattened.
+- **Expected response.** The floor has mean m0 > 0, so E[y] = μ + m0. Step 3 stores `noise.expected_response`, so the
+  stored mean is unbiased against the trials; the signal-to-noise ratio is unchanged by the constant shift.
+- **Beyond-range noise.** Gamma part off; the floor alone, SD log-uniform in `beyond_floor_sd`.
+- **Noise solve.** c1 = k · ρ, c2 = k with ρ = c1 / c2; the Gamma variance is linear in k, so k is solved in closed
+  form and the target signal-to-noise ratio is met exactly in expectation.
+- **Flat means are resampled** (user, 2026-12-07). A `late` curve whose threshold lands above 1, or an `early`
+  curve already on its plateau, can be flat on [0, 1] (peak-to-peak ≤ `noise.rise_eps` on the store grid), and no
+  signal-to-noise target exists for it. Composing the Step 2 modules on the declared config showed this for 3.7 % of
+  20,000 draws (46 % of rectified-logistic `late` curves). Such a curve is redrawn **within its family and
+  recruitment-moment case** (`axes.sample_visible_curve`), so the declared family and case weights hold exactly and
+  noise-only curves stay at the declared 5 % (`beyond`). The cost: within `late` and `early`, the draws shift toward a
+  visible rise. The number of redraws is recorded per task (`n_resampled`).
+- **Grid rounding.** `round(linspace(…))` is computed as round-half-up in integer arithmetic, equal to Python's `round`
+  for every declared K and free of floating-point error.
+
 ## Tests the generator must pass (plan Steps 2–3)
 
 | Test | Check |
 |---|---|
 | Equations | numpy rectified-logistic and logistic with 5 parameters equal `hbmep.functional` to 1e-10 (fixture made once in `pfns4neurostim-hbmep`) |
 | Half-maximal intensity | recovered from sampled parameters (Eq. 4.1.6) to 1e-8 |
-| Monotonicity | Gaussian-process-warp curves are non-decreasing on the grid; the warp keeps u(s) = s |
+| Monotonicity (generator version 2) | Gaussian-process-warp curves are non-decreasing on the grid; the warp keeps u(s) = s |
 | Signal-to-noise | achieved within 0.5 dB of target, median over 1,000 draws |
 | Recruitment-moment shares | empirical shares within 2 % of the weights over 10,000 draws, for every family |
 | Gamma at zero rise | a curve with offset 0 and a never-recruited curve sample without NaN, Inf or division by zero |

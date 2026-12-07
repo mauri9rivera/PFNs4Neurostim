@@ -92,7 +92,7 @@ def test_log_uniform_ranges_are_positive(cfg: dict[str, Any], keys: tuple[str, .
 
 def test_declared_session_answers(cfg: dict[str, Any]) -> None:
     """The values the user chose on 2026-12-07 (decisions_2026-12-07.md and the Step 1 confirmations)."""
-    assert cfg["family"]["weights"] == {"rectified_logistic": 0.4, "logistic5": 0.3, "gp_warp": 0.3}
+    assert cfg["family"]["weights"] == {"rectified_logistic": 0.5, "logistic5": 0.5, "gp_warp": 0.0}
     assert cfg["recruitment_moment"]["weights"] == {"in_range": 0.80, "late": 0.10, "beyond": 0.05, "early": 0.05}
     assert cfg["context_size"]["weights"] == {"scarce": 0.5, "budget": 0.3, "dense": 0.2}
     assert cfg["placement"]["weights"] == {"grid": 0.5, "uniform": 0.5, "clustered": 0.0}

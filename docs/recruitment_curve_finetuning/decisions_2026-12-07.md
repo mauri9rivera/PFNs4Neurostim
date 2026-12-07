@@ -55,6 +55,23 @@ threshold and the seeds.
 `configs/experiment/` must load through a registered loader, which only exists from Step 6. A separate file also makes
 each ablation arm a committed sibling file.
 
+## After Step 1: logistic families only in the minimal first version (same day)
+
+Before any generator code or real-data comparison, the user removed the monotone Gaussian-process warp from the minimal
+first version: "the MVP generator starts with only the logistic curves family; we'll add the GP as family in a
+subsequent version, to evaluate whether adding GP to this finetuned TFM adds value for recruitment curve
+modelization". Asked how to reweight, the answer was **rectified-logistic / logistic with 5 parameters = 0.5 / 0.5**,
+with the Gaussian-process warp kept in the YAML at weight 0. It returns as generator version 2 (plan Stage 3, Step 16,
+experiment 3). This supersedes Step 1 confirmation 4 (0.4 / 0.3 / 0.3); the warp lengthscale range stays declared.
+
+## Step 2 review: flat-in-range curves (same day)
+
+Composing the Step 2 modules on the declared config, 3.7 % of 20,000 draws had a mean flat on [0, 1] (mostly
+rectified-logistic `late` curves whose threshold lands above 1, and `early` curves on their plateau), which the noise
+solve cannot handle. Offered floor-only noise, resampling, or a signal-to-noise ratio referenced to the full rise, the
+user chose **resample the curve**. It is redrawn within its family and recruitment-moment case, so the declared weights
+hold; `late` and `early` draws shift toward a visible rise ([generator_spec.md § Conventions fixed in Step 2](generator_spec.md#conventions-fixed-in-step-2)).
+
 ## Changes to earlier decisions
 
 These override parts of the idea document's "Decided so far" (2026-12-05) and must be recorded by the research log of

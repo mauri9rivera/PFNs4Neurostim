@@ -43,15 +43,18 @@ go / no-go. Then low-rank adaptation, the epiplexity ablations, and the fitted-p
 
 ## Module map (planned)
 
-Only `configs/generator/recruitment_prior_mvp.yaml` and its test
-`tests/data/test_recruitment_prior_config.py` exist so far (Step 1); everything else is planned. Paths follow the package layout of `CLAUDE.md` §5. Each step of [plan.md](plan.md) names the
+Built so far: the declared config `configs/generator/recruitment_prior_mvp.yaml` (Step 1), and
+`data/recruitment_prior/{sampling,families,axes,noise,placement}.py` with `tests/data/test_recruitment_prior_*.py`, the
+hbMEP parity fixture `tests/data/fixtures/hbmep_functional_parity.npz` and its script
+`scripts/make_hbmep_parity_fixture.py` (Step 2). Everything else is planned. Paths follow the package layout of `CLAUDE.md` §5. Each step of [plan.md](plan.md) names the
 files it creates.
 
 ```
 src/pfns4neurostim/
 ├── data/recruitment_prior/              ← the synthetic generator (main environment, numpy only)
 │   ├── __init__.py                      ← public interface: RecruitmentPriorConfig, sample_curve_task, write_shards
-│   ├── families.py                      ← curve shapes: rectified-logistic, logistic with 5 parameters, monotone Gaussian-process warp
+│   ├── families.py                      ← curve shapes: rectified-logistic, logistic with 5 parameters (Gaussian-process warp: version 2)
+│   ├── sampling.py                      ← shared primitives: draw an option by weight, uniform / log-uniform draws, fail-fast checks
 │   ├── axes.py                          ← one sampler per named generator axis (recruitment moment, steepness, noise, context size, placement, …)
 │   ├── noise.py                         ← Gamma noise with additive floor; solve noise scale for a target signal-to-noise ratio (decibels)
 │   ├── placement.py                     ← intensity placement modes: nested equispaced grid with repeats, uniform random (clustered: later)

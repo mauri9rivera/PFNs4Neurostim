@@ -17,6 +17,9 @@
 #   * user, Step 1 confirmations 2026-12-07: off-range split late / beyond / early = 0.10 / 0.05 / 0.05; query trials
 #     uniform random only (dense-around-the-rise kept at weight 0); floor share of the noise variance drawn per curve in
 #     [0.1, 0.9]; family weights 0.4 / 0.3 / 0.3 and warp lengthscale [0.05, 0.5].
+#   * user, 2026-12-07, before any generator code or real-data comparison: the minimal first version uses the two
+#     logistic families only, rectified-logistic / logistic-5 = 0.5 / 0.5. The Gaussian-process warp is kept here at
+#     weight 0 and added in a later generator version, to test whether it adds value for recruitment-curve modelling.
 #   * declared here from first principles (not from data), marked "first principles" below: rectified-logistic
 #     inflection range, logistic-5 asymmetry range, Gamma c1/c2 ratio range, floor coefficient of variation, beyond-range
 #     floor scale, grid level set and repeat cap, query count, grid resolution, flat-context threshold, seeds.
@@ -32,9 +35,10 @@ validation_seed: 43           # held-out synthetic validation tasks use a disjoi
 
 # Axis 1: shape family ------------------------------------------------------------------------------------------------
 family:
-  weights: {rectified_logistic: 0.4, logistic5: 0.3, gp_warp: 0.3}
+  weights: {rectified_logistic: 0.5, logistic5: 0.5, gp_warp: 0.0}   # gp_warp off until the next generator version
   rectified_logistic:
-    eps: 1.0e-3                         # hbMEP StandardHB rectifier smoothing (hbmep.model.standard.EPS)
+    eps: 1.0e-3                         # hbMEP StandardHB rectifier smoothing (hbmep.model.standard.EPS), as a fraction
+                                        # of the rise h (the curve passes eps * h; equal to hbMEP at h = 1)
     inflection_over_rise: [0.05, 5.0]   # v / h, log-uniform (first principles: from a sharp corner to a slow onset)
   logistic5:
     asymmetry: [0.2, 5.0]               # v, log-uniform; v = 1 is the logistic with 4 parameters (first principles)
