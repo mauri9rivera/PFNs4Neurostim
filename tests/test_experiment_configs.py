@@ -15,6 +15,7 @@ from pfns4neurostim.experiments.bed_reconstruction import load_bed_reconstructio
 from pfns4neurostim.experiments.bed_screening import load_bed_screening_config
 from pfns4neurostim.experiments.drift_diagnostics import load_drift_diagnostics_config
 from pfns4neurostim.experiments.drift_forecast import load_drift_forecast_config
+from pfns4neurostim.analysis.drift_noise import load_drift_noise_config
 from pfns4neurostim.experiments.mechanism import load_mechanism_config
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -34,6 +35,8 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
         load_drift_diagnostics_config(path)
     elif os.path.basename(path).startswith("drift_forecast_"):
         load_drift_forecast_config(path)
+    elif os.path.basename(path).startswith("drift_synthetic_noise_"):
+        load_drift_noise_config(path)
     else:
         cfg = load_experiment_config(path)
         assert cfg.models, f"{path}: no models"

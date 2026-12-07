@@ -153,10 +153,20 @@ def test_origins_for() -> None:
 
 def test_window_ground_truth_and_clipping() -> None:
     trials = pd.DataFrame({"j": [0, 1, 2, 3, 4, 5, 6], "electrode": [0, 1, 0, 1, 0, 2, 0], "y": [1.0, 5, 3, 7, 5, 9, 100]})
-    # hits within +-2 stimulations of j = 2: j 0..4
-    np.testing.assert_allclose(df_mod.window_ground_truth(trials, 2, 4, 2), [3.0, 6.0, np.nan, np.nan])
-    # +-2 of j = 6: j 4..8, clipped to the hits that exist (4, 5, 6)
-    np.testing.assert_allclose(df_mod.window_ground_truth(trials, 6, 4, 2), [(5 + 100) / 2, np.nan, 9.0, np.nan])
+    # inclusive bounds [0, 4]: the hits of j = 0..4
+    np.testing.assert_allclose(df_mod.window_ground_truth(trials, 0, 4, 4), [3.0, 6.0, np.nan, np.nan])
+    # bounds [4, 8], clipped to the hits that exist (4, 5, 6)
+    np.testing.assert_allclose(df_mod.window_ground_truth(trials, 4, 8, 4), [(5 + 100) / 2, np.nan, 9.0, np.nan])
+    # the symmetric bounds of the in-vivo rule (+-half of a centre) reproduce the pre-bounds result exactly
+    assert df_mod.symmetric_window(2, 2) == (0, 4)
+    rng = np.random.default_rng(0)
+    many = pd.DataFrame({"j": np.arange(300), "electrode": rng.integers(0, 6, 300), "y": rng.random(300)})
+    for centre, half in ((0, 40), (150, 40), (299, 128), (64, 0)):
+        old = many[(many["j"] - centre).abs() <= half]
+        sums = np.bincount(old["electrode"], weights=old["y"], minlength=6)
+        counts = np.bincount(old["electrode"], minlength=6)
+        np.testing.assert_array_equal(df_mod.window_ground_truth(many, *df_mod.symmetric_window(centre, half), 6),
+                                      np.where(counts > 0, sums / np.maximum(counts, 1), np.nan))
 
 
 def test_electrode_choice_pick_and_regret() -> None:
@@ -319,7 +329,7 @@ def test_electrode_choice_columns_use_the_window_ground_truth(tmp_path: Path) ->
     assert (o["pick"] == 3).all()
     ch = df_mod.build_channels(sessions()["synthA"], ["m0"], WINDOW)[0]
     r = o[(o["implant"] == "synthA") & (o["muscle"] == "m0") & (o["origin"] == 2)].iloc[0]
-    gt = df_mod.window_ground_truth(ch.trials, 3 * WINDOW, 6, WINDOW)      # origin 2: T + 1 = 3 W
+    gt = df_mod.window_ground_truth(ch.trials, *df_mod.symmetric_window(3 * WINDOW, WINDOW), 6)   # origin 2: T + 1 = 3 W
     assert r["regret_rel"] == pytest.approx((gt.max() - gt[3]) / (gt.max() - gt.min()))
 
 
@@ -423,6 +433,41 @@ def test_cell_identity_fields(tmp_path: Path) -> None:
                           "model_version", "params", "scores", "window", "seed", "device"}
     assert set(ident["scores"]) == {"crps_levels", "log_score_bins", "log_score_floor"}
     assert len({cell_key(s.identity) for s in specs}) == len(specs)
+
+
+#: Cell identities and keys captured from the code BEFORE the synthetic arm was added (2026-12-07): the in-vivo cache
+#: (``output/cells/spinal/drift_forecast``) stays valid only while these never change.
+PRE_SYNTHETIC_FIXTURE_IDENTITY: dict[str, Any] = {
+    "cache_version": 2, "data_cohort": "spinal-ordered-2026-11-25", "device": "cpu", "experiment": "drift_forecast",
+    "implant": "synthA", "model": "gp_static", "model_version": "fake-1:gp_static:[('bias', 0.30000000000000004)]",
+    "muscle": "m0", "origin": 2, "params": {"bias": 0.30000000000000004}, "response": "evoked",
+    "scores": {"crps_levels": 1000, "log_score_bins": 10, "log_score_floor": 1e-12}, "seed": 42, "window": 6}
+PRE_SYNTHETIC_FIXTURE_KEYS: dict[str, str] = {"gp_static": "ef389bce03f4", "tabpfn_v2_5_t": "bfef1ac9c3af"}
+PRE_SYNTHETIC_REAL_CONFIG_KEYS: dict[str, str] = {"gp_static": "2f798a14614f", "tabpfn_v2_5_t": "e795abe973a7"}
+
+
+def test_spinal_cell_identity_is_byte_identical_to_the_pre_synthetic_code(tmp_path: Path) -> None:
+    """Guards the in-vivo cache: dict, key and cache path of a spinal cell must not move (no cache-version bump)."""
+    cfg = df_mod.load_drift_forecast_config(write_config(tmp_path))
+    ch = df_mod.build_channels(sessions()["synthA"], ["m0"], WINDOW)
+    versions = {m: fake_version(m, cfg.raw["models"][m]) for m in cfg.model_keys}
+    specs = {(s.model, s.origin): s for s in df_mod.enumerate_cells(cfg, ch, versions)}
+    assert specs[("gp_static", 2)].identity == PRE_SYNTHETIC_FIXTURE_IDENTITY
+    for model, key in PRE_SYNTHETIC_FIXTURE_KEYS.items():
+        assert cell_key(specs[(model, 2)].identity) == key
+    # the real, unmodified spinal YAML (its own params and devices; one line, `dataset: spinal`, was added to it)
+    real = df_mod.load_drift_forecast_config(str(CONFIG), [f"window={WINDOW}"])
+    real_ch = df_mod.build_channels(make_session("rat3_C6_300uA", ["m0"], 5, 0), ["m0"], WINDOW)
+    real_specs = {(s.model, s.origin): s for s in df_mod.enumerate_cells(
+        real, real_ch, {m: f"v:{m}" for m in real.model_keys})}
+    for model, key in PRE_SYNTHETIC_REAL_CONFIG_KEYS.items():
+        assert cell_key(real_specs[(model, 1)].identity) == key
+    assert "truth_scores" not in real_specs[("gp_static", 1)].identity
+    # the cache path segment: <cells_root>/spinal/drift_forecast/<key>.json
+    run_fake(cfg, [])
+    root = tmp_path / "cells" / "spinal" / "drift_forecast"
+    assert (root / f"{PRE_SYNTHETIC_FIXTURE_KEYS['gp_static']}.json").is_file()
+    assert cfg.run_dir == str(tmp_path / "out" / "spinal" / "baseline")
 
 
 def test_lanes_compute_cells_without_tables_then_a_plain_run_assembles(tmp_path: Path) -> None:

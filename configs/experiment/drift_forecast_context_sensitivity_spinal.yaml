@@ -39,6 +39,7 @@
 # Models, scores, origins, window, devices and response: identical to drift_forecast_spinal.yaml (same params, so the
 # same model_version).
 experiment: drift_forecast
+dataset: spinal           # spinal (recorded sessions) | synthetic (drift_forecast_synthetic.yaml)
 implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
 muscles: null
 response: evoked

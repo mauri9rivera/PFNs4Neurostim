@@ -7,6 +7,7 @@
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --set implants=[rat3_C6_300uA] tag=c6
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --replot
     python -m pfns4neurostim drift_forecast --run-dir output/drift/spinal/baseline --replot
+    python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_synthetic.yaml --set synthetic.n_draws=2
 
 Time is the stimulation delivery index ``j`` (every model reads ``t = j``). The session is cut into consecutive windows
 of ``window`` stimulations (64: one rat3 sweep; rat1 / rat2 have no sweeps, so a window is only a stretch of time). For
@@ -18,15 +19,25 @@ by every model. Scores (CRPS, causal-bin log score, PIT) are computed through
 ``models/forecast.py`` runs here. Electrode choice (argmax of the predicted mean over the grid at ``t = T + 1``) is
 scored against each electrode's mean over its hits within ``+-gt_window_stimulations`` of ``T + 1``.
 
+**Datasets.** ``dataset: spinal`` reads the recorded sessions; ``dataset: synthetic`` generates the benchmark of
+``data/synthetic_drift.py`` (exact truth E[y | electrode, j]; task-plan Step 16), one implant per scenario x delivery
+protocol and one channel per prior draw. A synthetic run adds, per target, the expected CRPS and log score under the known
+noise (``obs``: ``exp_crps``, ``exp_log_score``), the truth ``mu`` and the error ``mean_err = mean - mu``, and, per origin,
+the pick regret against the exact truth at ``T + 1`` (``regret_true``) and against the future-only window
+``[T + 1, T + gt_future_window_stimulations]`` (``regret_future``), each with a ``*_has_gt`` flag; ``regret_rel`` stays the
+symmetric in-vivo window. The spinal tables have exactly the columns they had before (no cache-version bump: the spinal
+cell identity is unchanged).
+
 **Cells.** One cell = (implant, muscle, model, origin), cached through :mod:`pfns4neurostim.evaluation.cache` under
-``<cells_root>/spinal/drift_forecast/``; a re-run resumes, and ``implants`` / ``muscles`` / ``run_models`` split a run
-over jobs. Cell identity: the cache version, the loader cohort, the response rule, implant, muscle, origin, the model key,
+``<cells_root>/<dataset>/drift_forecast/``; a re-run resumes, and ``implants`` / ``muscles`` / ``run_models`` split a run
+over jobs. Cell identity: the cache version, the data cohort (the loader's for spinal; the generator's plus a digest of the whole
+``synthetic`` block for synthetic, which also adds ``truth_scores``), the response rule, implant, muscle, origin, the model key,
 its version string and params, the score settings, the window length, the base seed and the model's device
 (``model_devices``, else ``device``); for bar-predictive (TabPFN) rows also
 the levels of the stored central-interval quantiles (``obs`` columns ``q_lo`` / ``q_hi``; Gaussian rows derive theirs
 from the mean and SD).
 
-Writes ``<output_root>/spinal/<tag>/``: ``config.yaml`` (resolved, with the loader cohort and model versions) and
+Writes ``<output_root>/<dataset>/<tag>/``: ``config.yaml`` (resolved, with the loader cohort and model versions) and
 ``tables/`` (``obs.csv.gz``, ``origins.csv``, ``channel_scores.csv``, ``channel_contrasts.csv``, ``contrasts.csv``,
 ``pit_hist.csv``, ``grid.csv.gz``: each cell's predicted mean over the whole electrode grid at ``t = T + 1``). A run writes no figures; ``--replot`` (module ``drift_forecast_figures``) rebuilds ``figures/`` from
 the tables, fitting nothing (the *Within-session drift tracking* figure itself is task-plan Step 7). Nothing here is a
@@ -41,7 +52,7 @@ import os
 import time
 import warnings
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 import pandas as pd
@@ -56,16 +67,25 @@ from ..evaluation.cache import CellStore, cell_key, load_cell
 from ..models.forecast import DRIFT_MODEL_KEYS, DRIFT_PREDICTIVE_KIND, DriftForecaster
 from ..seeding import rng_for, seed_for, set_seed
 
+if TYPE_CHECKING:  # the generator module is imported lazily (:func:`synthetic_module`)
+    from ..data.synthetic_drift import NoiseModel
+
 __all__ = [
     "DRIFT_FORECAST_CACHE_VERSION",
     "DriftForecastConfig",
+    "DriftSession",
     "ChannelData",
     "CellSpec",
     "load_drift_forecast_config",
     "origins_for",
     "scale_xy",
+    "symmetric_window",
     "window_ground_truth",
     "electrode_choice",
+    "data_cohort",
+    "load_sessions",
+    "check_channels_match_dataset",
+    "observation_quantiles",
     "build_channels",
     "band_levels",
     "enumerate_cells",
@@ -80,16 +100,21 @@ __all__ = [
 DRIFT_FORECAST_CACHE_VERSION: int = 2       # 2: stimulation-index time axis (2026-11-28)
 #: Tables written gzipped (the per-target and per-electrode ones).
 GZ_TABLES: frozenset[str] = frozenset({"obs", "grid"})
-_DATASET: str = "spinal"
+#: Data sources: the recorded spinal sessions, or the synthetic benchmark (``data/synthetic_drift.py``; exact truth).
+DATASETS: tuple[str, ...] = ("spinal", "synthetic")
 _CELL_EXPERIMENT: str = "drift_forecast"
 _KEYS: dict[str, set[str]] = {
-    "": {"experiment", "implants", "muscles", "response", "data_root", "output_root", "cells_root", "tag", "seed",
-         "device", "model_devices", "accept_devices", "window", "origins", "gt_window_stimulations", "run_models", "models", "contrasts",
-         "scores", "bootstrap", "context_sampling"},
+    "": {"experiment", "dataset", "synthetic", "implants", "muscles", "response", "data_root", "output_root", "cells_root",
+         "tag", "seed", "device", "model_devices", "accept_devices", "window", "origins", "gt_window_stimulations",
+         "gt_future_window_stimulations", "run_models", "models", "contrasts", "scores", "bootstrap", "context_sampling"},
     "origins": {"first", "stride"},
-    "scores": {"crps_levels", "log_score_bins", "log_score_floor", "pit_bins", "pit_coverage"},
+    "scores": {"crps_levels", "log_score_bins", "log_score_floor", "pit_bins", "pit_coverage", "expected_quantiles"},
     "bootstrap": {"n_boot", "ci_level"},
 }
+#: Keys of :data:`_KEYS` that only the synthetic dataset has: required there, and absent (or null) for spinal runs, so
+#: the pre-registered spinal configs stay as they were.
+_SYNTHETIC_ONLY_KEYS: dict[str, set[str]] = {"": {"synthetic", "gt_future_window_stimulations"},
+                                             "scores": {"expected_quantiles"}}
 _CONTRAST_KEYS: set[str] = {"a", "b", "role"}
 _SAMPLING_KEYS: set[str] = {"method", "n_per_window", "n_draws", "include_full_array"}
 #: Version of the context-sampling scheme (in the cell identity of every subsampled cell).
@@ -111,8 +136,18 @@ class DriftForecastConfig:
     raw: dict[str, Any]
 
     @property
+    def dataset(self) -> str:
+        """Data source: ``'spinal'`` (recorded sessions) or ``'synthetic'`` (the generated benchmark)."""
+        return str(self.raw["dataset"])
+
+    @property
     def run_dir(self) -> str:
-        return os.path.join(str(self.raw["output_root"]), _DATASET, str(self.raw["tag"]))
+        return os.path.join(str(self.raw["output_root"]), self.dataset, str(self.raw["tag"]))
+
+    @property
+    def data_cohort(self) -> str:
+        """Cohort stamp of this run's data (:func:`data_cohort`)."""
+        return data_cohort(self.dataset, self.raw.get("synthetic"))
 
     @property
     def seed(self) -> int:
@@ -137,7 +172,7 @@ class DriftForecastConfig:
             if device == spec.identity["device"]:
                 continue
             identity = {**spec.identity, "device": device}
-            cell = load_cell(root, _DATASET, _CELL_EXPERIMENT, cell_key(identity), identity)
+            cell = load_cell(root, self.dataset, _CELL_EXPERIMENT, cell_key(identity), identity)
             if cell is not None:
                 return {**cell[0], "device": device}, cell[1]
         return None
@@ -150,14 +185,18 @@ class DriftForecastConfig:
 
 
 def _check_keys(raw: dict[str, Any], path: str) -> None:
-    """Raise on an unknown or missing key in any scope of the config."""
+    """Raise on an unknown or missing key in any scope of the config.
+
+    The synthetic-only keys (:data:`_SYNTHETIC_ONLY_KEYS`) are allowed everywhere but required nowhere here:
+    :func:`_check_dataset_keys` requires them for the synthetic dataset and forbids them for spinal.
+    """
     for scope, allowed in _KEYS.items():
         node: Any = raw
         for part in [p for p in scope.split(".") if p]:
             node = node.get(part, {}) if isinstance(node, dict) else {}
         if not isinstance(node, dict):
             raise ValueError(f"{path}: {scope!r} must be a mapping.")
-        unknown, missing = set(node) - allowed, allowed - set(node)
+        unknown, missing = set(node) - allowed, allowed - _SYNTHETIC_ONLY_KEYS.get(scope, set()) - set(node)
         if unknown:
             raise ValueError(f"{path}: unknown key(s) {sorted(unknown)} under {scope or 'top level'!r}.")
         if missing:
@@ -188,6 +227,7 @@ def load_drift_forecast_config(path: str, overrides: Sequence[str] | None = None
     _check_keys(raw, path)
     if raw["experiment"] != "drift_forecast":
         raise ValueError(f"{path}: experiment must be 'drift_forecast', got {raw['experiment']!r}.")
+    _check_dataset_keys(raw, path)
     if raw["response"] not in ("evoked", "filtered"):
         raise ValueError(f"{path}: response must be 'evoked' or 'filtered', got {raw['response']!r}.")
     if not raw["implants"]:
@@ -224,6 +264,35 @@ def load_drift_forecast_config(path: str, overrides: Sequence[str] | None = None
     return DriftForecastConfig(copy.deepcopy(raw))
 
 
+def _check_dataset_keys(raw: dict[str, Any], path: str) -> None:
+    """Validate ``dataset`` and the keys that depend on it.
+
+    The inner keys of ``synthetic`` are validated by the generator (``data/synthetic_drift.py``), not here.
+
+    Raises:
+        ValueError: On an unknown dataset; for ``spinal``, a synthetic-only key that is set; for ``synthetic``, a missing or
+            malformed ``synthetic`` block, future window or ``scores.expected_quantiles``, or a ``context_sampling`` block
+            (the Sobol subsampling is an in-vivo analysis).
+    """
+    dataset = raw["dataset"]
+    if dataset not in DATASETS:
+        raise ValueError(f"{path}: dataset must be one of {list(DATASETS)}, got {dataset!r}.")
+    given = {f"{scope}.{key}" if scope else key: (raw if not scope else raw[scope]).get(key)
+             for scope, keys in _SYNTHETIC_ONLY_KEYS.items() for key in keys}
+    if dataset == "spinal":
+        stray = sorted(name for name, value in given.items() if value is not None)
+        if stray:
+            raise ValueError(f"{path}: {stray} only apply to dataset 'synthetic' (leave them out of a spinal config).")
+        return
+    if not isinstance(given["synthetic"], dict) or not given["synthetic"]:
+        raise ValueError(f"{path}: dataset 'synthetic' needs a non-empty synthetic: block.")
+    for name in ("gt_future_window_stimulations", "scores.expected_quantiles"):
+        if not isinstance(given[name], int) or isinstance(given[name], bool) or given[name] < 1:
+            raise ValueError(f"{path}: {name} must be an integer >= 1 for dataset 'synthetic', got {given[name]!r}.")
+    if raw["context_sampling"] is not None:
+        raise ValueError(f"{path}: context_sampling is only available for dataset 'spinal'.")
+
+
 def _check_context_sampling(block: Any, path: str) -> None:
     """Validate ``context_sampling``: null (whole array) or a Sobol block.
 
@@ -245,6 +314,37 @@ def _check_context_sampling(block: Any, path: str) -> None:
         raise ValueError(f"{path}: context_sampling.include_full_array must be true or false.")
 
 
+class DriftSession(Protocol):
+    """What the harness reads of one implant in delivery order: a recorded spinal session or a synthetic one.
+
+    :class:`~pfns4neurostim.data.loaders.spinal_ordered.OrderedSpinalSession` and
+    :class:`~pfns4neurostim.data.synthetic_drift.SyntheticDriftSession` both satisfy it. A synthetic session also carries
+    ``truth`` (``{muscle: [J, E]}``, the expected response E[y | x, j]) and ``noise`` (its observation model), which
+    :func:`build_channels` picks up when present.
+    """
+
+    @property
+    def implant(self) -> str:
+        """Implant id."""
+        ...
+
+    @property
+    def emg_names(self) -> tuple[str, ...]:
+        """EMG channels (muscles; for the synthetic benchmark, prior draws), in file order."""
+        ...
+
+    @property
+    def ch2xy(self) -> np.ndarray:
+        """Grid coordinates of each electrode, shape [E, 2]."""
+        ...
+
+    @property
+    def trials(self) -> pd.DataFrame:
+        """Long table, one row per stimulation ``j`` and channel (columns ``muscle``, ``j``, ``electrode``, ``p0``,
+        ``p1``, ``y``, ...)."""
+        ...
+
+
 @dataclass(frozen=True)
 class ChannelData:
     """One EMG channel (implant x muscle) of one session, ready to forecast.
@@ -253,9 +353,14 @@ class ChannelData:
         implant: Implant id.
         muscle: Muscle name.
         trials: The channel's trial rows in delivery order (columns ``j``, ``window`` = ``j // window``,
-            ``electrode``, ``y``, ...), index reset.
+            ``electrode``, ``y``, ...; a synthetic channel also ``mu``, the truth E[y | electrode, j] of the trial),
+            index reset.
         X: MinMax-scaled electrode positions of every trial, shape [N, 2].
         grid_X: MinMax-scaled positions of every electrode of the array, shape [E, 2] (row ``e`` = electrode ``e``).
+        truth: Synthetic channels only: the expected response E[y | electrode, j] of every electrode at every stimulation,
+            shape [J, E]; ``None`` for a recorded channel.
+        noise: Synthetic channels only: the observation model (``signal_from_truth`` and ``ppf``); ``None`` for a recorded
+            channel.
     """
 
     implant: str
@@ -263,6 +368,8 @@ class ChannelData:
     trials: pd.DataFrame
     X: np.ndarray
     grid_X: np.ndarray
+    truth: np.ndarray | None = None
+    noise: "NoiseModel | None" = None
 
     @property
     def last_window(self) -> int:
@@ -313,6 +420,8 @@ def scale_xy(points: np.ndarray, grid: np.ndarray) -> np.ndarray:
     return (points - lo) / (hi - lo)                                               # [M, 2]
 
 
+#: Relative tolerance of the check that a synthetic channel's ``mu`` column is its truth map at the delivered trials.
+_TRUTH_RTOL: float = 1e-9
 #: Name under which :func:`~pfns4neurostim.seeding.seed_for` seeds a channel's Sobol context stream.
 CONTEXT_SEED_NAME: str = "drift_context_sobol"
 
@@ -381,10 +490,10 @@ def origins_for(last_window: int, first: int, stride: int) -> list[int]:
     return list(range(first, last_window, stride))
 
 
-def build_channels(
-    session: spinal_ordered.OrderedSpinalSession, muscles: Sequence[str] | None, window: int
-) -> list[ChannelData]:
+def build_channels(session: DriftSession, muscles: Sequence[str] | None, window: int) -> list[ChannelData]:
     """Split a session into its EMG channels, each trial tagged with its window ``j // window``.
+
+    A session with ``truth`` and ``noise`` attributes (synthetic) gives each channel its truth map and noise model.
 
     Args:
         session: One implant in delivery order.
@@ -395,7 +504,8 @@ def build_channels(
         One :class:`ChannelData` per kept muscle, in file order.
 
     Raises:
-        ValueError: If a requested muscle is not in the session.
+        ValueError: If a requested muscle is not in the session, a synthetic channel lacks a truth map or a ``mu`` column,
+            or its ``mu`` is not the truth map at the delivered trials.
     """
     wanted = list(session.emg_names) if muscles is None else list(muscles)
     unknown = [m for m in wanted if m not in session.emg_names]
@@ -407,24 +517,60 @@ def build_channels(
         df = session.trials[session.trials["muscle"] == muscle].sort_values("j").reset_index(drop=True)
         df = df.assign(window=df["j"] // window)
         X = scale_xy(df[["p0", "p1"]].to_numpy(float), session.ch2xy)               # [N, 2]
-        out.append(ChannelData(session.implant, muscle, df, X, grid_X))
+        truth, noise = _synthetic_parts(session, muscle, df)
+        out.append(ChannelData(session.implant, muscle, df, X, grid_X, truth, noise))
     return out
 
 
-def window_ground_truth(trials: pd.DataFrame, centre: int, n_electrodes: int, half_width: int) -> np.ndarray:
-    """Per-electrode ground truth: the mean of each electrode's hits within ``+-half_width`` stimulations of ``centre``.
+def _synthetic_parts(
+    session: DriftSession, muscle: str, df: pd.DataFrame
+) -> tuple[np.ndarray | None, "NoiseModel | None"]:
+    """The truth map and noise model of one synthetic channel, or ``(None, None)`` for a recorded session.
+
+    Raises:
+        ValueError: If the session has ``truth`` / ``noise`` but this muscle has no truth map, the trials have no ``mu``
+            column, or ``mu`` differs from ``truth[j, electrode]`` on the delivered trials (the two must be the same
+            expected response, or the exact scores and the regret against the truth would disagree).
+    """
+    truth_map, noise = getattr(session, "truth", None), getattr(session, "noise", None)
+    if truth_map is None and noise is None:
+        return None, None
+    if truth_map is None or noise is None or muscle not in truth_map or "mu" not in df:
+        raise ValueError(f"{session.implant}/{muscle}: a synthetic channel needs a truth map, a noise model and a 'mu' column")
+    truth = np.asarray(truth_map[muscle], dtype=float)                              # [J, E]
+    j, e = df["j"].to_numpy(int), df["electrode"].to_numpy(int)                     # [N] each
+    if not np.isfinite(truth).all() or not np.allclose(df["mu"].to_numpy(float), truth[j, e], rtol=_TRUTH_RTOL, atol=0.0):
+        raise ValueError(f"{session.implant}/{muscle}: the trials' mu is not truth[j, electrode]")
+    return truth, noise
+
+
+def symmetric_window(centre: int, half_width: int) -> tuple[int, int]:
+    """Inclusive bounds ``[centre - half_width, centre + half_width]`` of the in-vivo symmetric ground-truth window.
+
+    Args:
+        centre: Stimulation index the ground truth describes (``T + 1`` for origin ``T``).
+        half_width: Half width in stimulations (``gt_window_stimulations``).
+
+    Returns:
+        ``(lo, hi)``.
+    """
+    return centre - half_width, centre + half_width
+
+
+def window_ground_truth(trials: pd.DataFrame, lo: int, hi: int, n_electrodes: int) -> np.ndarray:
+    """Per-electrode ground truth: the mean of each electrode's hits at stimulations ``lo <= j <= hi``.
 
     Args:
         trials: The channel's trials (columns ``j``, ``electrode``, ``y``).
-        centre: Stimulation index the ground truth describes (``T + 1`` for origin ``T``).
+        lo: First stimulation of the window (inclusive).
+        hi: Last stimulation of the window (inclusive).
         n_electrodes: Number of electrodes of the array.
-        half_width: Half width in stimulations.
 
     Returns:
         Mean ``y`` of each electrode over the window, shape [E]; NaN for an electrode with no hit in it (flagged by the
         caller, never imputed).
     """
-    w = trials[(trials["j"] - centre).abs() <= half_width]
+    w = trials[(trials["j"] >= lo) & (trials["j"] <= hi)]
     sums = np.bincount(w["electrode"].to_numpy(int), weights=w["y"].to_numpy(float), minlength=n_electrodes)  # [E]
     counts = np.bincount(w["electrode"].to_numpy(int), minlength=n_electrodes)                                # [E]
     return np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
@@ -468,6 +614,57 @@ def band_levels(cfg: DriftForecastConfig) -> tuple[float, float]:
     return (1.0 - c) / 2.0, (1.0 + c) / 2.0
 
 
+def check_channels_match_dataset(cfg: DriftForecastConfig, channels: Sequence[ChannelData]) -> None:
+    """Fail fast unless every channel has what the dataset needs: truth and noise (synthetic) or neither (spinal).
+
+    Args:
+        cfg: Resolved config.
+        channels: The run's channels.
+
+    Raises:
+        RuntimeError: On the first channel whose truth map / noise model does not match ``cfg.dataset``.
+    """
+    for ch in channels:
+        if (ch.truth is None) != (ch.noise is None) or (cfg.dataset == "synthetic") == (ch.truth is None):
+            raise RuntimeError(f"{ch.implant}/{ch.muscle}: dataset {cfg.dataset!r} does not match the channel's truth map "
+                               f"({ch.truth is not None}) and noise model ({ch.noise is not None})")
+
+
+def synthetic_module() -> Any:
+    """The generator module ``data/synthetic_drift.py`` (imported lazily: a spinal run never needs it).
+
+    Returns:
+        The module; it provides ``COHORT`` and ``build_sessions(synthetic_block, seed)``.
+    """
+    from ..data import synthetic_drift  # noqa: PLC0415 - lazy
+
+    return synthetic_drift
+
+
+def data_cohort(dataset: str, synthetic: Mapping[str, Any] | None) -> str:
+    """Cohort stamp of a run's data, the data part of every cell identity.
+
+    Spinal: the loader's ``spinal_ordered.COHORT`` (unchanged, so the in-vivo cache stays valid). Synthetic: the
+    generator's ``COHORT`` plus a short digest of the whole resolved ``synthetic`` block, so a changed generator, noise or
+    scenario parameter can never reuse a stale cell (there is no global cache-version bump for it).
+
+    Args:
+        dataset: ``'spinal'`` or ``'synthetic'``.
+        synthetic: The run's ``synthetic`` block (required for ``'synthetic'``).
+
+    Returns:
+        The stamp.
+
+    Raises:
+        ValueError: On an unknown dataset or a synthetic dataset without its block.
+    """
+    if dataset == "spinal":
+        return spinal_ordered.COHORT
+    if dataset == "synthetic" and synthetic:
+        return f"{synthetic_module().COHORT}:{cell_key(synthetic)}"
+    raise ValueError(f"no data cohort for dataset {dataset!r} (synthetic needs its synthetic: block)")
+
+
 def enumerate_cells(
     cfg: DriftForecastConfig, channels: Sequence[ChannelData], versions: Mapping[str, str]
 ) -> list[CellSpec]:
@@ -483,6 +680,7 @@ def enumerate_cells(
     """
     o = cfg.raw["origins"]
     block = cfg.raw["context_sampling"]
+    cohort = cfg.data_cohort
     samplings: list[tuple[int, int] | None]
     if block is None:
         samplings = [None]
@@ -501,7 +699,7 @@ def enumerate_cells(
                 identity = {
                     "cache_version": DRIFT_FORECAST_CACHE_VERSION,
                     "experiment": _CELL_EXPERIMENT,
-                    "data_cohort": spinal_ordered.COHORT,
+                    "data_cohort": cohort,
                     "response": cfg.raw["response"],
                     "implant": ch.implant,
                     "muscle": ch.muscle,
@@ -516,7 +714,9 @@ def enumerate_cells(
                 }
                 if DRIFT_PREDICTIVE_KIND[model] == "bars":
                     identity["stored_quantiles"] = list(band_levels(cfg))
-                if sampling is not None:                                   # whole-array cells keep the baseline identity
+                if cfg.dataset == "synthetic":                             # the cell also stores its expected scores
+                    identity["truth_scores"] = {"expected_quantiles": int(cfg.raw["scores"]["expected_quantiles"])}
+                if sampling is not None:                                  # whole-array cells keep the baseline identity
                     identity["context_sampling"] = {"method": "sobol", "version": CONTEXT_SAMPLING_VERSION,
                                                     "n_per_window": sampling[0], "draw": sampling[1]}
                 out.append(CellSpec(ch, k, model, identity, sampling, mask))
@@ -601,6 +801,12 @@ def compute_cell(
     pit = fs.pit(pred, y_full)[:n_t]                                              # [Nt]
     outer = np.asarray(pred.in_outer_bucket(y_full), dtype=bool)[:n_t]            # [Nt]
     log_score, floored = log_score[:n_t], floored[:n_t]                           # [Nt]
+    expected = None
+    if ch.noise is not None:                                                      # synthetic: the exact expected scores
+        y_q = observation_quantiles(ch.noise, df.loc[tgt, "mu"].to_numpy(float), int(s["expected_quantiles"]))  # [Nt, Q]
+        y_q_full = np.vstack([y_q, np.repeat(mean[n_t:, None], y_q.shape[1], axis=1)])  # [Nt + E, Q] grid: placeholders
+        expected = tuple(a[:n_t] for a in fs.expected_score(pred, y_q_full, y_ctx, int(s["crps_levels"]),
+                                                            int(s["log_score_bins"]), float(s["log_score_floor"])))
     t_end = time.perf_counter()
 
     payload = {
@@ -623,7 +829,34 @@ def compute_cell(
         if q.shape != (n_t, 2) or not np.isfinite(q).all() or (q[:, 0] > q[:, 1]).any():
             raise RuntimeError(f"{spec.label}: band quantiles have shape {q.shape} or are non-finite / unordered")
         arrays["q_lo"], arrays["q_hi"] = q[:, 0], q[:, 1]
+    if expected is not None:
+        arrays["exp_crps"], arrays["exp_log_score"] = expected
     return payload, arrays
+
+
+def observation_quantiles(noise: "NoiseModel", truth: np.ndarray, n_quantiles: int) -> np.ndarray:
+    """Quantiles of the observation distribution at each trial, the nodes of the expected-score quadrature.
+
+    The levels are ``(q + 1/2) / n_quantiles`` (deterministic: no sampling noise in the expected scores).
+
+    Args:
+        noise: The synthetic observation model; its ``ppf`` takes the signal, ``noise.signal_from_truth(truth)``.
+        truth: Expected response E[y | electrode, j] of each trial (the ``mu`` column of the trials table), shape [N].
+        n_quantiles: Number of quantile levels Q.
+
+    Returns:
+        ``noise.ppf`` at the levels, shape [N, Q].
+
+    Raises:
+        RuntimeError: If the model returns another shape or a non-finite quantile.
+    """
+    u = (np.arange(n_quantiles, dtype=float) + 0.5) / n_quantiles                   # [Q]
+    signal = np.asarray(noise.signal_from_truth(truth), dtype=float)                # [N]
+    y_q = np.asarray(noise.ppf(u[None, :], signal[:, None]), dtype=float)           # [N, Q]
+    if y_q.shape != (signal.shape[0], n_quantiles) or not np.isfinite(y_q).all():
+        raise RuntimeError(f"noise.ppf returned shape {y_q.shape} / non-finite values for {signal.shape[0]} trials x "
+                           f"{n_quantiles} levels")
+    return y_q
 
 
 def bootstrap_mean_ci(values: np.ndarray, n_boot: int, ci_level: float, rng: np.random.Generator) -> tuple[float, float]:
@@ -682,6 +915,7 @@ def assemble_tables(
         RuntimeError: If two models of one channel were run on different origin sets, or a CRPS sum is not positive.
     """
     sc, half = cfg.raw["scores"], int(cfg.raw["gt_window_stimulations"])
+    synthetic = cfg.dataset == "synthetic"
     z_lo, z_hi = (float(stats.norm.ppf(u)) for u in band_levels(cfg))
     obs_parts, origin_rows, grid_parts = [], [], []
     origin_sets: dict[tuple[str, str, str], set[int]] = {}
@@ -689,23 +923,35 @@ def assemble_tables(
         ch, k, model = spec.channel, spec.origin, spec.model
         origin_sets.setdefault((ch.implant, ch.muscle, model), set()).add(k)
         q_lo, q_hi = _band_quantiles(spec, arr, z_lo, z_hi)
-        obs_parts.append(pd.DataFrame({
+        obs_row = {
             "implant": ch.implant, "muscle": ch.muscle, "model": model, "model_version": payload["model_version"],
             "origin": k, "window": k + 1, "j": arr["j"], "steps_ahead": arr["steps_ahead"],
             "electrode": arr["electrode"], "y": arr["y"],
             "mean": arr["mean"], "sd": arr["sd"], "crps": arr["crps"], "log_score": arr["log_score"],
             "log_floored": arr["log_floored"], "pit": arr["pit"], "outer": arr["outer"], "q_lo": q_lo, "q_hi": q_hi,
-        }))
+        }
         grid_mean = np.asarray(arr["grid_mean"], dtype=float)                       # [E] mean at t = T + 1
         grid_parts.append(pd.DataFrame({"implant": ch.implant, "muscle": ch.muscle, "model": model, "origin": k,
                                         "electrode": np.arange(grid_mean.size), "grid_mean": grid_mean}))
-        gt = window_ground_truth(ch.trials, (k + 1) * cfg.window, ch.grid_X.shape[0], half)   # [E] around T + 1
+        first_target = (k + 1) * cfg.window                                         # T + 1
+        n_e = ch.grid_X.shape[0]
+        gt = window_ground_truth(ch.trials, *symmetric_window(first_target, half), n_e)   # [E] around T + 1
         pick, pick_gt, regret, has_gt = electrode_choice(grid_mean, gt)
-        origin_rows.append({
+        row = {
             "implant": ch.implant, "muscle": ch.muscle, "model": model, "origin": k,
             "n_targets": payload["n_targets"], "crps_sum": payload["crps_sum"], "pick": pick, "pick_gt": pick_gt,
             "regret_rel": regret, "pick_has_gt": has_gt, "device": payload.get("device", spec.identity["device"]),
-        })
+        }
+        if synthetic:                                                               # the three-ground-truth audit
+            truth = ch.truth[arr["j"], arr["electrode"]]                            # [Nt] E[y | electrode, j] of each target
+            obs_row.update(mu=truth, mean_err=arr["mean"] - truth, exp_crps=arr["exp_crps"],
+                           exp_log_score=arr["exp_log_score"])
+            last_future = first_target + int(cfg.raw["gt_future_window_stimulations"]) - 1   # T + F, inclusive
+            for name, ground_truth in (("true", ch.truth[first_target]),                  # [E] E[y | electrode, T + 1]
+                                       ("future", window_ground_truth(ch.trials, first_target, last_future, n_e))):
+                _, _, row[f"regret_{name}"], row[f"{name}_has_gt"] = electrode_choice(grid_mean, ground_truth)
+        obs_parts.append(pd.DataFrame(obs_row))
+        origin_rows.append(row)
     by_channel: dict[tuple[str, str], list[set[int]]] = {}
     for (implant, muscle, _model), ks in origin_sets.items():
         by_channel.setdefault((implant, muscle), []).append(ks)
@@ -807,28 +1053,45 @@ def _default_model_hooks() -> tuple[ModelFactory, VersionFn]:
     return build_drift_model, drift_model_version
 
 
-def load_sessions(cfg: DriftForecastConfig) -> dict[str, spinal_ordered.OrderedSpinalSession]:
-    """Load every configured implant in delivery order.
+def load_sessions(
+    raw: Mapping[str, Any], implants: Sequence[str] | None = None, *, data_root: str | None = None
+) -> dict[str, DriftSession]:
+    """Load, or for the synthetic dataset rebuild, the sessions of a run in delivery order.
+
+    Used by the run and by ``--replot`` (which passes the run's resolved config), so both see the same data: spinal
+    sessions are read from ``data_root`` with the run's response rule; synthetic ones are generated from the ``synthetic``
+    block and the base seed (deterministic).
 
     Args:
-        cfg: Resolved config.
+        raw: Resolved config mapping (keys ``dataset``, ``implants``, ``response``, ``data_root``, ``synthetic``, ``seed``).
+        implants: Implants to return; default every implant of ``raw``.
+        data_root: Overrides ``raw['data_root']`` (spinal only).
 
     Returns:
         Session per implant id.
+
+    Raises:
+        ValueError: On an unknown dataset, or a synthetic implant the generator did not build.
     """
-    return {
-        implant: spinal_ordered.load_ordered_session(
-            implant, data_root=str(cfg.raw["data_root"]), response=cfg.raw["response"], time_axis="blocks",
-        )
-        for implant in cfg.raw["implants"]
-    }
+    wanted = list(raw["implants"] if implants is None else implants)
+    if raw["dataset"] == "spinal":
+        root = str(raw["data_root"]) if data_root is None else data_root
+        return {i: spinal_ordered.load_ordered_session(i, data_root=root, response=raw["response"], time_axis="blocks")
+                for i in wanted}
+    if raw["dataset"] != "synthetic":
+        raise ValueError(f"unknown dataset {raw['dataset']!r}; known: {list(DATASETS)}")
+    built = synthetic_module().build_sessions(raw["synthetic"], int(raw["seed"]))
+    missing = [i for i in wanted if i not in built]
+    if missing:
+        raise ValueError(f"implant(s) {missing} are not built by the synthetic block; it builds {sorted(built)}")
+    return {i: built[i] for i in wanted}
 
 
 def run(
     cfg: DriftForecastConfig,
     *,
     dry_run: bool = False,
-    sessions: Mapping[str, spinal_ordered.OrderedSpinalSession] | None = None,
+    sessions: Mapping[str, DriftSession] | None = None,
     build_model: ModelFactory | None = None,
     model_version: VersionFn | None = None,
     cells_only: bool = False,
@@ -864,9 +1127,10 @@ def run(
     if build_model is None or model_version is None:
         default_build, default_version = _default_model_hooks()
         build_model, model_version = build_model or default_build, model_version or default_version
-    sessions = dict(sessions) if sessions is not None else load_sessions(cfg)
+    sessions = dict(sessions) if sessions is not None else load_sessions(cfg.raw)
     channels = [ch for implant in cfg.raw["implants"]
                 for ch in build_channels(sessions[implant], cfg.raw["muscles"], cfg.window)]
+    check_channels_match_dataset(cfg, channels)
     versions = {m: model_version(m, cfg.raw["models"][m]) for m in cfg.model_keys}
     specs = enumerate_cells(cfg, channels, versions)
     root = str(cfg.raw["cells_root"])
@@ -874,7 +1138,7 @@ def run(
     if dry_run:
         for m in cfg.model_keys:
             ms = [s for s in specs if s.model == m]
-            cached = sum(load_cell(root, _DATASET, _CELL_EXPERIMENT, cell_key(s.identity), s.identity) is not None
+            cached = sum(load_cell(root, cfg.dataset, _CELL_EXPERIMENT, cell_key(s.identity), s.identity) is not None
                          for s in ms)
             print(f"{m}: {len(ms)} cells, {cached} cached, {len(ms) - cached} to compute")
         print(f"channels: {len(channels)}, cells: {len(specs)}")
@@ -884,7 +1148,7 @@ def run(
     store = CellStore(root=root, claim_ttl_s=claim_ttl_s)
     done: list[tuple[CellSpec, dict[str, Any], dict[str, Any]]] = []
     for spec in specs:
-        res = cfg.cached_elsewhere(root, spec) or store.run(_DATASET, _CELL_EXPERIMENT, spec.identity, spec.label,
+        res = cfg.cached_elsewhere(root, spec) or store.run(cfg.dataset, _CELL_EXPERIMENT, spec.identity, spec.label,
                                                             lambda s=spec: compute_cell(s, cfg, build_model))
         if res is not None and not cells_only:     # a lane keeps nothing: tens of thousands of cells exhaust host RAM
             done.append((spec, res[0], res[1]))
@@ -900,7 +1164,7 @@ def run(
     for name, df in tables.items():
         df.to_csv(os.path.join(tdir, f"{name}.csv.gz" if name in GZ_TABLES else f"{name}.csv"), index=False)
     resolved = copy.deepcopy(cfg.raw)
-    resolved["resolved"] = {"data_cohort": spinal_ordered.COHORT, "model_versions": versions,
+    resolved["resolved"] = {"data_cohort": cfg.data_cohort, "model_versions": versions,
                             "cache_version": DRIFT_FORECAST_CACHE_VERSION}
     with open(os.path.join(cfg.run_dir, "config.yaml"), "w", encoding="utf-8") as handle:
         yaml.safe_dump(json.loads(json.dumps(resolved, default=str)), handle, sort_keys=False, allow_unicode=True)

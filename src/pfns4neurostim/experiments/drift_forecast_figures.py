@@ -30,13 +30,15 @@ import pandas as pd
 import yaml
 
 from ..analysis.drift_forecast import candidates_table
-from ..data.loaders import spinal_ordered
+from ..analysis.drift_synthetic_audit import audit_tables
 from ..visualization import drift_forecast as viz
 from ..visualization import style
 from ..visualization.drift import rat_of
+from ..visualization.drift_synthetic import plot_mean_error_by_steps_ahead, plot_regret_by_ground_truth, plot_truth_maps
 from ..visualization.drift_tracking import plot_forecast_ranks
 from ..seeding import seed_for
-from .drift_forecast import CONTEXT_SEED_NAME, GZ_TABLES, scale_xy, sobol_context_mask, window_ground_truth
+from .drift_forecast import (CONTEXT_SEED_NAME, GZ_TABLES, DriftSession, data_cohort, load_sessions, scale_xy,
+                             sobol_context_mask, symmetric_window, window_ground_truth)
 
 __all__ = [
     "TABLE_NAMES",
@@ -44,6 +46,7 @@ __all__ = [
     "load_run",
     "load_trials",
     "build_channel_forecasts",
+    "check_data_cohort",
     "check_consistency",
     "illustration_file",
     "context_kept_per_window",
@@ -93,20 +96,38 @@ def load_run(run_dir: str) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
     return cfg, tables
 
 
+def check_data_cohort(cfg: Mapping[str, Any]) -> None:
+    """Fail fast if the loader / generator no longer produces the data the run scored.
+
+    Args:
+        cfg: The run's resolved config.
+
+    Raises:
+        RuntimeError: If the cohort recorded in ``cfg['resolved']`` differs from the current one (spinal: the loader's
+            cohort; synthetic: the generator's, plus the digest of the run's ``synthetic`` block).
+    """
+    recorded = cfg.get("resolved", {}).get("data_cohort")
+    current = data_cohort(cfg["dataset"], cfg.get("synthetic"))
+    if recorded is not None and recorded != current:
+        raise RuntimeError(f"the run used data cohort {recorded!r} but the loader is {current!r}; "
+                           "the replot would draw different responses than the run scored")
+
+
 def load_trials(
     cfg: Mapping[str, Any],
     implants: Sequence[str],
     *,
     data_root: str | None = None,
-    sessions: Mapping[str, spinal_ordered.OrderedSpinalSession] | None = None,
+    sessions: Mapping[str, DriftSession] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
-    """Re-read the ordered recordings of the run's implants (no fit).
+    """Re-read the ordered recordings of the run's implants, or rebuild its synthetic sessions (no fit).
 
     Args:
         cfg: The run's resolved config.
         implants: Implants to load (those present in the run's tables).
         data_root: Overrides the config's ``data_root``.
-        sessions: Pre-built sessions (tests); default loads them with the run's response rule.
+        sessions: Pre-built sessions (tests); default loads them with the run's response rule (spinal) or rebuilds them
+            from the config's ``synthetic`` block (synthetic).
 
     Returns:
         ``(trials, xy)``: every trial (columns ``implant, muscle, j, window, electrode, p0, p1, y``) and each implant's
@@ -115,15 +136,11 @@ def load_trials(
     Raises:
         RuntimeError: If the loader's cohort differs from the one the run recorded (its responses may differ).
     """
-    recorded = cfg.get("resolved", {}).get("data_cohort")
-    if recorded is not None and recorded != spinal_ordered.COHORT:
-        raise RuntimeError(f"the run used data cohort {recorded!r} but the loader is {spinal_ordered.COHORT!r}; "
-                           "the replot would draw different responses than the run scored")
-    root = str(cfg["data_root"]) if data_root is None else data_root
+    check_data_cohort(cfg)
+    loaded = sessions if sessions is not None else load_sessions(cfg, implants, data_root=data_root)
     parts, xy = [], {}
     for implant in implants:
-        s = sessions[implant] if sessions is not None else spinal_ordered.load_ordered_session(
-            implant, data_root=root, response=cfg["response"], time_axis="blocks")   # the loader's sweep is unused
+        s = loaded[implant]
         tr = s.trials.assign(implant=implant, window=s.trials["j"] // int(cfg["window"]))
         parts.append(tr[list(_TRIAL_COLUMNS)])
         xy[implant] = np.asarray(s.ch2xy).astype(int)                                  # [E, 2]
@@ -171,7 +188,8 @@ def check_consistency(
                            f"y={row['y_loaded']!r}")
     for (implant, muscle), tr in trials.groupby(["implant", "muscle"], sort=False):
         sel = origins[(origins["implant"] == implant) & (origins["muscle"] == muscle)]
-        gts = {int(k): window_ground_truth(tr, (int(k) + 1) * window, n_electrodes[implant], gt_half_width)
+        gts = {int(k): window_ground_truth(tr, *symmetric_window((int(k) + 1) * window, gt_half_width),
+                                           n_electrodes[implant])
                for k in sel["origin"].unique()}
         for r in sel.itertuples():
             gt = gts[int(r.origin)]
@@ -273,7 +291,8 @@ def build_channel_forecasts(
         windows = np.sort(tr["window"].unique())                                    # [S]
         sums, counts = _by_window(tr, windows, n_e)
         measured = np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)    # [S, E]
-        gt = np.stack([window_ground_truth(tr, int(s) * window, n_e, gt_half_width) for s in windows])   # [S, E]
+        gt = np.stack([window_ground_truth(tr, *symmetric_window(int(s) * window, gt_half_width), n_e)
+                       for s in windows])                                         # [S, E]
         ks = np.sort(o["origin"].unique())                                        # [K]
         cum_sums, cum_counts = np.cumsum(sums, axis=0), np.cumsum(counts, axis=0)   # [S, E]
         at = np.searchsorted(windows, ks)                                          # [K] row of each origin
@@ -419,7 +438,7 @@ def replot(
     formats: Sequence[str] = ("svg",),
     *,
     data_root: str | None = None,
-    sessions: Mapping[str, spinal_ordered.OrderedSpinalSession] | None = None,
+    sessions: Mapping[str, DriftSession] | None = None,
     illustration_models: Sequence[str] | None = None,
     map_origins: Sequence[int] | None = None,
     candidate_n_top: int = 10,
@@ -450,6 +469,10 @@ def replot(
     """
     cfg, t = load_run(run_dir)
     implants = list(dict.fromkeys(t["obs"]["implant"]))
+    dataset = cfg["dataset"]
+    if dataset == "synthetic" and sessions is None:                    # rebuilt once: the truth maps need them too
+        check_data_cohort(cfg)
+        sessions = load_sessions(cfg, implants)
     trials, xy = load_trials(cfg, implants, data_root=data_root, sessions=sessions)
     ranges = viz.response_ranges(trials)
     if cfg.get("context_sampling") is not None:                       # context-size sensitivity: its own figures only
@@ -479,6 +502,8 @@ def replot(
         for name, make in per_origin.items():
             written += style.save_figure(make(), os.path.join(fdir, sub), name, formats=fmts)
 
+    if dataset == "synthetic":
+        return written + _replot_synthetic(cfg, t, sessions, run_dir, fmts)
     channels = build_channel_forecasts(trials, xy, t, half, nominal, window)
     for cf in channels:
         for x_axis, sub in style.DRIFT_ILLUSTRATION_X_AXES.items():
@@ -502,13 +527,52 @@ def replot(
     return written
 
 
+def _replot_synthetic(
+    cfg: Mapping[str, Any],
+    tables: Mapping[str, pd.DataFrame],
+    sessions: Mapping[str, DriftSession],
+    run_dir: str,
+    formats: tuple[str, ...],
+) -> list[str]:
+    """The synthetic run's own outputs: the three-ground-truth audit tables and the three synthetic figures.
+
+    The per-channel illustrations and the candidates table of the spinal replot are not drawn: they read the drift
+    diagnostics of recorded channels, and a synthetic run has hundreds of channels (one per draw).
+
+    Args:
+        cfg: The run's resolved config.
+        tables: The run's tables.
+        sessions: The rebuilt synthetic sessions (the truth maps are drawn from them).
+        run_dir: Run directory; ``audit_*.csv`` go to ``tables/`` and the figures to ``figures/``.
+        formats: Figure formats.
+
+    Returns:
+        Written paths (audit tables, then figures).
+    """
+    boot = cfg["bootstrap"]
+    audit = audit_tables(tables["origins"], tables["obs"], n_boot=int(boot["n_boot"]), ci_level=float(boot["ci_level"]),
+                         seed=int(cfg["seed"]))
+    written = []
+    for name, df in audit.items():
+        path = os.path.join(run_dir, "tables", f"{name}.csv")
+        df.to_csv(path, index=False)
+        written.append(path)
+    fdir = os.path.join(run_dir, "figures")
+    figures = {"truth_maps": lambda: plot_truth_maps(sessions),
+               "regret_by_ground_truth": lambda: plot_regret_by_ground_truth(audit["audit_regret"]),
+               "mean_error_by_steps_ahead": lambda: plot_mean_error_by_steps_ahead(audit["audit_error_by_steps"])}
+    for name, make in figures.items():
+        written += style.save_figure(make(), fdir, name, formats=formats)
+    return written
+
+
 _TRACKING_KEYS: frozenset[str] = frozenset({
     "diagnostics_run", "forecast_run", "sweep_mean_implants", "example", "example_models", "example_n_top", "score_models",
     "provisional_implants", "data_root", "out_dir", "name", "formats", "panel_letters"})
 
 
 def build_drift_tracking(config_path: str, *, out_dir: str | None = None,
-                         sessions: Mapping[str, spinal_ordered.OrderedSpinalSession] | None = None) -> list[str]:
+                         sessions: Mapping[str, DriftSession] | None = None) -> list[str]:
     """Render the *Within-session drift tracking* figure from a ``configs/paper`` YAML (no model fit).
 
     Args:

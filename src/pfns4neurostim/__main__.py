@@ -115,6 +115,20 @@ def _drift_forecast(argv: list[str]) -> int:
     return runner(argv)
 
 
+def _drift_synthetic_noise(argv: list[str]) -> int:
+    """Dispatch to the A3 noise gate of the synthetic drift benchmark (Hyp E, task plan Step 16).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .analysis.drift_noise import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
 def _bed_reconstruction(argv: list[str]) -> int:
     """Dispatch to the BED reconstruction run, (design, reconstructor) cells on ReconTasks (Hyp D, task plan Step 10).
 
@@ -152,6 +166,7 @@ EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "bed_fetch": _bed_fetch,
     "drift_diagnostics": _drift_diagnostics,
     "drift_forecast": _drift_forecast,
+    "drift_synthetic_noise": _drift_synthetic_noise,
     "bed_reconstruction": _bed_reconstruction,
     "bed_sizing": _bed_sizing,
 }
