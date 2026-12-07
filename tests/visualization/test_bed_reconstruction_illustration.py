@@ -6,6 +6,9 @@ for a 1-D and a 2-D task, and the runner's files, ``candidates.csv``, stale-file
 from __future__ import annotations
 
 import copy
+import dataclasses
+
+import matplotlib as mpl
 import glob
 import os
 from typing import Any
@@ -107,10 +110,17 @@ def test_resolve_snapshots_rules() -> None:
     assert brf.resolve_snapshots(fixed, ["n_init", "mid"]) == [3]
 
 
+def test_resolve_snapshots_fractions() -> None:
+    """25/50/75/100 % of 10 queries: half-up rounding (2.5 -> 3, 7.5 -> 8); a tiny fraction rises to n_init."""
+    seq = rc.QuerySequence(kind="active", n_init=2, site_indices=list(range(10)), values=[0.0] * 10)
+    assert brf.resolve_snapshots(seq, [0.25, 0.5, 0.75, 1.0]) == [3, 5, 8, 10]
+    assert brf.resolve_snapshots(seq, [0.05, 1.0]) == [2, 10]
+
+
 # ---------------------------------------------------------------------------
 # Figure layouts
 # ---------------------------------------------------------------------------
-def _illustration(task: ReconTask, coverage: float | None) -> viz.ReconIllustration:
+def _illustration(task: ReconTask, coverage: float | None, layout_2d: str = "curves") -> viz.ReconIllustration:
     split = rc.split_task(task, 0.25, SEED)
     seq = _random_sequence(task, split, budget=8, requery=len(task.axes) == 1)
     steps = pd.DataFrame([{**r, "reconstructor": m} for m in ("gp_naive", "observed_mean")
@@ -121,9 +131,9 @@ def _illustration(task: ReconTask, coverage: float | None) -> viz.ReconIllustrat
     class _Cfg:
         raw = {"online_y_scaler": "minmax", "model_params": {"gp_naive": GP_FIXED}, "device": "cpu"}
 
-    return brf.build_illustration(_Cfg(), task, split, seq, design_label="random", rep=0,
-                                  reconstructors=["gp_naive", "observed_mean"], snapshots=[2, 5, 8],
-                                  coverage=coverage, dense_points=25, stored=steps, check_atol=1e-12)
+    members = {m: ("random", seq, steps) for m in ("gp_naive", "observed_mean")}   # model-free: one shared sequence
+    return brf.build_illustration(_Cfg(), task, split, members, design="random", rep=0, snapshots=[2, 5, 8],
+                                  coverage=coverage, dense_points=25, check_atol=1e-12, layout_2d=layout_2d)
 
 
 def _data_axes(fig: Any) -> list[Any]:
@@ -133,12 +143,37 @@ def _data_axes(fig: Any) -> list[Any]:
 def test_figure_1d_one_panel_per_snapshot() -> None:
     fig = viz.plot_reconstruction_illustration(_illustration(_task_1d(), 0.8))
     assert len(_data_axes(fig)) == 3
-    assert len(fig.axes) == 3 + 2                                         # + legend row + caption row
+    assert len(fig.axes) == 3 + 1                                         # + legend row (no caption, 2026-12-01)
+    assert not any(t.get_text().startswith("Each column") for t in fig.texts + [t for a in fig.axes for t in a.texts])
+    assert fig._suptitle.get_text() == "p0 | random"                     # subject tag + design type only (2026-12-02)
+
+
+def test_figure_1d_observed_mean_has_no_band() -> None:
+    """Only gp_naive draws a band; the observed mean keeps its line but no band (user, 2026-12-01)."""
+    fig = viz.plot_reconstruction_illustration(_illustration(_task_1d(), 0.8))
+    for ax in _data_axes(fig):
+        assert len([c for c in ax.collections if isinstance(c, mpl.collections.PolyCollection)]) == 1
 
 
 def test_figure_2d_measured_row_plus_one_row_per_reconstructor() -> None:
     fig = viz.plot_reconstruction_illustration(_illustration(_task_2d(), None))
     assert len(_data_axes(fig)) == (1 + 2) * 3
+
+
+def test_figure_2d_surfaces_measured_map_plus_one_map_per_reconstructor_and_snapshot() -> None:
+    """``layout_2d: surfaces`` (user, 2026-12-04): predicted at the sites; the measured map once, then one heatmap per
+    reconstructor x snapshot, one shared colour range (the measured targets)."""
+    ill = _illustration(_task_2d(), None, "surfaces")
+    assert np.array_equal(ill.X_dense, ill.X_sites)
+    fig = viz.plot_reconstruction_illustration(ill)
+    shown = [ax for ax in fig.axes if ax.get_visible() and ax.images]
+    assert len(shown) == 1 + 2 * 3
+    lims = {tuple(np.round(ax.images[0].get_clim(), 9)) for ax in shown}
+    assert len(lims) == 1
+    grid = shown[0].images[0].get_array()
+    assert grid.shape == (4, 7)                                           # rows = pulse widths, columns = currents
+    with pytest.raises(ValueError, match="layout_2d"):
+        dataclasses.replace(ill, layout_2d="bogus")
 
 
 def test_figure_refuses_more_than_two_axes() -> None:
@@ -166,7 +201,8 @@ def toy_builder(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(br.TASK_BUILDERS, "toy", f"{__name__}:toy_tasks")
 
 
-def _config(tmp_path: Any, designs: list[str]) -> str:
+def _config(tmp_path: Any, designs: Any, elpd: dict[str, Any] | None = None,
+            waveform: dict[str, Any] | None = None, queries_to_tau: dict[str, Any] | None = None) -> str:
     raw = {
         "experiment": "bed_reconstruction",
         "tasks": {"builder": "toy", "args": {}, "select": {"subject": None}, "max_tasks": None},
@@ -184,7 +220,9 @@ def _config(tmp_path: Any, designs: list[str]) -> str:
         "figures": {"formats": ["svg"], "readout": "rmse_norm_all", "curves_exclude": None, "fit_summary": None,
                     "illustration": {"designs": designs, "reps": [0], "max_tasks": None,
                                      "snapshots": ["n_init", "mid", "budget"], "reconstructors": ["gp_naive"],
-                                     "interval": 0.8, "bands_2d": True, "dense_points": 20, "check_atol": 1e-9}},
+                                     "interval": 0.8, "bands_2d": True, "layout_2d": "curves", "dense_points": 20, "check_atol": 1e-9,
+                                     "device": "cpu", "workers": 1},
+                    "elpd": elpd, "waveform_curves": waveform, "queries_to_tau": queries_to_tau},
     }
     path = os.path.join(str(tmp_path), "cfg.yaml")
     with open(path, "w", encoding="utf-8") as fh:
@@ -196,23 +234,33 @@ def test_runner_writes_figures_candidates_and_removes_stale(tmp_path: Any, toy_b
     cfg = br.load_bed_reconstruction_config(_config(tmp_path, ["random", "max_variance:gp_naive"]))
     run_dir = br.run(cfg)
     idir = os.path.join(run_dir, "figures", brf.ILLUSTRATION_DIR)
-    svgs = sorted(os.path.basename(p) for p in glob.glob(os.path.join(idir, "*.svg")))
-    assert svgs == sorted(f"{brf.illustration_file(t, d, 0)}.svg" for t in ("toy/a2", "toy/b1")
-                          for d in ("random", "max_variance:gp_naive"))
+    svgs = sorted(os.path.relpath(p, idir).replace(os.sep, "/") for p in glob.glob(os.path.join(idir, "**", "*.svg"),
+                                                                                    recursive=True))
+    assert svgs == sorted(f"{brf.design_dir(d)}/{brf.illustration_file(t, 0)}.svg" for t in ("toy/a2", "toy/b1")
+                          for d in ("random", "max_variance"))         # one folder per design type (2026-12-02)
+    assert ":" not in "".join(svgs)                                       # Windows-safe folder names
     cand = pd.read_csv(os.path.join(idir, brf.CANDIDATES_FILE))
-    assert len(cand) == 4 and {"final_rmse_norm_all_gp_naive", "auc_rmse_norm_all_gp_naive",
+    assert len(cand) == 4 and {"final_rmse_norm_all_gp_naive", "auc_rmse_norm_all_gp_naive", "design_label_gp_naive",
                                 "target_range", "n_sites", "file"} <= set(cand.columns)
+    own = cand[cand["design"] == "max_variance"]
+    assert (own["design_label_gp_naive"] == "max_variance:gp_naive").all()
     assert all(os.path.isfile(os.path.join(run_dir, "figures", f)) for f in cand["file"])
     # a stale figure is removed on replot; a narrower selection leaves only its own files
-    stale = os.path.join(idir, "stale.svg")
+    stale = os.path.join(idir, brf.design_dir("random"), "stale.svg")
     open(stale, "w", encoding="utf-8").close()
+    outside = os.path.join(run_dir, "figures", "keep_me.svg")              # the cleanup never leaves the folder
+    open(outside, "w", encoding="utf-8").close()
     narrower = br.load_bed_reconstruction_config(_config(tmp_path, ["random"])).raw["figures"]["illustration"]
     br.replot(run_dir, narrower)
-    assert not os.path.exists(stale)
-    assert len(glob.glob(os.path.join(idir, "*.svg"))) == 2
-    # designs [] draws nothing and clears the folder
+    assert not os.path.exists(stale) and os.path.exists(outside)
+    assert len(glob.glob(os.path.join(idir, "**", "*.svg"), recursive=True)) == 2
+    assert not os.path.isdir(os.path.join(idir, brf.design_dir("max_variance")))   # emptied folder removed
+    # designs "all" draws every design; [] draws nothing and clears the folder
+    br.replot(run_dir, {**narrower, "designs": "all"})
+    assert len(glob.glob(os.path.join(idir, "**", "*.svg"), recursive=True)) == 4
     br.replot(run_dir, {**narrower, "designs": []})
-    assert not glob.glob(os.path.join(idir, "*.svg")) and not os.path.exists(os.path.join(idir, brf.CANDIDATES_FILE))
+    assert not glob.glob(os.path.join(idir, "**", "*.svg"), recursive=True)
+    assert not os.path.exists(os.path.join(idir, brf.CANDIDATES_FILE))
 
 
 def test_runner_fails_fast_when_scores_differ(tmp_path: Any, toy_builder: None) -> None:
@@ -232,6 +280,18 @@ def test_config_rejects_bad_illustration_block(tmp_path: Any, toy_builder: None)
         br.load_bed_reconstruction_config(_config(tmp_path, ["not_a_design"]))
     with pytest.raises(ValueError):
         br.load_bed_reconstruction_config(_config(tmp_path, []), ["figures.illustration.interval=1.5"])
+
+
+def test_own_design_groups_pair_each_model_with_its_own_design() -> None:
+    """``eig`` (model a) and ``eig_gp`` (model b) make one ``eig`` group; random gives both the shared sequence; the
+    excluded or undrawn model never appears; cross cells never enter (user, 2026-12-02)."""
+    rows = [("random", "random", ""), ("eig:a", "eig", "a"), ("eig_gp:b", "eig", "b"), ("max_entropy:a", "max_entropy", "a")]
+    combos = pd.DataFrame([{"task_id": "t", "rep": 0, "design_label": lab, "design_kind": "active", "design_type": typ,
+                            "design_model": mdl} for lab, typ, mdl in rows])
+    groups = {g["design"]: g["members"] for g in brf.own_design_groups(combos, ["a", "b"])}
+    assert groups == {"random": {"a": "random", "b": "random"}, "eig": {"a": "eig:a", "b": "eig_gp:b"},
+                      "max_entropy": {"a": "max_entropy:a"}}
+    assert {g["design"] for g in brf.own_design_groups(combos, ["b"])} == {"random", "eig"}
 
 
 def test_target_reach_is_monotone_and_counts_censored_cells() -> None:
@@ -264,3 +324,204 @@ def test_deployment_view_and_paired_groups() -> None:
     diff = paired_differences(cells, "auc", "a", "b").set_index("group")["diff"]
     assert np.isclose(diff["random (same queries)"], -0.1)
     assert np.isclose(diff["max_variance (each on its own design)"], 0.0)
+
+
+def test_paired_groups_match_model_split_designs_by_acquisition() -> None:
+    """``eig`` (TabPFN design) and ``eig_gp`` (GP design) pair as one own-design group through ``acq_type``."""
+    from pfns4neurostim.visualization.bed_reconstruction import paired_differences
+
+    rows = []
+    for design, dmodel in (("random", None), ("eig", "a"), ("eig_gp", "b"), ("max_entropy", "a")):
+        for recon in ("a", "b"):
+            rows.append({"task_id": "t", "rep": 0, "design": design, "design_kind": "active", "design_model": dmodel,
+                         "acq_type": "random" if dmodel is None else design.removesuffix("_gp"),
+                         "design_label": design if dmodel is None else f"{design}:{dmodel}",
+                         "reconstructor": recon, "auc": 0.1 if recon == "a" else 0.3})
+    groups = set(paired_differences(pd.DataFrame(rows), "auc", "a", "b")["group"])
+    assert groups == {"random (same queries)", "eig (each on its own design)"}   # max_entropy has no GP partner
+
+
+def test_error_curves_band_switch() -> None:
+    """The run's error-curve figure draws no IQR band (user, 2026-12-01); the calibration figure keeps one."""
+    from pfns4neurostim.visualization.bed_reconstruction import plot_error_curves
+
+    rows = [{"task_id": t, "rep": 0, "design_label": "random", "design_kind": "active", "reconstructor": "gp_mll",
+             "n_queries": q, "rmse_norm_all": 0.1 * q + 0.01 * i} for i, t in enumerate("abc") for q in (2, 3, 4)]
+    steps = pd.DataFrame(rows)
+
+    def polys(fig: Any) -> list[Any]:
+        return [c for c in fig.axes[0].collections if isinstance(c, mpl.collections.PolyCollection)]
+
+    assert polys(plot_error_curves(steps, steps.iloc[0:0], "rmse_norm_all", band=False)) == []
+    assert len(polys(plot_error_curves(steps, steps.iloc[0:0], "rmse_norm_all", band=True))) == 1
+
+
+# ---------------------------------------------------------------------------
+# ELPD (user, 2026-12-01)
+# ---------------------------------------------------------------------------
+def test_heldout_trials_leave_out_exactly_the_queried_trials() -> None:
+    from pfns4neurostim.evaluation.predictive_density import heldout_trials
+
+    task = _task_1d()
+    split = rc.split_task(task, 0.0, SEED)
+    seq = _random_sequence(task, split, budget=6, requery=True)
+    sites, values = heldout_trials(task, seq, 4)
+    n_all = sum(len(t) for t in task.trials)
+    assert sites.size == n_all - 4
+    used = set(zip(seq.site_indices[:4], seq.trial_indices[:4]))
+    left = [(s, k) for s, tr in enumerate(task.trials) for k in range(len(tr)) if (s, k) not in used]
+    assert np.allclose(values, [task.trials[s][k] for s, k in left])
+
+
+def test_log_density_heldout_gaussian_matches_scipy() -> None:
+    """A Gaussian reconstructor is scored with the normal log density of its raw-scale marginal."""
+    from scipy import stats
+
+    from pfns4neurostim.evaluation.predictive_density import heldout_trials, log_density_heldout
+
+    task = _task_1d()
+    split = rc.split_task(task, 0.0, SEED)
+    seq = _random_sequence(task, split, budget=6, requery=True)
+    scored = log_density_heldout(task, seq, 5, _gp(), "minmax", floor_nats=-1e6)    # a floor that never binds
+    sites, y = heldout_trials(task, seq, 5)
+    mean, std = rc.predict_prefix(task, seq, 5, _gp(), "minmax", rc.unit_sites(task)[sites])
+    assert np.allclose(scored.lpd, stats.norm.logpdf(y, mean, std))
+    assert scored.n_floored == 0 and scored.n_neginf == 0
+
+
+def test_elpd_differences_paired_se() -> None:
+    """Differences are paired per task against the row with the highest mean; the best row is 0 +/- 0."""
+    from pfns4neurostim.visualization.bed_reconstruction import elpd_differences
+
+    rows = []
+    for task, (a, b) in {"t1": (-1.0, -1.5), "t2": (-2.0, -2.1), "t3": (-0.5, -1.4)}.items():
+        for recon, v in (("a", a), ("b", b)):
+            for rep in (0, 1):                                            # reps averaged per task first
+                rows.append({"group": "same", "frac": 1.0, "t": 6, "task_id": task, "rep": rep,
+                             "design_label": "random", "reconstructor": recon, "lpd_mean": v + 0.1 * (rep - 0.5)})
+    d = elpd_differences(pd.DataFrame(rows)).set_index("reconstructor")
+    assert d.loc["a", "diff"] == 0.0 and d.loc["a", "se"] == 0.0
+    diffs = np.array([-0.5, -0.1, -0.9])
+    assert np.isclose(d.loc["b", "diff"], diffs.mean())
+    assert np.isclose(d.loc["b", "se"], diffs.std(ddof=1) / np.sqrt(3))
+
+
+def test_runner_writes_elpd_table_and_figure(tmp_path: Any, toy_builder: None) -> None:
+    elpd = {"snapshots": [0.5, 1.0], "designs": "deployment", "device": "cpu", "workers": 1, "floor_nats": -30.0}
+    cfg = br.load_bed_reconstruction_config(_config(tmp_path, [], elpd))
+    run_dir = br.run(cfg)
+    table = pd.read_csv(os.path.join(run_dir, "tables", brf.ELPD_TABLE))
+    assert set(table["group"]) == {"same", "own"} and set(table["frac"]) == {0.5, 1.0}
+    assert np.isfinite(table["lpd_mean"]).all()
+    assert (table["floor_nats"] == -30.0).all() and (table["n_floored"] >= table["n_neginf"]).all()
+    own = table[table["group"] == "own"]
+    assert (own["design_label"] == "max_variance:" + own["reconstructor"]).all()
+    assert os.path.isfile(os.path.join(run_dir, "figures", "elpd.svg"))
+    mtime = os.path.getmtime(os.path.join(run_dir, "tables", brf.ELPD_TABLE))
+    br.replot(run_dir)                                                    # fresh table: reused, not recomputed
+    assert os.path.getmtime(os.path.join(run_dir, "tables", brf.ELPD_TABLE)) == mtime
+    stale = table.copy()                                                  # a cell whose sequence changed: recomputed
+    stale.loc[0, "seq_hash"] = "000000000000"
+    stale.to_csv(os.path.join(run_dir, "tables", brf.ELPD_TABLE), index=False)
+    br.replot(run_dir)
+    assert pd.read_csv(os.path.join(run_dir, "tables", brf.ELPD_TABLE))["seq_hash"].iloc[0] == table["seq_hash"].iloc[0]
+    other = table.copy()                                                  # scored under another floor: recomputed
+    other["floor_nats"] = -10.0
+    other.to_csv(os.path.join(run_dir, "tables", brf.ELPD_TABLE), index=False)
+    br.replot(run_dir)
+    assert (pd.read_csv(os.path.join(run_dir, "tables", brf.ELPD_TABLE))["floor_nats"] == -30.0).all()
+    with pytest.raises(ValueError):
+        br.load_bed_reconstruction_config(_config(tmp_path, [], {**elpd, "snapshots": [1.5]}))
+    for bad in (None, float("inf"), "low"):                               # the floor must be declared and finite
+        with pytest.raises(ValueError):
+            br.load_bed_reconstruction_config(_config(tmp_path, [], {**elpd, "floor_nats": bad}))
+    without = {k: v for k, v in elpd.items() if k != "floor_nats"}
+    with pytest.raises(ValueError):
+        br.load_bed_reconstruction_config(_config(tmp_path, [], without))
+
+
+# ---------------------------------------------------------------------------
+# Waveform curves (user, 2026-12-02)
+# ---------------------------------------------------------------------------
+def test_runner_writes_waveform_curves(tmp_path: Any, toy_builder: None) -> None:
+    """Best own design per surrogate; every refit reproduces steps.csv; D3 / D4 / D5 + error and reach figures; reuse."""
+    from pfns4neurostim.visualization import style
+
+    waveform = {"best_by": "auc_rmse_norm_all", "lower_is_better": True, "snapshot": 0.75, "reps": [0],
+                "target_error": 0.05, "check_atol": 1e-9, "device": "cpu", "workers": 1}
+    cfg = br.load_bed_reconstruction_config(_config(tmp_path, [], None, waveform))
+    run_dir = br.run(cfg)
+    tdir = os.path.join(run_dir, "tables")
+    best = pd.read_csv(os.path.join(tdir, brf.WAVEFORM_BEST_TABLE))
+    assert list(best["reconstructor"]) == ["gp_naive"]                    # the observed mean is never drawn
+    cells = pd.read_csv(os.path.join(tdir, "cells.csv"))
+    own = cells[(cells["reconstructor"] == "gp_naive") & (cells["design_kind"] == "active")]
+    med = own.groupby("design_label")["auc_rmse_norm_all"].median()
+    assert best["design_label"].iloc[0] == med.idxmin()
+    errors = pd.read_csv(os.path.join(tdir, brf.WAVEFORM_ERRORS_TABLE))
+    assert set(errors["design_label"]) == {med.idxmin()} and (errors["rmse_norm"] >= 0).all()
+    assert set(errors["axis"]) == {"current", "pulse_width", "intensity"}
+    maps = pd.read_csv(os.path.join(tdir, brf.WAVEFORM_MAPS_TABLE))
+    assert set(maps["n_queries"]) == {5}                                  # 0.75 x 6 queries, half up -> 5
+    wdir = os.path.join(run_dir, "figures", style.BED_WAVEFORM_DIR)
+    # two subjects (s0, p0) -> one D3 per subject, D4 / D5 under the subject (user, 2026-12-04)
+    for rel in ("error_curves_d3.svg", "target_reach_d3.svg", "gp_naive/D3_marginal_curves/s0.svg",
+                "gp_naive/D3_marginal_curves/p0.svg", "gp_naive/D4_surfaces/s0/c0.svg",
+                "gp_naive/D5_interactions/s0/c0.svg"):
+        assert os.path.isfile(os.path.join(wdir, rel)), rel
+    assert not os.path.isdir(os.path.join(wdir, "gp_naive", "D4_surfaces", "p0"))   # 1-D task: no D4 / D5
+    mtime = os.path.getmtime(os.path.join(tdir, brf.WAVEFORM_ERRORS_TABLE))
+    br.replot(run_dir)                                                    # fingerprint matches: tables reused
+    assert os.path.getmtime(os.path.join(tdir, brf.WAVEFORM_ERRORS_TABLE)) == mtime
+    with pytest.raises(ValueError):
+        br.load_bed_reconstruction_config(_config(tmp_path, [], None, {**waveform, "snapshot": 1.5}))
+
+
+def two_subject_tasks(data_root: str) -> list[ReconTask]:
+    """``TASK_BUILDERS`` entry: two subjects sharing one channel name (2-D tasks; distinct surfaces)."""
+    a, b = _task_2d("toy/s0c0"), _task_2d("toy/s1c0")
+    b = ReconTask(task_id=b.task_id, dataset=b.dataset, axes=b.axes, X_sites=b.X_sites,
+                  trials=tuple(2.0 * t + 1.0 for t in b.trials), meta={**b.meta, "subject": "s1"}, labels=b.labels)
+    return [a, b]
+
+
+def test_waveform_curves_keep_subjects_apart(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two subjects with the same channel: one D3 per subject, distinct D4 / D5 files, no cross-subject mixing."""
+    import re
+
+    from pfns4neurostim.visualization import style
+
+    monkeypatch.setitem(br.TASK_BUILDERS, "toy", f"{__name__}:two_subject_tasks")
+    waveform = {"best_by": "auc_rmse_norm_all", "lower_is_better": True, "snapshot": 0.75, "reps": [0],
+                "target_error": 0.05, "check_atol": 1e-9, "device": "cpu", "workers": 1}
+    run_dir = br.run(br.load_bed_reconstruction_config(_config(tmp_path, [], None, waveform)))
+    wdir = os.path.join(run_dir, "figures", style.BED_WAVEFORM_DIR, "gp_naive")
+    for subject in ("s0", "s1"):
+        for rel in (f"D3_marginal_curves/{subject}.svg", f"D4_surfaces/{subject}/c0.svg",
+                    f"D5_interactions/{subject}/c0.svg"):
+            assert os.path.isfile(os.path.join(wdir, rel)), rel
+    assert not os.path.isfile(os.path.join(wdir, "D3_marginal_curves.svg"))
+    with open(os.path.join(wdir, "D3_marginal_curves", "s1.svg"), encoding="utf-8") as fh:
+        text = fh.read()
+    assert re.search(r">[^<]*s1[^<]*<", text) and not re.search(r">[^<]*s0[^<]*<", text)
+
+
+def test_runner_writes_queries_to_tau(tmp_path: Any, toy_builder: None) -> None:
+    """E2 block: tables of every cell and of the sweep, the two figures; a bad block is refused at load."""
+    from pfns4neurostim.visualization import style
+
+    e2 = {"readout": "r2_all", "tau": 0.5, "tau_grid": [0.2, 0.5, 0.8], "best_by": "auc_rmse_norm_all",
+          "lower_is_better": True, "references": ["random"]}
+    run_dir = br.run(br.load_bed_reconstruction_config(_config(tmp_path, [], None, None, e2)))
+    tdir = os.path.join(run_dir, "tables")
+    q = pd.read_csv(os.path.join(tdir, brf.E2_CELLS_TABLE))
+    cells = pd.read_csv(os.path.join(tdir, "cells.csv"))
+    assert len(q) == len(cells) and {"first", "sustained", "first_censored", "sustained_censored"} <= set(q.columns)
+    assert ((q["sustained"] >= q["first"]) | q["sustained"].isna()).all()
+    sweep = pd.read_csv(os.path.join(tdir, brf.E2_SWEEP_TABLE))
+    assert set(sweep["tau"]) == {0.2, 0.5, 0.8} and set(sweep["crossing"]) == {"first", "sustained"}
+    for f in ("reach_tau0.5.svg", "tau_sensitivity.svg"):
+        assert os.path.isfile(os.path.join(run_dir, "figures", style.BED_E2_DIR, f)), f
+    for bad in ({**e2, "tau": 0.6}, {**e2, "readout": "nope_all"}, {**e2, "tau_grid": [0.5]}):
+        with pytest.raises(ValueError):
+            br.load_bed_reconstruction_config(_config(tmp_path, [], None, None, bad))

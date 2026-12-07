@@ -87,6 +87,11 @@ __all__ = [
     "predict_raw",
     "predict_prefix",
     "structured_sites",
+    "plane_sites",
+    "extremes_levels",
+    "sparse_axis_sites",
+    "validate_level_greedy_rule",
+    "run_level_greedy_design",
     "fixed_rule_sites",
     "init_rng",
     "run_active_design",
@@ -400,8 +405,157 @@ def structured_sites(task: ReconTask, fixed_axis: str, levels: Sequence[int], k_
     return np.asarray(chosen, dtype=int)
 
 
+# ---------------------------------------------------------------------------
+# Sparse-axis completion (E4): complete planes of the other axes at a few levels of one axis
+# ---------------------------------------------------------------------------
+#: ``repeats`` value meaning "every recorded (queryable) trial of each site".
+REPEATS_ALL: str = "all"
+#: ``first_end`` values of the extremes rule.
+EXTREME_ENDS: tuple[str, ...] = ("lowest", "highest")
+#: ``probe`` values of :func:`sparse_axis_sites`.
+SPARSE_AXIS_PROBES: tuple[str, ...] = ("fixed", "extremes")
+
+
+def _axis_levels(task: ReconTask, axis: str) -> tuple[int, np.ndarray]:
+    """Position of ``axis`` among the task's axes and its sorted distinct values [n_levels]."""
+    if axis not in task.axes:
+        raise ValueError(f"{task.task_id}: axis {axis!r} not in {task.axes}.")
+    j = task.axes.index(axis)
+    return j, np.unique(np.asarray(task.X_sites, dtype=np.float64)[:, j])
+
+
+def _n_repeats(task: ReconTask, site: int, repeats: str | int) -> int:
+    """Queries a plane site is asked for: all its recorded trials or a fixed count (>= 1)."""
+    if repeats == REPEATS_ALL:
+        return int(len(task.trials[site]))
+    if isinstance(repeats, bool) or not isinstance(repeats, (int, np.integer)) or int(repeats) < 1:
+        raise ValueError(f"repeats must be {REPEATS_ALL!r} or an integer >= 1, got {repeats!r}.")
+    return int(repeats)
+
+
+def plane_sites(task: ReconTask, axis: str, level: int, repeats: str | int = REPEATS_ALL) -> np.ndarray:
+    """Every site of one level of ``axis`` (the plane spanned by all the other axes), each repeated.
+
+    Args:
+        task: The task.
+        axis: The sparse axis.
+        level: Level index into the sorted distinct values of ``axis``.
+        repeats: ``"all"`` (every recorded trial of the site) or an integer count; a site is listed that many times in
+            a row, so under ``requery`` each listing is the site's next unused trial.
+
+    Returns:
+        Task site indices, plane sites in ascending order of the other axes, repeated in place, shape [n].
+
+    Raises:
+        ValueError: On an unknown axis, an out-of-range level or a bad ``repeats``.
+    """
+    j, u = _axis_levels(task, axis)
+    if not 0 <= int(level) < u.size:
+        raise ValueError(f"{task.task_id}: level {level} out of range for {u.size} {axis} levels.")
+    X = np.asarray(task.X_sites, dtype=np.float64)                    # [S, D]
+    members = np.flatnonzero(X[:, j] == u[int(level)])                # [m]
+    other = [c for c in range(X.shape[1]) if c != j]
+    if other:
+        members = members[np.lexsort(tuple(X[members, c] for c in reversed(other)))]
+    return np.asarray([s for s in members for _ in range(_n_repeats(task, int(s), repeats))], dtype=int)
+
+
+def extremes_levels(n_levels: int, k: int, first_end: str = "lowest") -> list[int]:
+    """Alavi's extremes rule: the two ends first, then breadth-first bisection of the gaps.
+
+    ``k = 1`` takes one end (``first_end``); ``k = 2`` both ends; ``k = 3`` adds the middle level
+    (``(n - 1) // 2``); each further level bisects the widest remaining gap (ties: the lowest gap).
+
+    Args:
+        n_levels: Levels on the axis.
+        k: Levels to choose, ``1 <= k <= n_levels``.
+        first_end: ``"lowest"`` or ``"highest"``: the end ``k = 1`` takes (it is also listed first for larger ``k``).
+
+    Returns:
+        Level indices in selection order, shape [k], distinct.
+
+    Raises:
+        ValueError: On a bad ``k`` or ``first_end``.
+    """
+    if first_end not in EXTREME_ENDS:
+        raise ValueError(f"first_end must be one of {EXTREME_ENDS}, got {first_end!r}.")
+    if not 1 <= int(k) <= int(n_levels):
+        raise ValueError(f"need 1 <= k <= n_levels, got k={k}, n_levels={n_levels}.")
+    ends = [0, n_levels - 1] if first_end == "lowest" else [n_levels - 1, 0]
+    chosen = list(dict.fromkeys(ends))[: int(k)]
+    while len(chosen) < int(k):
+        srt = sorted(chosen)
+        gaps = [(b - a, a, b) for a, b in zip(srt[:-1], srt[1:]) if b - a >= 2]
+        _, a, b = max(gaps, key=lambda g: (g[0], -g[1]))
+        chosen.append((a + b) // 2)
+    return chosen
+
+
+def sparse_axis_sites(
+    task: ReconTask,
+    axis: str,
+    probe: str,
+    k: int,
+    levels: Sequence[int] | None = None,
+    first_end: str = "lowest",
+    repeats: str | int = REPEATS_ALL,
+) -> np.ndarray:
+    """E4 response-blind context: the full plane of all other axes at ``k`` levels of the sparse ``axis``.
+
+    Args:
+        task: The task.
+        axis: The sparse axis (in-house: ``frequency`` primary, ``train_duration`` provisional).
+        probe: ``"fixed"`` (the declared ``levels``, e.g. the middle levels) or ``"extremes"``
+            (:func:`extremes_levels`).
+        k: Number of levels.
+        levels: Level indices of ``probe="fixed"`` (length ``k``); must be ``None`` for ``"extremes"``.
+        first_end: The end ``k = 1`` takes under ``probe="extremes"``.
+        repeats: See :func:`plane_sites`.
+
+    Returns:
+        Task site indices in declared order (level by level), shape [n].
+
+    Raises:
+        ValueError: On an unknown probe, a ``levels`` list that does not match ``k`` / the rule, a repeated level.
+    """
+    if probe not in SPARSE_AXIS_PROBES:
+        raise ValueError(f"probe must be one of {SPARSE_AXIS_PROBES}, got {probe!r}.")
+    _, u = _axis_levels(task, axis)
+    if probe == "fixed":
+        if levels is None or len(levels) != int(k):
+            raise ValueError(f"probe 'fixed' needs `levels` of length k={k}, got {levels!r}.")
+        chosen = [int(i) for i in levels]
+    else:
+        if levels is not None:
+            raise ValueError("probe 'extremes' takes no `levels` (it derives them from k and first_end).")
+        chosen = extremes_levels(u.size, int(k), first_end)
+    if len(set(chosen)) != len(chosen):
+        raise ValueError(f"{task.task_id}: repeated level in {chosen}.")
+    return np.concatenate([plane_sites(task, axis, i, repeats) for i in chosen])
+
+
+#: Keys of a ``level_greedy`` design's rule block (the design-chosen levels of E4).
+LEVEL_GREEDY_KEYS: frozenset[str] = frozenset({"axis", "k", "seed_levels", "repeats"})
+
+
+def validate_level_greedy_rule(rule: Mapping[str, Any], where: str = "level_greedy rule") -> None:
+    """Check a ``level_greedy`` rule block ``{axis, k, seed_levels, repeats}``.
+
+    Raises:
+        ValueError: On a missing / unknown key, ``k < len(seed_levels)`` or an empty / repeated seed.
+    """
+    unknown, missing = set(rule) - LEVEL_GREEDY_KEYS, LEVEL_GREEDY_KEYS - set(rule)
+    if unknown or missing:
+        raise ValueError(f"{where}: unknown key(s) {sorted(unknown)}, missing {sorted(missing)}.")
+    seed = list(rule["seed_levels"] or [])
+    if not seed or len(set(seed)) != len(seed) or int(rule["k"]) < len(seed):
+        raise ValueError(f"{where}: need a non-empty duplicate-free seed_levels with len <= k, got "
+                         f"seed_levels={seed}, k={rule['k']}.")
+
+
 #: Registered fixed-design rules: ``name -> fn(task, **rule_params) -> site indices``.
-FIXED_RULES: dict[str, Callable[..., np.ndarray]] = {"structured": structured_sites}
+FIXED_RULES: dict[str, Callable[..., np.ndarray]] = {"structured": structured_sites,
+                                                     "sparse_axis": sparse_axis_sites}
 
 
 def fixed_rule_sites(task: ReconTask, rule: Mapping[str, Any]) -> np.ndarray:
@@ -463,6 +617,9 @@ def run_active_design(
         ValueError: If the budget does not fit the pool or ``n_init`` is out of range, or a surrogate is missing.
         NotImplementedError: If the acquisition needs a capability the surrogate lacks.
     """
+    if surrogate is not None and getattr(surrogate, "raw_y", False):
+        raise ValueError(f"{task.task_id}: a raw-y reconstructor (fits raw responses, ignores the y scaler) cannot "
+                         "drive a design; use it as a reconstructor only.")
     pool = split.pool                                                 # [P]
     X_pool = unit_sites(task)[pool]                                   # [P, D]
     server = TrialServer(task, requery)
@@ -555,6 +712,77 @@ def run_fixed_design(task: ReconTask, split: TaskSplit, rule: Mapping[str, Any],
     return seq
 
 
+def run_level_greedy_design(
+    task: ReconTask,
+    split: TaskSplit,
+    rule: Mapping[str, Any],
+    surrogate: Any,
+    requery: bool,
+    online_y: str,
+) -> QuerySequence:
+    """E4 design-chosen levels: seed plane(s), then the level whose plane the design model is least sure about.
+
+    The context grows plane by plane. After each plane the design model is refitted on every observation so far (the
+    causal online y scaler of :func:`fit_prefix`), predicts the whole grid, and the not-yet-chosen level whose plane has
+    the largest **summed predictive variance** (std^2 over the plane's sites, raw units) is added; ties go to the lowest
+    level index. ``k = len(seed_levels)`` needs no model. The sequence is a plain list of queries (``kind='fixed'``:
+    scored at its full size only); ``acq_params`` records, per chosen level, ``level`` and ``plane_variance``.
+
+    Args:
+        task: The task.
+        split: Its split; must hold no held-out site (the chosen planes are not known in advance, so they cannot be
+            protected from a held-out draw).
+        rule: ``{axis, k, seed_levels, repeats}`` (:func:`validate_level_greedy_rule`).
+        surrogate: Design model (adapter), fitted in place; a raw-y model cannot design.
+        requery: Trial-serving rule (``True`` is needed for ``repeats > 1``).
+        online_y: y scaler mode of the design model's fits.
+
+    Returns:
+        The query sequence.
+
+    Raises:
+        ValueError: On a bad rule, ``k`` above the number of levels, a held-out set, or a raw-y design model.
+    """
+    validate_level_greedy_rule(rule)
+    if split.held_out.size:
+        raise ValueError(f"{task.task_id}: level_greedy designs need held_out.fraction 0.")
+    if getattr(surrogate, "raw_y", False):
+        raise ValueError("a raw-y reconstructor cannot drive a design.")
+    axis, k, repeats = str(rule["axis"]), int(rule["k"]), rule["repeats"]
+    j, u = _axis_levels(task, axis)
+    if k > u.size:
+        raise ValueError(f"{task.task_id}: k={k} exceeds the {u.size} {axis} levels.")
+    position = {int(s): i for i, s in enumerate(split.pool)}
+    X_unit = unit_sites(task)                                         # [S, D]
+    X_axis = np.asarray(task.X_sites, dtype=np.float64)[:, j]         # [S]
+    server = TrialServer(task, requery)
+    seq = QuerySequence(kind="fixed", n_init=0)
+    chosen: list[int] = []
+
+    def add_plane(level: int, score: float) -> None:
+        for s in plane_sites(task, axis, level, repeats):
+            value, trial = server.draw(int(s))
+            seq.pool_indices.append(position[int(s)])
+            seq.site_indices.append(int(s))
+            seq.trial_indices.append(trial)
+            seq.values.append(value)
+        seq.acq_params.append({"level": float(level), "plane_variance": float(score)})
+        chosen.append(level)
+
+    for level in rule["seed_levels"]:
+        add_plane(int(level), float("nan"))
+    while len(chosen) < k:
+        t0 = time.perf_counter()
+        scaler = fit_prefix(task, seq, len(seq), surrogate, online_y)
+        _, std = predict_raw(task, surrogate, scaler, X_unit, len(seq))              # [S]
+        score = np.array([float(np.sum(std[X_axis == u[i]] ** 2)) if i not in chosen else -np.inf
+                          for i in range(u.size)])                                   # [n_levels]
+        best = int(np.argmax(score))                                                 # first max: lowest level index
+        add_plane(best, float(score[best]))
+        seq.step_times_s.append(time.perf_counter() - t0)
+    return seq
+
+
 # ---------------------------------------------------------------------------
 # Readouts and reconstruction
 # ---------------------------------------------------------------------------
@@ -592,6 +820,10 @@ READOUTS: dict[str, Callable[[np.ndarray, np.ndarray, np.ndarray, float, int], f
 DIAGNOSTIC_PREFIX: str = "diag_"
 
 
+#: The y mode of a raw-y reconstructor's fits (``data.preprocessing.RECON_Y_MODES``): the identity.
+RAW_Y_MODE: str = "none"
+
+
 def fit_prefix(task: ReconTask, seq: QuerySequence, t: int, surrogate: Any, online_y: str
                ) -> OnlineYScaler | LogYScaler:
     """Fit a reconstructor on the first ``t`` queries of a sequence (the causal refit of :func:`reconstruct`).
@@ -616,7 +848,8 @@ def fit_prefix(task: ReconTask, seq: QuerySequence, t: int, surrogate: Any, onli
         raise ValueError(f"{task.task_id}: prefix length {t} outside [1, {len(seq)}].")
     sites = np.asarray(seq.site_indices[: int(t)], dtype=int)         # [t]
     y = np.asarray(seq.values[: int(t)], dtype=np.float64)            # [t]
-    scaler = make_recon_y_scaler(online_y)
+    # A raw-y reconstructor (the hbMEP Gamma comparators) fits the raw responses: no scaler (its version says so).
+    scaler = make_recon_y_scaler(RAW_Y_MODE if getattr(surrogate, "raw_y", False) else online_y)
     y_fit = scaler.fit(y).transform(y) if scaler.active else y        # [t]
     surrogate.fit(unit_sites(task)[sites], y_fit)
     return scaler

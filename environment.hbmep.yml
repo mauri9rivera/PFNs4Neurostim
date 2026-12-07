@@ -1,0 +1,48 @@
+# hbMEP comparator environment (Python 3.11; user, 2026-12-02).
+#
+# WHY A FOURTH ENVIRONMENT: the hbMEP comparators (rectified-logistic and logistic-5 with the Gamma likelihood of
+# Tyagi et al. 2025, Brain Stimulation, doi 10.1016/j.brs.2025.09.008) import the paper's own library, vendored at
+# libs/hbmep @ v0.9.0. hbmep requires Python >= 3.11 and numpy < 2 (with jax and numpyro). The main env is Python 3.9,
+# and the bench env pins numpy==2.2.6 for TabICL / TabFM (its header: mixing numpy 1.26 with numpy >= 2 packages broke
+# the ABI), so neither can host it.
+#
+# Holds the project's own stack (TabPFN-2.5, the GPs) beside hbmep, because --replot refits every reconstructor of a run
+# in one process. TabICL / TabFM are NOT here. torch is the CPU build: the comparators and replots run on CPU.
+#
+#   conda env create -f environment.hbmep.yml
+#   conda activate pfns4neurostim-hbmep
+#   pip install --no-deps libs/hbmep      # the paper's library, from the submodule (not editable: keeps libs/ clean)
+#   pip install --no-deps -e .            # this package
+name: pfns4neurostim-hbmep
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cpu
+      - torch==2.5.1
+      # --- science stack (numpy < 2 for hbmep) ---
+      - numpy==1.26.4
+      - scipy==1.15.3
+      - pandas==2.3.3
+      - scikit-learn==1.6.1
+      - matplotlib==3.9.2
+      - seaborn==0.13.2
+      - pyyaml==6.0.3
+      - tqdm==4.70.1
+      - pytest==9.1.1
+      - h5py==3.11.0
+      - openpyxl==3.1.5
+      # --- the project's own stack, so results are comparable ---
+      - tabpfn==6.3.2
+      - gpytorch==1.11
+      - linear-operator==0.5.1
+      - botorch==0.10.0
+      - pyro-ppl==1.9.1
+      # --- hbmep 0.9.0 dependencies (libs/hbmep/pyproject.toml; versions as resolved for it on 2026-12-02) ---
+      - jax==0.7.1
+      - jaxlib==0.7.1
+      - numpyro==0.22.0
+      - arviz==0.23.4
+      - joblib==1.5.2

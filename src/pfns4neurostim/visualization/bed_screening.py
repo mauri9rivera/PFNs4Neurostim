@@ -279,7 +279,8 @@ def _interaction_panel(fig: mpl.figure.Figure, ax: mpl.axes.Axes, src: pd.DataFr
 
 
 def plot_surfaces(surf: pd.DataFrame, subject: str, condition: str, channel: str,
-                  axis_labels: Mapping[str, str], response_label: str) -> mpl.figure.Figure | None:
+                  axis_labels: Mapping[str, str], response_label: str, *, title: str | None = None,
+                  vlim: tuple[float, float] | None = None) -> mpl.figure.Figure | None:
     """D4: heatmap of the mean response over each pair of metric axes, for one channel.
 
     Args:
@@ -289,6 +290,9 @@ def plot_surfaces(surf: pd.DataFrame, subject: str, condition: str, channel: str
         channel: Focus channel.
         axis_labels: Axis name -> label.
         response_label: Response label with unit.
+        title: Figure title (default: the D4 view title with subject, condition and channel).
+        vlim: Colour range (default: this figure's own min and max); a surrogate's reconstruction is drawn on the
+            truth's range so the two read on one scale (``waveform_curves``, 2026-12-02).
 
     Returns:
         The figure.
@@ -298,7 +302,7 @@ def plot_surfaces(surf: pd.DataFrame, subject: str, condition: str, channel: str
     if not pairs:
         return None
     fig, axes = style.figure("wide", ncols=len(pairs), panel_aspect=1.0, squeeze=False, layout=style.LAYOUT_ENGINE)
-    vmin, vmax = float(d["mean"].min()), float(d["mean"].max())
+    vmin, vmax = vlim if vlim is not None else (float(d["mean"].min()), float(d["mean"].max()))
     im = None
     for ax, (a, b) in zip(axes[0], pairs):
         p = d[(d["axis_a"] == a) & (d["axis_b"] == b)].pivot_table(index="level_b", columns="level_a", values="mean")
@@ -308,12 +312,13 @@ def plot_surfaces(surf: pd.DataFrame, subject: str, condition: str, channel: str
         ax.set_xlabel(axis_labels.get(a, a))
         ax.set_ylabel(axis_labels.get(b, b))
     fig.colorbar(im, ax=list(axes[0]), label=response_label)
-    fig.suptitle(f"{style.BED_VIEW_TITLES['D4']}: {subject} | {condition} | {channel}")
+    fig.suptitle(title or f"{style.BED_VIEW_TITLES['D4']}: {subject} | {condition} | {channel}")
     return fig
 
 
 def plot_interactions(surf: pd.DataFrame, subject: str, condition: str, channel: str,
-                      axis_labels: Mapping[str, str], response_label: str) -> mpl.figure.Figure | None:
+                      axis_labels: Mapping[str, str], response_label: str, *, title: str | None = None,
+                      ylim: tuple[float, float] | None = None) -> mpl.figure.Figure | None:
     """D5: response vs axis A with axis B as the series, for every ordered pair of metric axes (after Watson 2016).
 
     Pairs with a single-level axis at the focus subject are left out (:func:`_varying_pairs`).
@@ -325,6 +330,8 @@ def plot_interactions(surf: pd.DataFrame, subject: str, condition: str, channel:
         channel: Focus channel.
         axis_labels: Axis name -> label.
         response_label: Response label with unit.
+        title: Figure title (default: the D5 view title with subject, condition and channel).
+        ylim: Shared y range of every panel (default: each panel's own).
 
     Returns:
         The figure, or ``None`` when no pair has two varying axes.
@@ -343,7 +350,11 @@ def plot_interactions(surf: pd.DataFrame, subject: str, condition: str, channel:
         _interaction_panel(fig, ax, src, x_axis, s_axis, swapped, axis_labels)
     for row in axes:
         row[0].set_ylabel(response_label)
-    fig.suptitle(f"{style.BED_VIEW_TITLES['D5']}: {subject} | {condition} | {channel}")
+    if ylim is not None:
+        for row in axes:
+            for ax in row:
+                ax.set_ylim(*ylim)
+    fig.suptitle(title or f"{style.BED_VIEW_TITLES['D5']}: {subject} | {condition} | {channel}")
     return fig
 
 

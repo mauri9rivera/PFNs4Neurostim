@@ -1,0 +1,40 @@
+# hbMEP rectified-logistic (Tyagi et al. 2025, Brain Stimulation; arXiv 2407.08709, Eq 4.1.5): a BED reconstruction
+# COMPARATOR of the hbMEP rat SCS tasks (Hyp D; user, 2026-12-02). Curve and Gamma likelihood are imported from the
+# paper's library (libs/hbmep @ v0.9.0); runs only in the pfns4neurostim-hbmep environment (environment.hbmep.yml).
+# F(x) = g + max{0, -v + (h + v) / (1 + (h/v) e^{-b(x - a)})} (smoothed rectifier, eps = the library's StandardHB EPS)
+# y ~ Gamma(alpha = beta mu, beta = 1/c1 + 1/(c2 mu)), mu = F(x).
+# Fitted per curve by maximum likelihood on the queried pulses only (the paper fits by NUTS), on RAW responses (the
+# run's online y scaler is ignored for it). Every rule is declared before results are read
+# (models/baselines/hbmep_curves.py); bounds and starts are relative to the observed data.
+name: hbmep_rectified_logistic
+params:
+  eps: null                     # null = hbmep.model.standard.EPS (1e-3), as in the paper's StandardHB model
+  min_points: 8                 # 7 parameters + 1; fewer -> constant-mean fallback
+  min_unique_x: 5               # fewer distinct levels -> fallback
+  start_low_quantile: 0.1       # g0 = q10(y)
+  start_high_quantile: 0.9      # g0 + h0 = q90(y)
+  a_start_fraction: 0.1         # a0 = lowest level whose mean exceeds g0 + 0.1 h0 (threshold)
+  b_start: 10.0                 # b0 ptp(x)
+  b_min: 0.1                    # b ptp(x) in [0.1, 1000]
+  b_max: 1000.0
+  x_margin_fraction: 0.5        # a in [min x - 0.5 ptp(x), max x + 0.5 ptp(x)]
+  g_min_fraction: 0.01          # g in [0.01 min y, max y]
+  h_min_fraction: 0.01          # h in [0.01 ptp(y), 10 max y]
+  h_max_factor: 10.0
+  v_start_fraction: 0.1         # v0 = 0.1 h0 (response units)
+  v_min_fraction: 1.0e-3        # v in [1e-3 ptp(y), 10 max y]
+  v_max_factor: 10.0
+  v5_start: 1.0                 # unused by the rectified-logistic
+  v5_min: 0.05
+  v5_max: 20.0
+  c2_start: 0.1                 # c2 ~ squared CV at large mu; c1 starts at max y
+  c_min: 1.0e-6                 # c1 / max y and c2 in [1e-6, 1e3]
+  c_max: 1000.0
+  n_restarts: 8                 # the data-relative start + 7 seeded jitters
+  restart_jitter: 1.0
+  seed: 42
+  max_iter: 500                 # L-BFGS-B iterations per start
+  pad_bucket: 16                # pad data to a multiple of 16 (one jax compilation per length)
+  std_floor_abs: 1.0e-9
+  std_floor_fraction: 1.0e-3
+  bound_rtol: 1.0e-3

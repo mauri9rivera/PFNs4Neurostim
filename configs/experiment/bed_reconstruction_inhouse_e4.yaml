@@ -1,0 +1,122 @@
+# E4 -- sparse-axis completion with chosen probes, in-house 7 x 7 x 7 x 10 (Hyp D; written 2026-12-04, user: in-house only;
+# E3 and E5 dropped, so there is no straddle rule). Plan: memo docs/ideas/bed-watson-like-questions-and-experiments.md §5 E4.
+#
+# Hyp D is EXPLORATORY. Nothing in this file is a gate: there is no margin, no tie rule and no verdict.
+#
+# Question: given the full width x duration plane at k levels of ONE sparse axis, which levels should be measured and how
+#   well is the rest of that axis predicted?
+# Estimand / endpoint: R^2 of the reconstruction on the UNQUERIED sites (readout r2_unqueried; held_out.fraction 0, so
+#   unqueried = every site whose level of the sparse axis was not measured: 294 / 245 / 196 sites at k = 1 / 2 / 3),
+#   against the half-B site means (split-half ground truth, data/bed_tasks_inhouse.py). Read it next to each channel's
+#   split-half R^2 ceiling (task meta: biceps 0.84, ECR 0.88, FCU 0.91, triceps 0.97), which is computed over ALL 343 sites:
+#   the ceiling restricted to a design's unqueried sites is computed afterwards from the stored sequences (it differs).
+#   A fixed design is scored once, at its full size (no AUC; auc_* columns are NaN by design).
+# Sparse axis: PRIMARY = frequency (arm `freq_*`). The train_duration arm (`dur_*`) is PROVISIONAL: it waits on the lab's
+#   answer on the response window and is not in `run_designs`; run it into its own tag with
+#   --set tag=e4_duration run_designs=[dur_mid_k1,...] (names below).
+# Context: the full pulse width x train duration plane at k = 1, 2, 3 frequency levels (7 x 7 = 49 sites per level), and
+#   EVERY half-A repetition of each site (repeats: all; 2-3 per site: the repetitions the lab would hold for a measured
+#   condition). Half-B trials are never queried. Query order is irrelevant (scored at full size).
+# Probe-rule families (levels are indices into the 7 sorted levels: 25 50 100 200 300 400 500 Hz):
+#   *_mid_k<k>  response-blind fixed middle levels, declared explicitly: k1 [3] = 200 Hz; k2 [2, 4] = 100, 300 Hz;
+#               k3 [1, 3, 5] = 50, 200, 400 Hz.
+#   *_ext_k<k>  Alavi's extremes rule (Alavi et al. 2024, TBME): lowest and highest level first; k1 takes the LOWEST level
+#               (25 Hz; declared); k2 = both ends (25, 500 Hz); k3 adds the middle level (200 Hz).
+#   *_var_k<k>  design-chosen levels (model-dependent, one cell per design model, level_greedy kind): the seed plane is
+#               level 3 (200 Hz, the middle level: no model exists before any context, so k = 1 equals *_mid_k1 and is
+#               not emitted), then greedily the unchosen level whose plane has the largest SUMMED predictive variance
+#               (std^2 over the plane's sites) under the design model refitted on all observations so far (online
+#               min-max y scaler); ties to the lowest level. TabPFN-2.5 picks for TabPFN-2.5 and GP-MLL for GP-MLL; with
+#               cross: true every reconstructor also replays the other model's levels (label design:model).
+# Rows (reconstructors): TabPFN-2.5, GP-MLL, separable product baseline (additive in log y; configs/model/
+#   separable_product.yaml; raw y), observed mean. Both PFN and GP run on CPU (device: cpu; the 25 % CPU budget).
+# Reps: none. Every design is deterministic (fixed trial order, seeded models), so there is one cell per (task, design
+#   [, design model], reconstructor) and the spread is over the 4 channels only; n_reps / budget / n_init are required
+#   keys and unused (no active design).
+# y scaling: online min-max (as the other in-house runs; TabPFN is exactly invariant, GP-MLL needs it). The separable
+#   product ignores it (raw y, log model).
+# Figures: no E4 figure is built here; the run's generic error-curve figure is drawn on r2_unqueried (fixed designs: one
+#   point each) and the figures of the other experiments are off.
+#
+# Design names (primary arm, in `run_designs` below): freq_mid_k{1,2,3}, freq_ext_k{1,2,3}, freq_var_k{2,3};
+#   provisional arm: dur_mid_k{1,2,3}, dur_ext_k{1,2,3}, dur_var_k{2,3}.
+#
+# Amended 2026-12-04 (review): TabPFN-2.5 runs with inference_config MIN_UNIQUE_FOR_NUMERICAL_FEATURES = 1. With the
+#   default (4), TabPFN 6.3.2 marks a column CATEGORICAL when it has < 4 distinct values in a context of > 100 rows
+#   (tabpfn/preprocessing/type_detection.py). E4 contexts hold 49 sites x 2-3 half-A repetitions per level (~100-150
+#   rows per level) and 1-3 frequency levels, so the sparse
+#   axis was encoded as a category and an unmeasured level was an unseen category: the first run's TabPFN rows
+#   (freq_mid R^2 0.43 / 0.44 / 0.15 at k = 1 / 2 / 3) measured that encoding, not extrapolation. Same setting as the
+#   drift forecaster's t feature (models/drift.py TABPFN_INFERENCE_CONFIG). It is a model param, so it is in the cell key.
+experiment: bed_reconstruction
+tasks:
+  builder: inhouse_7x7x7x10
+  args:
+    screening_config: configs/experiment/bed_screening_inhouse_7x7x7x10.yaml
+    split_seed: 42
+    channels: null                       # all four usable EMG channels
+  select:
+    channel: null
+  max_tasks: null
+data_root: ./data
+output_root: output/bed_reconstruction
+cells_root: output/cells
+tag: e4
+seed: 42
+device: cpu
+n_reps: 1                                # unused: every design is deterministic
+held_out:
+  fraction: 0.0                          # required by level_greedy; the split-half truth keeps queried sites honest
+requery: true                            # repeats of a site = its next unused half-A repetition
+online_y_scaler: minmax
+budget: 120                              # unused (no active design)
+n_init: 5                                # unused
+model_params:
+  tabpfn_v2_5:
+    inference_config: {MIN_UNIQUE_FOR_NUMERICAL_FEATURES: 1}   # force every feature numeric (header, 2026-12-04)
+reconstructors: [tabpfn_v2_5, gp_mll, separable_product, observed_mean]
+designs:
+  # --- freq arm (frequency sparse) -- PRIMARY
+  - {name: freq_mid_k1, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: fixed, k: 1, levels: [3], repeats: all}}
+  - {name: freq_mid_k2, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: fixed, k: 2, levels: [2, 4], repeats: all}}
+  - {name: freq_mid_k3, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: fixed, k: 3, levels: [1, 3, 5], repeats: all}}
+  - {name: freq_ext_k1, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: extremes, k: 1, first_end: lowest, repeats: all}}
+  - {name: freq_ext_k2, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: extremes, k: 2, first_end: lowest, repeats: all}}
+  - {name: freq_ext_k3, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: extremes, k: 3, first_end: lowest, repeats: all}}
+  - {name: freq_var_k2, kind: level_greedy, rule: {axis: frequency, k: 2, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: freq_var_k3, kind: level_greedy, rule: {axis: frequency, k: 3, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
+  # --- dur arm (train_duration sparse) -- PROVISIONAL (waits on the lab's response-window answer)
+  - {name: dur_mid_k1, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: fixed, k: 1, levels: [3], repeats: all}}
+  - {name: dur_mid_k2, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: fixed, k: 2, levels: [2, 4], repeats: all}}
+  - {name: dur_mid_k3, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: fixed, k: 3, levels: [1, 3, 5], repeats: all}}
+  - {name: dur_ext_k1, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: extremes, k: 1, first_end: lowest, repeats: all}}
+  - {name: dur_ext_k2, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: extremes, k: 2, first_end: lowest, repeats: all}}
+  - {name: dur_ext_k3, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: extremes, k: 3, first_end: lowest, repeats: all}}
+  - {name: dur_var_k2, kind: level_greedy, rule: {axis: train_duration, k: 2, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
+  - {name: dur_var_k3, kind: level_greedy, rule: {axis: train_duration, k: 3, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
+run_designs: [freq_mid_k1, freq_mid_k2, freq_mid_k3, freq_ext_k1, freq_ext_k2, freq_ext_k3, freq_var_k2, freq_var_k3]
+cross: true
+readouts:
+  names: [rmse_norm, r2, sigma_spearman]
+  min_sites: 5
+figures:
+  formats: [svg]
+  readout: r2_unqueried
+  curves_exclude: [observed_mean]
+  fit_summary: null
+  illustration:
+    designs: []                          # 3-D tasks: no illustration
+    reps: [0]
+    max_tasks: null
+    snapshots: [1.0]
+    reconstructors: null
+    interval: 0.8
+    bands_2d: false
+    layout_2d: curves
+    dense_points: 120
+    check_atol: 0.01
+    device: cpu
+    workers: 1
+  elpd: null
+  waveform_curves: null
+  queries_to_tau: null

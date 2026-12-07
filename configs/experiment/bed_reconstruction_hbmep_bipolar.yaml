@@ -1,3 +1,29 @@
+# Amended 2026-12-05 (user): ELPD figure on (figures.elpd), zero-density rule = a CONSTANT FLOOR of -20 nats per trial
+#   on the task's range-normalised scale (log density + log ptp(targets)), applied to EVERY model: a truncated log score.
+#   Declared AFTER a diagnostic ELPD on this run had been read (scratch copies, 2026-12-05). Why: TabPFN-2.5 gives a
+#   few far-tail trials exactly zero density (a comb of zero-mass bars after the ensemble is re-binned; 0.01-0.13 % of
+#   trials; on hbMEP its active designs also have a few finite trials below -20), while GP-MLL, the observed mean and the hbMEP MLE curves have finite trials down to -1e4 / -7e4 nats
+#   (overconfident small-SD predictives), so no floor catches only the -inf trials. Every ELPD row counts the floored
+#   trials (n_floored, n_neginf); summed ELPD is reported with a floor sensitivity (-10 / -30). The hbMEP comparators
+#   are scored with their own Gamma likelihood (HbmepCurveSurrogate.log_density), not a Gaussian summary.
+# Amended 2026-12-05 (user): E2 (memo §5) turned on, same rule as NINDS (2026-12-04). Endpoint: per cell, the queries
+#   to R^2 (all sites) >= tau (declared 0.8 on 2026-11-30), as the FIRST crossing (endpoint) and the SUSTAINED crossing (secondary);
+#   never reached = censored at the budget and kept in every denominator. Systems: each surrogate on its best own
+#   design, selection rule = lowest median AUC of all-site nRMSE over tasks x reps (tau-independent), plus each on
+#   random as a reference. Declared AFTER the run's tables had been read; the full design table is written
+#   (tables/e2_*.csv). Secondary: the tau sweep 0.5-0.98 (figures/queries_to_tau/tau_sensitivity).
+# Amended 2026-12-03 (user): EPIG dropped (TabPFN epig and GP epig_gp: about half of the TabPFN fantasy GPU cost) and
+#   no cross reconstructions (cross: false): each surrogate reconstructs its own designs and the model-free random design;
+#   the hbMEP comparators therefore reconstruct the random design only.
+# Amended 2026-12-02 (user): comparators = the paper's own curves (Tyagi et al. 2025, hbMEP): rectified-logistic and
+#   logistic-5 (its best sigmoid) from libs/hbmep @ v0.9.0 with its Gamma likelihood, fitted per curve by maximum
+#   likelihood on raw responses (configs/model/hbmep_*.yaml); they replace the Boltzmann stand-in. The data file is
+#   byte-identical to the paper's Zenodo 15875078 rat_scs.csv (md5 bdd8475af0a56969a92491301dae7c9d).
+# Amended 2026-12-01 (user): one merged run per task, tag bipolar (was bipolar_criteria): every design, the BED criteria
+#   included, lands in one tables/ and figures/ copy. Figures: no IQR band on the error curves; median lines
+#   25 % thicker; illustrations of every design and task, one sub-folder per design, 25/50/75/100 % of the
+#   queries, no caption, no observed-mean band (refits on CPU, check_atol 0.01 for cross-device refits);
+#   new ELPD figure (out-of-sample log predictive density, after Tyagi et al. 2025), table tables/elpd.csv.
 # Amended 2026-11-30 (user; research log 2026-11-30 'Hyp D Reframed: Best-vs-Best Surrogate Systems, One R2 Metric';
 #   memo docs/ideas/bed-watson-like-questions-and-experiments.md). TFM criteria phase: do max-entropy / EIG / IMSE / EPIG
 #   improve on max-variance or random for TabPFN-2.5? Supersedes the y-scaling, design and run_designs lines below.
@@ -5,8 +31,8 @@
 #   R^2 >= tau, tau = 0.8); figures.readout stays rmse_norm_all until the R^2 readouts are built.
 #   y scaling: online min-max (GP-MLL fails on raw y: 2026-11-30 scaler check). TabPFN is exactly invariant to it, but the
 #   scaler is part of every design cell's key, so the TFM cells are computed under the GP phase's scaler.
-#   Designs here are TabPFN-only; gp_mll (and boltzmann) return in the GP phase (CPU). K = 32 (user, 2026-11-30, from the sizing run).
-#   Tag bipolar_criteria; the 2026-11-27 runs (tag bipolar, full set, y none) keep their resolved config.yaml.
+#   Designs here are TabPFN-only; gp_mll returns in the GP phase (CPU). K = 32 (user, 2026-11-30, from the sizing run).
+#   Tag bipolar (merged 2026-12-01; the 2026-11-27 raw-y runs under that name were deleted, user).
 #
 # BED reconstruction on the hbMEP rat cervical epidural SCS recruitment curves, bipolar contacts (Hyp D, task plan Step 10;
 # written 2026-11-26). Task definition: output/bed_screening/hbmep_rat/README.md, "BED formalization".
@@ -37,10 +63,12 @@
 #   TabPFN is chosen after sizing; for GP-MLL the fantasy criteria do not depend on K (frozen GP: the posterior
 #   variance does not depend on the fantasy value; max-entropy = max-variance), so its entries keep the default.
 #   Each phase is the same config with overrides (cells are shared through the cache; never mix hardware in a unit):
-#   TabPFN, GPU:  run_designs=[random,max_variance,max_entropy,eig,imse,epig] reconstructors=[tabpfn_v2_5,observed_mean]
-#   GP-MLL, CPU:  run_designs=[random,max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[gp_mll,observed_mean]
-#   cross, GPU:   run_designs=[max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[tabpfn_v2_5,observed_mean]
-#   cross, CPU:   run_designs=[max_variance,max_entropy,eig,imse,epig] reconstructors=[gp_mll,observed_mean] (after TabPFN)
+#   TabPFN, GPU:  run_designs=[random,max_variance,max_entropy,eig,imse] reconstructors=[tabpfn_v2_5,observed_mean]
+#   GP-MLL, CPU:  run_designs=[random,max_variance_gp,eig_gp,imse_gp] reconstructors=[gp_mll,observed_mean]
+#   (no cross passes: cross: false, user 2026-12-03)
+#   hbMEP comparators, CPU, pfns4neurostim-hbmep env (user, 2026-12-02), after both design phases: no run_designs override,
+#                 reconstructors=[hbmep_rectified_logistic,hbmep_logistic5] (reconstruction only; they fit raw y and
+#                 never drive a design). Replots that refit them (illustrations) also run in that env.
 #   assembly:     no override, --only-cached.
 #
 experiment: bed_reconstruction
@@ -155,7 +183,7 @@ tasks:
 data_root: ./data
 output_root: output/bed_reconstruction
 cells_root: output/cells
-tag: bipolar_criteria                  # TFM criteria phase (2026-11-30)
+tag: bipolar                       # merged run (user, 2026-12-01; was bipolar_criteria)
 seed: 42
 device: cpu
 n_reps: 5                                # P2 repetitions (initial design and tie-breaks)
@@ -166,20 +194,18 @@ online_y_scaler: minmax                  # 2026-11-30 (user): GP-MLL fails on ra
 budget: 20                               # total amplitudes queried including n_init
 n_init: 5                                 # = Boltzmann min_points, so its first scored prefix is a real fit (user, 2026-11-26)
 model_params: {tabpfn_v2_5: {device: cuda}}   # fantasy designs on the GPU (2026-11-30)
-reconstructors: [tabpfn_v2_5, gp_mll, observed_mean]   # full set; each phase overrides it (header)
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean, hbmep_rectified_logistic, hbmep_logistic5]   # full set; each phase overrides it (header)
 designs:                                 # model-split entries (2026-11-30): a design's params (K) enter its cell key
   - {name: random, kind: active, acquisition: random, params: {}, models: null}
   - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
   - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}
   - {name: eig, kind: active, acquisition: eig, params: {n_strata: 32}, models: [tabpfn_v2_5]}
   - {name: imse, kind: active, acquisition: imse, params: {n_strata: 32}, models: [tabpfn_v2_5]}
-  - {name: epig, kind: active, acquisition: epig, params: {n_strata: 32}, models: [tabpfn_v2_5]}
   - {name: max_variance_gp, kind: active, acquisition: max_variance, params: {}, models: [gp_mll]}
   - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
   - {name: imse_gp, kind: active, acquisition: imse, params: {}, models: [gp_mll]}
-  - {name: epig_gp, kind: active, acquisition: epig, params: {}, models: [gp_mll]}
 run_designs: null                        # every design above
-cross: true                              # every design x every reconstructor (separates design and reconstruction effects)
+cross: false                             # own designs + model-free designs only (user, 2026-12-03: no cross reconstructions)
 readouts:
   names: [rmse_norm, r2, sigma_spearman]
   min_sites: 5                           # fewest sites for sigma_spearman (every amplitude is scored)
@@ -194,12 +220,29 @@ figures:
     paired_against: [gp_mll]
     calibration_readout: sigma_spearman_all   # SD vs |error| rank agreement (no coverage readout recorded)
   illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
-    designs: []                          # enabled at the final assembly (phase overrides would break it)
+    designs: all                         # every design of the run, one sub-folder each (user, 2026-12-01)
     reps: [0]
-    max_tasks: 2                         # first N tasks of the run, or null
-    snapshots: [n_init, mid, budget]     # first scored prefix, rounded midpoint, full sequence (or integers)
+    max_tasks: null                      # every task of the run
+    snapshots: [0.25, 0.5, 0.75, 1.0]    # fractions of the queries (user, 2026-12-01: 4 panels)
     reconstructors: null                 # all configured reconstructors
     interval: 0.8                        # central coverage of the bands (mean +/- z SD), null = no band
     bands_2d: false                      # bands on 2-D tasks
+    layout_2d: curves                     # 2-D layout: curves | surfaces (user, 2026-12-04)
     dense_points: 120                    # prediction grid points per curve
-    check_atol: 1.0e-9                   # refitted vs stored all-site nRMSE
+    check_atol: 0.01                     # refit vs stored all-site nRMSE (CPU refit of GPU cells)
+    device: cpu                          # refits never compete with GPU lanes
+    workers: 4                           # processes, one task each
+  elpd:                                  # ELPD (user, 2026-12-05): floor declared in the header
+    snapshots: [0.25, 0.5, 0.75, 1.0]
+    designs: deployment
+    device: cpu
+    workers: 4
+    floor_nats: -20.0                    # per-trial floor, nats on the range-normalised scale, every model
+  waveform_curves: null                  # screening views from the surrogate maps: in-house 3-D sweep only (2026-12-02)
+  queries_to_tau:                        # E2 (user, 2026-12-05; header): queries to R^2 >= tau, all sites
+    readout: r2_all
+    tau: 0.8                             # declared 2026-11-30 (user)
+    tau_grid: [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.92, 0.94, 0.96, 0.98]   # sensitivity (secondary figure)
+    best_by: auc_rmse_norm_all           # each surrogate's best own design: lowest median AUC of all-site nRMSE
+    lower_is_better: true
+    references: [random]                 # each surrogate also on the shared random design (lighter lines)

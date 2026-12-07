@@ -2,8 +2,9 @@
 
 * :func:`plot_error_curves` -- error vs queries per (design, reconstructor).
 * :func:`plot_reconstruction_illustration` -- how each reconstructor rebuilds one task's response curve(s) from the
-  first t queries of a stored design sequence, against the recorded values (one figure per task and design; the data
-  are assembled, and the reconstructors refitted, in ``experiments/bed_reconstruction_figures.py``).
+  first t queries of its OWN design sequence, against the recorded values (one figure per task and design type, every
+  model on its own design; the data are assembled, and the reconstructors refitted, in
+  ``experiments/bed_reconstruction_figures.py``).
 
 Error curves: one panel per reconstructor (colour = the reconstructor, from ``style``), one line per design (linestyle and shade =
 the design, :func:`style.series_style`): the median over tasks and reps of a held-out readout at each query count, with
@@ -12,7 +13,6 @@ whiskers). The aggregation is per site set first (each cell's readout), then acr
 """
 from __future__ import annotations
 
-import textwrap
 from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
@@ -27,7 +27,7 @@ from . import style
 __all__ = ["plot_error_curves", "target_reach", "plot_target_reach", "paired_differences",
            "plot_paired_differences", "plot_calibration", "deployment_view", "plot_design_matrix", "design_display_label", "ReconSnapshot", "ReconIllustration",
            "plot_reconstruction_illustration", "interval_z",
-           "response_reference", "as_percent_of_max"]
+           "response_reference", "as_percent_of_max", "elpd_differences", "plot_elpd"]
 
 #: Quantiles of the band / whiskers around the median.
 _IQR: tuple[float, float] = (0.25, 0.75)
@@ -41,17 +41,21 @@ def design_display_label(label: str) -> str:
     return f"{name} ({style.model_label(model)} design)" if model else name
 
 
-def plot_error_curves(steps: pd.DataFrame, cells: pd.DataFrame, readout: str, exclude: Sequence[str] = ()):
+def plot_error_curves(steps: pd.DataFrame, cells: pd.DataFrame, readout: str, exclude: Sequence[str] = (),
+                      band: bool = True):
     """Median (IQR) of ``readout`` vs the number of queries, every reconstructor in one panel (user, 2026-11-27).
 
     Colour = the reconstructor (its ``style`` colour, shaded per design), linestyle = the design
-    (:func:`style.series_style`); a legend entry names both.
+    (:func:`style.series_style`); a legend entry names both. The median line is
+    :data:`style.BED_SUMMARY_LINE_SCALE` times the base line width.
 
     Args:
         steps: ``tables/steps.csv`` of a run.
         cells: ``tables/cells.csv`` of a run (fixed designs: one row per cell).
         readout: Column of ``steps`` to plot (e.g. ``rmse_norm_all``).
         exclude: Reconstructors left out of the figure (``figures.curves_exclude``; their rows stay in the tables).
+        band: Draw the inter-quartile band (the error-curve figure of a run draws none since 2026-12-01, user; the
+            calibration figure keeps it).
 
     Returns:
         The figure.
@@ -68,6 +72,7 @@ def plot_error_curves(steps: pd.DataFrame, cells: pd.DataFrame, readout: str, ex
     recons = [r for r in style.MODEL_ORDER if r in present]
     recons += sorted(present - set(recons))
     labels = sorted(steps["design_label"].unique())
+    lw = style.LINE_WIDTH * style.BED_SUMMARY_LINE_SCALE
     fig, ax = style.figure("onehalf", layout=style.LAYOUT_ENGINE)
     for recon in recons:
         sub = steps[steps["reconstructor"] == recon]
@@ -84,13 +89,13 @@ def plot_error_curves(steps: pd.DataFrame, cells: pd.DataFrame, readout: str, ex
                 x = float(np.median(final["n_queries_final"]))
                 lo, mid, hi = np.nanquantile(y, [_IQR[0], 0.5, _IQR[1]])
                 ax.errorbar([x], [mid], yerr=[[mid - lo], [hi - mid]], color=st.color, marker=st.marker,
-                            markersize=style.MARKER_SIZE + 1, linestyle="none", linewidth=style.LINE_WIDTH,
-                            label=name)
+                            markersize=style.MARKER_SIZE + 1, linestyle="none", linewidth=lw, label=name)
                 continue
             g = rows.groupby("n_queries")[readout]
             q = g.quantile([_IQR[0], 0.5, _IQR[1]]).unstack()                     # [n_steps, 3]
-            ax.plot(q.index, q[0.5], color=st.color, linestyle=st.linestyle, linewidth=style.LINE_WIDTH, label=name)
-            ax.fill_between(q.index, q[_IQR[0]], q[_IQR[1]], color=st.color, alpha=style.BAND_ALPHA, linewidth=0)
+            ax.plot(q.index, q[0.5], color=st.color, linestyle=st.linestyle, linewidth=lw, label=name)
+            if band:
+                ax.fill_between(q.index, q[_IQR[0]], q[_IQR[1]], color=st.color, alpha=style.BAND_ALPHA, linewidth=0)
     ax.set_xlabel(style.axis_label("n_queries"))
     ax.set_ylabel(style.axis_label(readout))
     style.set_integer_xaxis(ax)
@@ -170,7 +175,7 @@ def plot_target_reach(steps: pd.DataFrame, readout: str, target: float, exclude:
                 continue
             st = style.series_style(recon, label, labels)
             ax.plot(rows["n_queries"], 100.0 * rows["share"], color=st.color, linestyle=st.linestyle,
-                    linewidth=style.LINE_WIDTH,
+                    linewidth=style.LINE_WIDTH * style.BED_SUMMARY_LINE_SCALE,
                     label=style.BED_CURVE_LEGEND.format(model=style.model_label(recon),
                                                         design=design_display_label(label)))
     ax.set_xlabel(style.axis_label("n_queries"))
@@ -206,7 +211,9 @@ def paired_differences(cells: pd.DataFrame, metric: str, model: str, other: str)
             out.append(pd.DataFrame({"task_id": per.index, "diff": (per[model] - per[other]).to_numpy(),
                                      "group": style.BED_PAIRED_SAME.format(design=name)}))
     own = deployment_view(sub[sub["design_model"].notna()])
-    for name, g in own.groupby("design"):
+    # Pair own designs by acquisition type, not design name: model-split designs (``eig`` for TabPFN, ``eig_gp`` for
+    # GP-MLL, 2026-11-30) share the criterion but not the name (fixed 2026-12-01; tables without the column fall back).
+    for name, g in own.groupby("acq_type" if "acq_type" in own.columns else "design"):
         per = g.groupby(["task_id", "reconstructor"])[metric].mean().unstack("reconstructor")
         if {model, other} <= set(per.columns):
             per = per.dropna(subset=[model, other])
@@ -242,7 +249,8 @@ def plot_paired_differences(cells: pd.DataFrame, metric: str, model: str, others
         labels = list(dict.fromkeys(diff["group"]))                      # same-queries groups first, then own designs
         data = [diff.loc[diff["group"] == lab, "diff"].to_numpy(dtype=float) for lab in labels]
         ax.boxplot(data, positions=list(range(len(labels))), widths=0.5, showfliers=False,
-                   medianprops={"color": style.model_color(model), "linewidth": style.LINE_WIDTH})
+                   medianprops={"color": style.model_color(model),
+                                "linewidth": style.LINE_WIDTH * style.BED_SUMMARY_LINE_SCALE})
         for i, y in enumerate(data):
             x = i + np.linspace(-style.BED_PAIRED_SPREAD, style.BED_PAIRED_SPREAD, y.size)      # [n_tasks]
             ax.scatter(x, y, s=style.BED_PAIRED_POINT_SIZE, color=style.model_color(other),
@@ -261,7 +269,7 @@ def plot_calibration(steps: pd.DataFrame, readout: str, exclude: Sequence[str] =
     Active designs only (a fixed design has no query order).
     """
     act = steps[steps["design_kind"] == "active"]
-    fig = plot_error_curves(act, act.iloc[0:0], readout, exclude)
+    fig = plot_error_curves(act, act.iloc[0:0], readout, exclude, band=True)
     fig.axes[0].axhline(0.0, color=style.OUTLINE_COLOR, linewidth=style.REFERENCE_LINE_WIDTH, zorder=1)
     fig.axes[0].set_title(style.BED_CALIBRATION_TITLE, fontsize=style.FONT_SIZES["title"])
     return fig
@@ -307,7 +315,7 @@ def plot_design_matrix(cells: pd.DataFrame, metric: str, exclude: Sequence[str] 
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class ReconSnapshot:
-    """Every reconstructor's prediction after the first ``t`` queries of one design sequence.
+    """Every reconstructor's prediction after the first ``t`` queries of its own design sequence.
 
     Shapes: ``G`` dense-grid points of the parent :class:`ReconIllustration`.
 
@@ -328,14 +336,17 @@ class ReconSnapshot:
 
 @dataclass(frozen=True)
 class ReconIllustration:
-    """One task x design sequence to illustrate.
+    """One task x design type to illustrate: every reconstructor on its own design sequence (user, 2026-12-02).
 
-    Shapes: ``S`` sites, ``D`` axes (1 or 2), ``T`` queries in the sequence, ``H`` held-out sites, ``G`` dense points.
+    A model-split design type (``eig`` for TabPFN-2.5, ``eig_gp`` for GP-MLL) draws each model on its own sequence; a
+    model-free design (random, a fixed P1 rule) gives every reconstructor the same sequence.
+
+    Shapes: ``S`` sites, ``D`` axes (1 or 2), ``T`` queries per sequence, ``H`` held-out sites, ``G`` dense points.
 
     Attributes:
         task_id: Task identifier.
-        meta: Task meta (named in the title through :data:`style.BED_ILLUSTRATION_TITLE_KEYS`).
-        design_label: Design label (``name`` or ``name:model``).
+        meta: Task meta (the subject tag :data:`style.BED_ILLUSTRATION_SUBJECT_KEY` is named in the title).
+        design: Design type (acquisition type of an active design, design name of a fixed one).
         rep: Repetition index (-1 for a fixed design).
         axes: Axis names; the x axis is ``axes[0]``, a 2-D task draws one series per level of ``axes[1]``.
         axis_labels: Figure label of each axis, with its unit.
@@ -344,19 +355,22 @@ class ReconIllustration:
         trials: Recorded responses per site (raw units).
         targets: Per-site target (mean of the recorded trials), shape [S].
         held_out: Held-out site indices, shape [H].
-        query_sites: Site of every query of the sequence, in order, shape [T].
-        query_values: Observed value of every query, shape [T].
+        query_sites: Per reconstructor, the site of every query of its own sequence, in order, shape [T].
+        query_values: Per reconstructor, the observed value of every query of its own sequence, shape [T].
         X_dense: Dense prediction grid in raw units, shape [G, D] (2-D: a dense ``axes[0]`` grid at every measured
             level of ``axes[1]``).
         snapshots: The drawn prefixes, ascending t.
         reconstructors: Reconstructors drawn, in drawing order.
         coverage: Nominal central coverage of the bands, or ``None`` for no band.
         online_y: The run's online y scaler (caption).
+        layout_2d: How a 2-D task is drawn (:data:`style.BED_ILLUSTRATION_LAYOUTS`): ``curves`` (one line per level of
+            ``axes[1]``, predictions on ``X_dense``) or ``surfaces`` (heatmaps on the site grid; ``X_dense`` must then
+            be ``X_sites``).
     """
 
     task_id: str
     meta: Mapping[str, str]
-    design_label: str
+    design: str
     rep: int
     axes: tuple[str, ...]
     axis_labels: tuple[str, ...]
@@ -365,13 +379,14 @@ class ReconIllustration:
     trials: tuple[np.ndarray, ...]
     targets: np.ndarray
     held_out: np.ndarray
-    query_sites: np.ndarray
-    query_values: np.ndarray
+    query_sites: Mapping[str, np.ndarray]
+    query_values: Mapping[str, np.ndarray]
     X_dense: np.ndarray
     snapshots: tuple[ReconSnapshot, ...]
     reconstructors: tuple[str, ...]
     coverage: float | None
     online_y: str
+    layout_2d: str = "curves"
 
     def __post_init__(self) -> None:
         n_s, n_d, n_g = self.X_sites.shape[0], len(self.axes), self.X_dense.shape[0]
@@ -380,24 +395,36 @@ class ReconIllustration:
                              f"labels {len(self.axis_labels)} do not match {n_d} axes.")
         if self.targets.shape != (n_s,) or len(self.trials) != n_s:
             raise ValueError(f"{self.task_id}: targets / trials do not match {n_s} sites.")
-        if self.query_sites.shape != self.query_values.shape:
-            raise ValueError(f"{self.task_id}: query sites and values differ in shape.")
+        for r in self.reconstructors:
+            if r not in self.query_sites or r not in self.query_values:
+                raise ValueError(f"{self.task_id}: no query sequence for {r}.")
+            if np.shape(self.query_sites[r]) != np.shape(self.query_values[r]):
+                raise ValueError(f"{self.task_id}: {r} query sites and values differ in shape.")
         if not self.snapshots:
             raise ValueError(f"{self.task_id}: no snapshot to draw.")
+        n_min = min(int(np.size(self.query_sites[r])) for r in self.reconstructors)
         for snap in self.snapshots:
-            if not 1 <= snap.t <= self.query_sites.size:
-                raise ValueError(f"{self.task_id}: snapshot t={snap.t} outside [1, {self.query_sites.size}].")
+            if not 1 <= snap.t <= n_min:
+                raise ValueError(f"{self.task_id}: snapshot t={snap.t} outside [1, {n_min}].")
             for r in self.reconstructors:
                 if np.shape(snap.mean[r]) != (n_g,) or np.shape(snap.std[r]) != (n_g,):
                     raise ValueError(f"{self.task_id}: {r} at t={snap.t} is not on the {n_g}-point grid.")
+        if self.layout_2d not in style.BED_ILLUSTRATION_LAYOUTS:
+            raise ValueError(f"{self.task_id}: layout_2d {self.layout_2d!r} not in {style.BED_ILLUSTRATION_LAYOUTS}.")
+        if self.layout_2d == "surfaces" and n_d == 2 and not np.array_equal(self.X_dense, self.X_sites):
+            raise ValueError(f"{self.task_id}: a surface illustration is predicted at the sites (X_dense = X_sites).")
         if self.coverage is not None and not 0.0 < self.coverage < 1.0:
             raise ValueError(f"{self.task_id}: coverage must be in (0, 1) or None, got {self.coverage!r}.")
 
     @property
-    def title_task(self) -> str:
-        """The task named by its meta (subject, channel, condition, ...), or its id."""
-        parts = [str(self.meta[k]) for k in style.BED_ILLUSTRATION_TITLE_KEYS if k in self.meta]
-        return " | ".join(parts) if parts else self.task_id
+    def subject(self) -> str:
+        """The subject tag of the task (its meta), or its id."""
+        return str(self.meta.get(style.BED_ILLUSTRATION_SUBJECT_KEY, self.task_id))
+
+    @property
+    def n_queries(self) -> int:
+        """Length of the longest drawn sequence (the snapshot titles' total)."""
+        return max(int(np.size(self.query_sites[r])) for r in self.reconstructors)
 
 
 def interval_z(coverage: float) -> float:
@@ -443,19 +470,9 @@ def as_percent_of_max(ill: ReconIllustration) -> ReconIllustration:
     snaps = tuple(replace(s, mean={m: np.asarray(v, dtype=float) * k for m, v in s.mean.items()},
                           std={m: np.asarray(v, dtype=float) * k for m, v in s.std.items()}) for s in ill.snapshots)
     return replace(ill, trials=tuple(np.asarray(t, dtype=float) * k for t in ill.trials), targets=ill.targets * k,
-                   query_values=ill.query_values * k, snapshots=snaps,
+                   query_values={m: np.asarray(v, dtype=float) * k for m, v in ill.query_values.items()},
+                   snapshots=snaps,
                    response_label=style.BED_ILLUSTRATION_RESPONSE_LABEL)
-
-
-def _caption(ill: ReconIllustration, width: float, ref: float, unit: str) -> str:
-    """Footer caption, wrapped for a figure ``width`` inches wide (SVG text cannot wrap itself)."""
-    band = "" if ill.coverage is None else style.BED_ILLUSTRATION_BAND_NOTE.format(
-        z=interval_z(ill.coverage), c=100.0 * ill.coverage)
-    any_fallback = any(v for snap in ill.snapshots for v in snap.fallback.values())
-    text = style.BED_ILLUSTRATION_CAPTION.format(
-        design=design_display_label(ill.design_label), scaler=ill.online_y, band=band, ref=ref, unit=unit,
-        fallback=style.BED_ILLUSTRATION_FALLBACK_NOTE if any_fallback else "")
-    return textwrap.fill(text, width=int(width * style.BED_ILLUSTRATION_CAPTION_CHARS_PER_INCH))
 
 
 def _marker_handle(label: str, **kw: object) -> tuple[mpl.lines.Line2D, str]:
@@ -463,19 +480,16 @@ def _marker_handle(label: str, **kw: object) -> tuple[mpl.lines.Line2D, str]:
     return mpl.lines.Line2D([], [], linestyle="", **kw), label
 
 
-def _common_handles(ill: ReconIllustration, trial_color: str, target_color: str, ring: bool
+def _common_handles(ill: ReconIllustration, trial_color: str, trial_alpha: float, target_color: str
                     ) -> list[tuple[mpl.artist.Artist, str]]:
-    """Legend entries shared by both layouts: recorded trials, target, queried, held out, band."""
+    """Legend entries shared by both layouts: recorded trials, target, held out, band. No query markers (user,
+    2026-12-02: the queried points are not drawn)."""
     text, ms = style.BED_ILLUSTRATION_TEXT, style.MARKER_SIZE
     handles = [
-        _marker_handle(text["trials"], marker="o", color=trial_color, alpha=style.BED_ILLUSTRATION_TRIAL_ALPHA,
+        _marker_handle(text["trials"], marker="o", color=trial_color, alpha=trial_alpha,
                        ms=ms * style.BED_ILLUSTRATION_TRIAL_SIZE),
         (mpl.lines.Line2D([], [], color=target_color, ls=style.BED_ILLUSTRATION_TARGET_LINESTYLE,
                           lw=style.LINE_WIDTH), text["target"]),
-        _marker_handle(text["queried"], marker=style.BED_ILLUSTRATION_QUERY_MARKER,
-                       markerfacecolor="none" if ring else style.BED_ILLUSTRATION_QUERY_COLOR,
-                       markeredgecolor=style.BED_ILLUSTRATION_QUERY_COLOR,
-                       ms=ms * (style.BED_ILLUSTRATION_RING_SIZE if ring else style.BED_ILLUSTRATION_QUERY_SIZE)),
     ]
     if ill.held_out.size:                                  # held_out.fraction 0 (NINDS, hbMEP): no held-out entry
         handles.append(_marker_handle(text["held_out"], marker=style.BED_ILLUSTRATION_HELD_MARKER,
@@ -495,26 +509,23 @@ def _draw_held_out(ax: mpl.axes.Axes, x: np.ndarray, y: np.ndarray) -> None:
 
 
 def _panel_1d(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, z: float | None) -> None:
-    """One snapshot of a 1-D task: trials, target, held-out, queried so far, each reconstructor's mean (+ band)."""
+    """One snapshot of a 1-D task: recorded trials (black), target, held-out, each reconstructor's mean (+ band)."""
     x_sites = ill.X_sites[:, 0]                                                        # [S]
     xd = ill.X_dense[:, 0]                                                             # [G]
     ms = style.MARKER_SIZE
     for i, tr in enumerate(ill.trials):
         ax.plot(np.full(len(tr), x_sites[i]), tr, linestyle="", marker="o", color=style.BED_ILLUSTRATION_TRIAL_COLOR,
-                alpha=style.BED_ILLUSTRATION_TRIAL_ALPHA, ms=ms * style.BED_ILLUSTRATION_TRIAL_SIZE, mew=0, zorder=1)
+                alpha=style.BED_ILLUSTRATION_TRIAL_ALPHA_1D, ms=ms * style.BED_ILLUSTRATION_TRIAL_SIZE, mew=0, zorder=1)
     order = np.argsort(x_sites, kind="stable")                                         # [S]
     ax.plot(x_sites[order], ill.targets[order], color=style.BED_ILLUSTRATION_TARGET_COLOR,
             ls=style.BED_ILLUSTRATION_TARGET_LINESTYLE, lw=style.LINE_WIDTH, zorder=2)
     for model in ill.reconstructors:
         mean, std = np.asarray(snap.mean[model]), np.asarray(snap.std[model])         # [G], [G]
         color = style.model_color(model)
-        if z is not None:
+        if z is not None and model not in style.BED_ILLUSTRATION_NO_BAND:
             ax.fill_between(xd, mean - z * std, mean + z * std, color=color, alpha=style.BAND_ALPHA, lw=0, zorder=3)
         ax.plot(xd, mean, **style.plot_kwargs(model, marker="", label="_nolegend_"))
     _draw_held_out(ax, x_sites[ill.held_out], ill.targets[ill.held_out])
-    q = slice(0, snap.t)
-    ax.plot(x_sites[ill.query_sites[q]], ill.query_values[q], linestyle="", marker=style.BED_ILLUSTRATION_QUERY_MARKER,
-            color=style.BED_ILLUSTRATION_QUERY_COLOR, ms=ms * style.BED_ILLUSTRATION_QUERY_SIZE, zorder=7)
     text = style.BED_ILLUSTRATION_TEXT
     lines = [(text["score_header"], mpl.rcParams["text.color"])]
     lines += [(text["score"].format(model=style.model_label(m), rmse=snap.rmse[m]) + _fallback_suffix(snap, m),
@@ -540,13 +551,11 @@ def _panel_2d(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, mo
               levels: np.ndarray, colors: Sequence[str], z: float | None) -> None:
     """One snapshot of a 2-D task: the measured row (``model=None``) or one reconstructor's row.
 
-    Both draw, per level of ``axes[1]``, held-out diamonds and rings on the sites queried so far. The measured row adds
-    every recorded trial and the target (dashed, level colour); a model row adds its predictive mean on the dense grid
-    (solid, level colour), its band when ``z`` is given, and the targets as small points.
+    Both draw, per level of ``axes[1]``, held-out diamonds. The measured row adds every recorded trial and the target
+    (dashed, level colour); a model row adds its predictive mean on the dense grid (solid, level colour), its band when
+    ``z`` is given, and the targets as small points. Queried sites are not marked (user, 2026-12-02).
     """
     ms = style.MARKER_SIZE
-    queried = np.zeros(ill.X_sites.shape[0], dtype=bool)                              # [S]
-    queried[ill.query_sites[: snap.t]] = True
     for level, color in zip(levels, colors):
         at = np.flatnonzero(ill.X_sites[:, 1] == level)                                # [n_l]
         at = at[np.argsort(ill.X_sites[at, 0], kind="stable")]
@@ -563,36 +572,103 @@ def _panel_2d(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, mo
             dense = np.flatnonzero(ill.X_dense[:, 1] == level)                         # [g_l]
             xd = ill.X_dense[dense, 0]                                                 # [g_l]
             mean, std = np.asarray(snap.mean[model])[dense], np.asarray(snap.std[model])[dense]   # [g_l], [g_l]
-            if z is not None:
+            if z is not None and model not in style.BED_ILLUSTRATION_NO_BAND:
                 ax.fill_between(xd, mean - z * std, mean + z * std, color=color, alpha=style.BAND_ALPHA, lw=0,
                                 zorder=1)
             ax.plot(xd, mean, color=color, lw=style.LINE_WIDTH, ls="-", zorder=3)
             ax.plot(x, ill.targets[at], linestyle="", marker="o", color=color,
                     ms=ms * style.BED_ILLUSTRATION_TRIAL_SIZE, alpha=style.BED_ILLUSTRATION_TRIAL_ALPHA, mew=0,
                     zorder=2)
-        q = at[queried[at]]
-        ax.plot(ill.X_sites[q, 0], ill.targets[q], linestyle="", marker=style.BED_ILLUSTRATION_QUERY_MARKER,
-                markerfacecolor="none", markeredgecolor=style.BED_ILLUSTRATION_QUERY_COLOR,
-                ms=ms * style.BED_ILLUSTRATION_RING_SIZE,
-                mew=style.REFERENCE_LINE_WIDTH * style.BED_ILLUSTRATION_EDGE_WIDTH, zorder=6)
     _draw_held_out(ax, ill.X_sites[ill.held_out, 0], ill.targets[ill.held_out])
 
 
+def _site_grid(ill: ReconIllustration, values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lay one value per site out on the (``axes[1]`` rows, ``axes[0]`` columns) level grid; absent sites are NaN.
+
+    Returns:
+        ``(grid [L1, L0], levels_0 [L0], levels_1 [L1])``.
+    """
+    lv0, lv1 = np.unique(ill.X_sites[:, 0]), np.unique(ill.X_sites[:, 1])            # [L0], [L1]
+    grid = np.full((lv1.size, lv0.size), np.nan)                                       # [L1, L0]
+    grid[np.searchsorted(lv1, ill.X_sites[:, 1]), np.searchsorted(lv0, ill.X_sites[:, 0])] = values
+    return grid, lv0, lv1
+
+
+def _panel_surface(ax: mpl.axes.Axes, ill: ReconIllustration, values: np.ndarray, vlim: tuple[float, float]
+                   ) -> mpl.image.AxesImage:
+    """One map of a 2-D task as a heatmap on the site grid (``axes[0]`` along x, ``axes[1]`` along y), clipped to
+    ``vlim``; held-out sites as open diamonds."""
+    grid, lv0, lv1 = _site_grid(ill, np.asarray(values, dtype=float))
+    im = ax.imshow(np.ma.masked_invalid(grid), origin="lower", aspect="auto", cmap=style.BED_ILLUSTRATION_SURFACE_CMAP,
+                   vmin=vlim[0], vmax=vlim[1], interpolation="nearest")
+    ax.set_xticks(np.arange(lv0.size), [f"{v:g}" for v in lv0])
+    ax.set_yticks(np.arange(lv1.size), [f"{v:g}" for v in lv1])
+    held = ill.held_out
+    if held.size:
+        ax.plot(np.searchsorted(lv0, ill.X_sites[held, 0]), np.searchsorted(lv1, ill.X_sites[held, 1]), linestyle="",
+                marker=style.BED_ILLUSTRATION_HELD_MARKER, markerfacecolor="none", markeredgecolor="white",
+                ms=style.MARKER_SIZE * style.BED_ILLUSTRATION_HELD_SIZE, zorder=6)
+    return im
+
+
+def _plot_surfaces(ill: ReconIllustration) -> mpl.figure.Figure:
+    """The ``surfaces`` layout of a 2-D task: the measured map, then one row per reconstructor x snapshot column.
+
+    Row 0 holds the measured targets once (first column); each later row is one reconstructor's predicted map at each
+    snapshot, with its all-site nRMSE in the corner. One colour range for every panel: the measured targets (in % of the
+    largest recorded response); predictions beyond it are clipped (view only).
+    """
+    n_cols = len(ill.snapshots)
+    width = _illustration_width(n_cols)
+    rows = 1 + len(ill.reconstructors)
+    panel_h = width / n_cols * style.BED_ILLUSTRATION_PANEL_ASPECT_SURFACE
+    text = style.BED_ILLUSTRATION_TEXT
+    vlim = (float(np.min(ill.targets)), float(np.max(ill.targets)))
+    fig, axes = plt.subplots(rows, n_cols, figsize=(width, rows * panel_h + style.BED_ILLUSTRATION_TITLE_HEIGHT),
+                             squeeze=False, sharex=True, sharey=True, layout=style.LAYOUT_ENGINE)
+    im = _panel_surface(axes[0, 0], ill, ill.targets, vlim)
+    axes[0, 0].set_title(text["measured_surface"])
+    for c in range(1, n_cols):
+        axes[0, c].set_visible(False)
+    for r, model in enumerate(ill.reconstructors, start=1):
+        for c, snap in enumerate(ill.snapshots):
+            ax = axes[r, c]
+            _panel_surface(ax, ill, snap.mean[model], vlim)
+            if r == 1:
+                ax.set_title(text["snapshot"].format(t=snap.t, total=ill.n_queries))
+            ax.text(style.BED_ILLUSTRATION_TEXT_INSET, 1.0 - style.BED_ILLUSTRATION_TEXT_INSET,
+                    text["surface_score"].format(rmse=snap.rmse[model]) + _fallback_suffix(snap, model),
+                    transform=ax.transAxes, ha="left", va="top", color=style.model_color(model),
+                    fontsize=style.FONT_SIZES["annotation"], zorder=8, bbox=_TEXT_BOX)
+        axes[r, 0].set_ylabel(style.model_label(model) + "\n" + ill.axis_labels[1], color=style.model_color(model))
+    axes[0, 0].set_ylabel(text["measured_row"] + "\n" + ill.axis_labels[1])
+    for c in range(n_cols):
+        axes[-1, c].set_xlabel(ill.axis_labels[0])
+    axes[0, 0].set_xlabel(ill.axis_labels[0])
+    axes[0, 0].tick_params(labelbottom=True)
+    fig.colorbar(im, ax=[a for a in axes.ravel() if a.get_visible()], label=ill.response_label)
+    fig.suptitle(style.BED_ILLUSTRATION_TITLE.format(subject=ill.subject, design=ill.design))
+    return fig
+
+
 def plot_reconstruction_illustration(ill: ReconIllustration) -> mpl.figure.Figure:
-    """How each reconstructor rebuilds one task's response curve(s) from the first t queries of a design sequence.
+    """How each reconstructor rebuilds one task's response curve(s) from the first t queries of its own design sequence.
 
     **1-D task** (an I/O curve): one panel per snapshot (columns); every recorded trial (grey points), the per-site
-    target (dashed), the queries so far (filled black), the held-out sites (open diamonds) and each reconstructor's
-    predictive mean on a dense grid (its style colour and linestyle) with its central band; the held-out nRMSE of
-    each reconstructor in the panel's corner.
+    target (dashed), the held-out sites (open diamonds) and each reconstructor's predictive mean on a dense grid (its style colour and linestyle)
+    with its central band; the all-site nRMSE of each reconstructor in the panel's corner.
 
-    **2-D task** (response vs ``axes[0]``, one series per level of ``axes[1]``, colour = level): a first row
+    **2-D task, ``layout_2d = surfaces``** (user, 2026-12-04): the map as a multi-dimensional reconstruction, heatmaps on
+    the site grid (:func:`_plot_surfaces`).
+
+    **2-D task, ``layout_2d = curves``** (response vs ``axes[0]``, one series per level of ``axes[1]``, colour = level): a first row
     "Measured" (recorded trials and the targets), then one row per reconstructor (its predictive mean per level on a
-    dense ``axes[0]`` grid, bands optional, the targets as points); columns = snapshots; queried sites ringed,
-    held-out sites as open diamonds.
+    dense ``axes[0]`` grid, bands optional, the targets as points); columns = snapshots; no query markers;
+    held-out sites as open diamonds. Title: subject tag and design type only (user, 2026-12-02).
 
     Every response is drawn in % of the task's largest recorded response (:func:`as_percent_of_max`). The shared y
-    range is the recorded values plus a pad; predictions beyond it are clipped (view only).
+    range is the recorded values plus a pad; predictions beyond it are clipped (view only). No caption (user,
+    2026-12-01); reconstructors in :data:`style.BED_ILLUSTRATION_NO_BAND` are drawn without a band.
 
     Args:
         ill: The task, sequence and refitted predictions.
@@ -608,11 +684,12 @@ def plot_reconstruction_illustration(ill: ReconIllustration) -> mpl.figure.Figur
         raise NotImplementedError(f"{ill.task_id}: reconstruction illustrations draw 1-D and 2-D tasks only "
                                   f"(this one has {n_d} axes: {ill.axes}).")
     style.apply_style()
-    ref, unit = response_reference(ill), ill.response_label
     ill = as_percent_of_max(ill)
+    if n_d == 2 and ill.layout_2d == "surfaces":
+        return _plot_surfaces(ill)
     n_cols = len(ill.snapshots)
     width = _illustration_width(n_cols)
-    total = int(ill.query_sites.size)
+    total = ill.n_queries
     z = None if ill.coverage is None else interval_z(ill.coverage)
     text = style.BED_ILLUSTRATION_TEXT
     if n_d == 1:
@@ -626,21 +703,19 @@ def plot_reconstruction_illustration(ill: ReconIllustration) -> mpl.figure.Figur
         handles = [(mpl.lines.Line2D([], [], **{k: v for k, v in style.plot_kwargs(m, marker="").items()
                                                  if k != "label"}),
                     text["prediction"].format(model=style.model_label(m))) for m in ill.reconstructors]
-        handles += _common_handles(ill, style.BED_ILLUSTRATION_TRIAL_COLOR, style.BED_ILLUSTRATION_TARGET_COLOR,
-                                   ring=False)
+        handles += _common_handles(ill, style.BED_ILLUSTRATION_TRIAL_COLOR, style.BED_ILLUSTRATION_TRIAL_ALPHA_1D,
+                                   style.BED_ILLUSTRATION_TARGET_COLOR)
     else:
         handles = [(mpl.lines.Line2D([], [], color=col, lw=style.LINE_WIDTH),
                     text["level"].format(label=ill.axis_labels[1], value=float(v))) for v, col in zip(levels, colors)]
-        handles += _common_handles(ill, style.NEUTRAL_GREY, style.NEUTRAL_GREY, ring=True)
+        handles += _common_handles(ill, style.NEUTRAL_GREY, style.BED_ILLUSTRATION_TRIAL_ALPHA, style.NEUTRAL_GREY)
     n_legend_cols = max(1, min(style.BED_ILLUSTRATION_LEGEND_COLUMNS,
                                int(width // style.BED_ILLUSTRATION_LEGEND_COLUMN_WIDTH)))
     n_legend_rows = int(np.ceil(len(handles) / n_legend_cols))
     legend_h = style.BED_ILLUSTRATION_LEGEND_ROW_HEIGHT * n_legend_rows
-    caption = _caption(ill, width, ref, unit)
-    footer = style.BED_ILLUSTRATION_CAPTION_LINE_HEIGHT * (caption.count("\n") + 1)
-    fig = plt.figure(figsize=(width, legend_h + rows * panel_h + footer + style.BED_ILLUSTRATION_TITLE_HEIGHT),
+    fig = plt.figure(figsize=(width, legend_h + rows * panel_h + style.BED_ILLUSTRATION_TITLE_HEIGHT),
                      layout=style.LAYOUT_ENGINE)
-    grid = fig.add_gridspec(rows + 2, n_cols, height_ratios=[legend_h] + [panel_h] * rows + [footer])
+    grid = fig.add_gridspec(rows + 1, n_cols, height_ratios=[legend_h] + [panel_h] * rows)
     first = None
     axes = np.empty((rows, n_cols), dtype=object)
     for r in range(rows):
@@ -677,15 +752,109 @@ def plot_reconstruction_illustration(ill: ReconIllustration) -> mpl.figure.Figur
             axes[r, 0].set_ylabel(name, color=mpl.rcParams["text.color"] if model is None else style.model_color(model))
         fig.supylabel(ill.response_label, fontsize=style.FONT_SIZES["title"])
     first.set_ylim(*_y_range(ill))
-    # Legend and caption sit in their own rows without taking part in the layout (their size would collapse the axes).
+    # The legend sits in its own row without taking part in the layout (its size would collapse the axes).
     head = fig.add_subplot(grid[0, :])
     head.axis("off")
     head.legend(*zip(*handles), loc="center", ncols=n_legend_cols, frameon=False,
                 fontsize=style.FONT_SIZES["legend"]).set_in_layout(False)
-    foot = fig.add_subplot(grid[-1, :])
-    foot.axis("off")
-    foot.text(0.0, 1.0, caption, transform=foot.transAxes, ha="left", va="top",
-              fontsize=style.FONT_SIZES["annotation"], in_layout=False)
-    fig.suptitle(style.BED_ILLUSTRATION_TITLE.format(task=ill.title_task, design=design_display_label(ill.design_label),
-                                                     rep=ill.rep if ill.rep >= 0 else text["no_rep"]))
+    fig.suptitle(style.BED_ILLUSTRATION_TITLE.format(subject=ill.subject, design=ill.design))
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Out-of-sample predictive density (user, 2026-12-01; after Tyagi et al. 2025)
+# ---------------------------------------------------------------------------
+def elpd_differences(elpd: pd.DataFrame) -> pd.DataFrame:
+    """ELPD of every (group, snapshot, reconstructor | design) as a difference from the best, with a paired SE.
+
+    Per task, the reps are averaged first (``lpd_mean``: mean log density per held-out trial of one cell); then, within
+    a (group, snapshot), each row's per-task values are differenced against the row with the highest mean over tasks,
+    on the tasks both have. ``diff`` is the mean of those paired differences and ``se`` their standard error
+    (SD / sqrt(n_tasks)); the best row has 0 and 0.
+
+    Args:
+        elpd: ``tables/elpd.csv``: one row per cell and snapshot with ``group``, ``frac``, ``t``, ``task_id``, ``rep``,
+            ``design_label``, ``reconstructor``, ``lpd_mean``.
+
+    Returns:
+        Columns ``group``, ``frac``, ``t``, ``design_label``, ``reconstructor``, ``elpd`` (mean over tasks), ``diff``,
+        ``se``, ``n_tasks``.
+    """
+    per_task = (elpd.groupby(["group", "frac", "t", "design_label", "reconstructor", "task_id"])["lpd_mean"]
+                .mean().reset_index())
+    out: list[dict[str, object]] = []
+    for (group, frac, t), g in per_task.groupby(["group", "frac", "t"], sort=False):
+        wide = g.pivot_table(index="task_id", columns=["design_label", "reconstructor"], values="lpd_mean")
+        best = wide.mean(axis=0).idxmax()
+        for col in wide.columns:
+            pair = wide[[best, col]].dropna()
+            d = (pair[col] - pair[best]).to_numpy(dtype=float)                       # [n_tasks]
+            se = float(np.std(d, ddof=1) / np.sqrt(d.size)) if d.size > 1 else 0.0
+            out.append({"group": group, "frac": float(frac), "t": int(t), "design_label": col[0],
+                        "reconstructor": col[1], "elpd": float(wide[col].mean()), "diff": float(d.mean()),
+                        "se": se, "n_tasks": int(d.size)})
+    return pd.DataFrame(out)
+
+
+def plot_elpd(elpd: pd.DataFrame, exclude: Sequence[str] = ()):
+    """ELPD difference from the best reconstructor, one panel per snapshot, one row per (reconstructor | design).
+
+    After the model-comparison figure of Tyagi et al. (2025, Brain Stimulation): a point at the mean paired difference
+    from the best row with +/- 1 SE whiskers, the best at 0. Rows are grouped: the random design (every reconstructor
+    on the same queries: the surrogate alone) above, each model on its own design (the deployed system) below.
+
+    Args:
+        elpd: ``tables/elpd.csv`` (see :func:`elpd_differences`).
+        exclude: Reconstructors left out of the figure (their rows stay in the table).
+
+    Returns:
+        The figure.
+
+    Raises:
+        ValueError: If nothing is left to draw.
+    """
+    diffs = elpd_differences(elpd[~elpd["reconstructor"].isin(list(exclude))])
+    if diffs.empty:
+        raise ValueError("ELPD figure: no rows to draw.")
+    snaps = diffs[["frac", "t"]].drop_duplicates().sort_values("frac")
+    groups = [g for g in style.BED_ELPD_GROUP if g in set(diffs["group"])]
+    rows: list[tuple[str, str, str]] = []                                         # (group, design_label, recon)
+    for group in groups:
+        sub = diffs[diffs["group"] == group]
+        for recon in _recons(sub, ()):
+            for label in sorted(sub.loc[sub["reconstructor"] == recon, "design_label"].unique()):
+                rows.append((group, label, recon))
+    n_cols = len(snaps)
+    fig, axes = style.figure(style.BED_ILLUSTRATION_WIDTHS.get(n_cols, "full"), ncols=n_cols, squeeze=False,
+                             sharey=True, panel_aspect=style.BED_ELPD_ROW_ASPECT * max(len(rows), 1),
+                             layout=style.LAYOUT_ENGINE)
+    y = np.arange(len(rows))[::-1]                                                # first row at the top
+    for ax, snap in zip(axes[0], snaps.itertuples()):
+        here = diffs[(diffs["frac"] == snap.frac)]
+        for yi, (group, label, recon) in zip(y, rows):
+            r = here[(here["group"] == group) & (here["design_label"] == label) & (here["reconstructor"] == recon)]
+            if r.empty:
+                continue
+            kw = style.plot_kwargs(recon)
+            ax.errorbar(float(r["diff"].iloc[0]), yi, xerr=float(r["se"].iloc[0]), color=kw["color"],
+                        marker=kw.get("marker", "o"), markersize=style.MARKER_SIZE + 1, linestyle="none",
+                        linewidth=style.LINE_WIDTH * style.BED_SUMMARY_LINE_SCALE, capsize=0)
+        ax.axvline(0.0, color=style.OUTLINE_COLOR, linewidth=style.REFERENCE_LINE_WIDTH, zorder=1)
+        ax.set_title(style.BED_ELPD_PANEL_TITLE.format(frac=100.0 * snap.frac, t=int(snap.t)),
+                     fontsize=style.FONT_SIZES["title"])
+    fig.supxlabel(style.BED_ELPD_XLABEL, fontsize=style.FONT_SIZES["axis_label"])   # one label: shared x units
+    axes[0, 0].set_yticks(y)
+    axes[0, 0].set_yticklabels([style.BED_ELPD_ROW_LABEL.format(model=style.model_label(rec),
+                                                                design=style.BED_ELPD_GROUP[g]
+                                                                if g == "same" else design_display_label(lab))
+                                for g, lab, rec in rows])
+    for k in range(1, len(groups)):                                               # separator between the groups
+        n_above = sum(1 for g, _, _ in rows if g in groups[:k])
+        for ax in axes[0]:
+            ax.axhline(y[n_above - 1] - 0.5, color=style.NEUTRAL_GREY, linewidth=style.REFERENCE_LINE_WIDTH)
+    title = style.BED_ELPD_TITLE
+    floors = elpd["floor_nats"].unique() if "floor_nats" in elpd.columns else []
+    if len(floors) == 1:                                                          # the declared rule, on the figure
+        title += "\n" + style.BED_ELPD_FLOOR_NOTE.format(floor=float(floors[0]))
+    fig.suptitle(title, fontsize=style.FONT_SIZES["title"])
     return fig

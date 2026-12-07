@@ -16,3 +16,6 @@
 [submodule "libs/tabfm"]
 	path = libs/tabfm
 	url = https://github.com/google-research/tabfm
+[submodule "libs/hbmep"]
+	path = libs/hbmep
+	url = https://github.com/hbmep/hbmep

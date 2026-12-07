@@ -1,3 +1,13 @@
+# Amended 2026-12-01 (user): one merged run per task, tag baseline (was criteria): every design, the BED criteria
+#   included, lands in one tables/ and figures/ copy. Figures: no IQR band on the error curves; median lines
+#   25 % thicker; illustrations of every design and task, one sub-folder per design, 25/50/75/100 % of the
+#   queries, no caption, no observed-mean band (refits on CPU, check_atol 0.01 for cross-device refits);
+#   new ELPD figure (out-of-sample log predictive density, after Tyagi et al. 2025), table tables/elpd.csv.
+# Amended 2026-12-02 (user): figures.waveform_curves -- the screening views D3 (marginal curves), D4 (surfaces) and D5
+#   (interactions) rebuilt from each surrogate's predicted map at 75 % of the queries, on each surrogate's best own
+#   design, plus the D3 marginal-curve error and target reach over queries. The best-design rule (lowest median AUC of
+#   all-site nRMSE) was chosen AFTER the run's tables were read (TabPFN-2.5 -> eig, GP-MLL -> eig_gp); final R^2
+#   would pick imse for TabPFN-2.5. Ground truth of every curve = the held-back half-B site means (site-weighted).
 # BED reconstruction on the in-house 7 x 7 x 7 x 10 waveform sweep (Hyp D; written 2026-11-30, user: in-house first).
 # Plan: memo docs/ideas/bed-watson-like-questions-and-experiments.md (§5 common rules, E1 / E2 / E4); research log
 # 2026-11-30 'Hyp D Reframed: Best-vs-Best Surrogate Systems, One R2 Metric'.
@@ -49,7 +59,7 @@ tasks:
 data_root: ./data
 output_root: output/bed_reconstruction
 cells_root: output/cells
-tag: criteria
+tag: baseline                       # merged run (user, 2026-12-01; was criteria)
 seed: 42
 device: cpu
 n_reps: 3                                # initial design and tie-breaks (user, 2026-11-30: 3, not 5, for cost)
@@ -88,12 +98,30 @@ figures:
     paired_against: [gp_mll]
     calibration_readout: sigma_spearman_all
   illustration:
-    designs: []                          # enabled at the final assembly (phase overrides would break it)
+    designs: []                          # in-house tasks are 3-D: illustrations draw 1-D / 2-D tasks only
     reps: [0]
-    max_tasks: 1
-    snapshots: [n_init, mid, budget]
+    max_tasks: null                      # every task of the run
+    snapshots: [0.25, 0.5, 0.75, 1.0]    # fractions of the queries (user, 2026-12-01: 4 panels)
     reconstructors: null                 # all configured reconstructors
     interval: 0.8
     bands_2d: false
+    layout_2d: curves                     # 2-D layout: curves | surfaces (user, 2026-12-04)
     dense_points: 120
-    check_atol: 1.0e-9
+    check_atol: 0.01                     # refit vs stored all-site nRMSE (CPU refit of GPU cells)
+    device: cpu                          # refits never compete with GPU lanes
+    workers: 4                           # processes, one task each
+  elpd: null                             # off here; when on, the declared rule (user, 2026-12-05):
+  #   {snapshots: [0.25, 0.5, 0.75, 1.0], designs: deployment, device: cpu, workers: 4, floor_nats: -20.0}
+  #   (constant floor on the range-normalised scale, every model; see the hbMEP / NINDS headers)
+  waveform_curves:                       # screening views D3 / D4 / D5 from each surrogate's map (user, 2026-12-02)
+    best_by: auc_rmse_norm_all           # each surrogate's best own design: lowest median AUC of all-site nRMSE
+    lower_is_better: true                #   (rule chosen by the user AFTER reading the run's tables; header says so)
+    snapshot: 0.75                       # D3 / D4 / D5 drawn at 75 % of the queries (t = 90 of 120; user)
+    reps: [0]                            # reps drawn; the error curves and target reach use every rep
+    target_error: 0.05                   # marginal-curve nRMSE threshold of target_reach_d3 (fraction of the map's range)
+    check_atol: null                     # not enforced (user, 2026-12-02: diagnostic run): local CPU refits of the Narval
+    #   GP-MLL cells land on other optima (FCU eig_gp rep 0 t = 17: 0.073 vs stored 0.085); the gap is recorded per
+    #   step as refit_gap in tables/waveform_errors.csv
+    device: cpu
+    workers: 4
+  queries_to_tau: null                   # E2 queries to R^2 >= tau (declared per dataset; NINDS 2026-12-04)

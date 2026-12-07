@@ -1,0 +1,37 @@
+# hbMEP logistic-5 (Tyagi et al. 2025): the paper's best sigmoid (v = 1 is logistic-4, the Boltzmann form), a BED
+# reconstruction COMPARATOR of the hbMEP rat SCS tasks beside the rectified-logistic (user, 2026-12-02). Curve and Gamma
+# likelihood imported from libs/hbmep @ v0.9.0 (pfns4neurostim-hbmep environment only).
+# F(x) = g + h / {1 + (2^v - 1) e^{-b(x - a)}}^{1/v}, a = S50; y ~ Gamma(alpha = beta mu, beta = 1/c1 + 1/(c2 mu)).
+# Same per-curve Gamma ML fit, raw y and declared rules as hbmep_rectified_logistic (models/baselines/hbmep_curves.py).
+name: hbmep_logistic5
+params:
+  eps: null                     # unused by logistic-5
+  min_points: 8                 # 7 parameters + 1; fewer -> constant-mean fallback
+  min_unique_x: 5               # fewer distinct levels -> fallback
+  start_low_quantile: 0.1       # g0 = q10(y)
+  start_high_quantile: 0.9      # g0 + h0 = q90(y)
+  a_start_fraction: 0.1         # unused: logistic-5 starts a (S50) at the level whose mean reaches g0 + h0 / 2
+  b_start: 10.0                 # b0 ptp(x)
+  b_min: 0.1                    # b ptp(x) in [0.1, 1000]
+  b_max: 1000.0
+  x_margin_fraction: 0.5        # a in [min x - 0.5 ptp(x), max x + 0.5 ptp(x)]
+  g_min_fraction: 0.01          # g in [0.01 min y, max y]
+  h_min_fraction: 0.01          # h in [0.01 ptp(y), 10 max y]
+  h_max_factor: 10.0
+  v_start_fraction: 0.1         # unused by logistic-5
+  v_min_fraction: 1.0e-3        # v in [1e-3 ptp(y), 10 max y]
+  v_max_factor: 10.0
+  v5_start: 1.0                 # v0 = 1 (logistic-4)
+  v5_min: 0.05                  # v in [0.05, 20]
+  v5_max: 20.0
+  c2_start: 0.1                 # c2 ~ squared CV at large mu; c1 starts at max y
+  c_min: 1.0e-6                 # c1 / max y and c2 in [1e-6, 1e3]
+  c_max: 1000.0
+  n_restarts: 8                 # the data-relative start + 7 seeded jitters
+  restart_jitter: 1.0
+  seed: 42
+  max_iter: 500                 # L-BFGS-B iterations per start
+  pad_bucket: 16                # pad data to a multiple of 16 (one jax compilation per length)
+  std_floor_abs: 1.0e-9
+  std_floor_fraction: 1.0e-3
+  bound_rtol: 1.0e-3

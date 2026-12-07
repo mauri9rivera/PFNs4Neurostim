@@ -1,3 +1,25 @@
+# Amended 2026-12-05 (user): E2 (memo §5) turned on, same rule as NINDS (2026-12-04). Endpoint: per cell, the queries
+#   to R^2 (all sites) >= tau (declared 0.5 and 0.6 on 2026-11-30; the reach figure draws 0.6 and the sweep carries 0.5), as the FIRST crossing (endpoint) and the SUSTAINED crossing (secondary);
+#   never reached = censored at the budget and kept in every denominator. Systems: each surrogate on its best own
+#   design, selection rule = lowest median AUC of all-site nRMSE over tasks x reps (tau-independent), plus each on
+#   random as a reference. Declared AFTER the run's tables had been read; the full design table is written
+#   (tables/e2_*.csv). Secondary: the tau sweep 0.5-0.98 (figures/queries_to_tau/tau_sensitivity).
+# Amended 2026-12-04 (user): SPARC 9 drawn as a MULTI-DIMENSIONAL reconstruction (current x pulse width), like the
+#   in-house sweep. figures.illustration.layout_2d: surfaces (each design folder: the measured map, then each
+#   surrogate's predicted map as heatmaps on the 7 x 4 grid; was response-vs-current curves, one per width), and
+#   figures.waveform_curves on: D3 marginal curves along current and along pulse width, D4 surface, D5 interaction,
+#   per surrogate on its best own design at 75 % of the queries (t = 16 of 21, rep 0; one D3 per rat, rows = the 5 CNAP
+#   classes), plus the D3 marginal-curve error and target reach over every query step and rep. Best design = lowest
+#   median AUC of all-site nRMSE, the in-house rule, chosen AFTER the run's tables were read: TabPFN-2.5 max_variance
+#   (0.161; max_entropy 0.163), GP-MLL max_variance_gp (0.144; eig_gp 0.147); final R^2 would pick imse / epig_gp.
+#   Truth = the recorded single trial per site; queried sites are scored too (all-site rule), so at t = 16 of 28 sites
+#   in the context the marginal errors are lower than they would be on unqueried sites. Refits on CPU, check_atol 0.01
+#   (TabPFN cells were computed on the local GPU).
+# Amended 2026-12-01 (user): one merged run per task, tag cervical (was cervical_criteria): every design, the BED criteria
+#   included, lands in one tables/ and figures/ copy. Figures: no IQR band on the error curves; median lines
+#   25 % thicker; illustrations of every design and task, one sub-folder per design, 25/50/75/100 % of the
+#   queries, no caption, no observed-mean band (refits on CPU, check_atol 0.01 for cross-device refits);
+#   new ELPD figure (out-of-sample log predictive density, after Tyagi et al. 2025), table tables/elpd.csv.
 # Amended 2026-11-30 (user; research log 2026-11-30 'Hyp D Reframed: Best-vs-Best Surrogate Systems, One R2 Metric';
 #   memo docs/ideas/bed-watson-like-questions-and-experiments.md). TFM criteria phase: do max-entropy / EIG / IMSE / EPIG
 #   improve on max-variance or random for TabPFN-2.5? Supersedes the y-scaling, design and run_designs lines below.
@@ -6,7 +28,7 @@
 #   y scaling: online min-max (GP-MLL fails on raw y: 2026-11-30 scaler check). TabPFN is exactly invariant to it, but the
 #   scaler is part of every design cell's key, so the TFM cells are computed under the GP phase's scaler.
 #   Designs here are TabPFN-only; gp_mll (and boltzmann) return in the GP phase (CPU). K = 32 (user, 2026-11-30, from the sizing run).
-#   Tag cervical_criteria; the 2026-11-27 runs (tag cervical, full set, y none) keep their resolved config.yaml.
+#   Tag cervical (merged 2026-12-01; the 2026-11-27 raw-y runs under that name were deleted, user).
 #
 # BED reconstruction on SPARC 9, left cervical VNS (Hyp D, task plan Step 10; written 2026-11-26).
 #
@@ -71,7 +93,7 @@ tasks:
 data_root: ./data
 output_root: output/bed_reconstruction
 cells_root: output/cells
-tag: cervical_criteria                  # TFM criteria phase (2026-11-30)
+tag: cervical                       # merged run (user, 2026-12-01; was cervical_criteria)
 seed: 42
 device: cpu
 n_reps: 5                                # P2 repetitions (initial design and tie-breaks); P1 is deterministic
@@ -110,12 +132,34 @@ figures:
     paired_against: [gp_mll]
     calibration_readout: sigma_spearman_all   # SD vs |error| rank agreement (no coverage readout recorded)
   illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
-    designs: []                          # enabled at the final assembly (phase overrides would break it)
+    designs: all                         # every design of the run, one sub-folder each (user, 2026-12-01)
     reps: [0]
-    max_tasks: 2                         # first N tasks of the run, or null
-    snapshots: [n_init, mid, budget]     # first scored prefix, rounded midpoint, full sequence (or integers)
+    max_tasks: null                      # every task of the run
+    snapshots: [0.25, 0.5, 0.75, 1.0]    # fractions of the queries (user, 2026-12-01: 4 panels)
     reconstructors: null                 # all configured reconstructors
     interval: 0.8                        # central coverage of the bands (mean +/- z SD), null = no band
     bands_2d: false                      # bands on 2-D tasks (4 pulse widths per panel: off by default)
+    layout_2d: surfaces                  # the map as heatmaps on the current x width grid (user, 2026-12-04)
     dense_points: 120                    # prediction grid points per curve
-    check_atol: 1.0e-9                   # refitted vs stored all-site nRMSE
+    check_atol: 0.01                     # refit vs stored all-site nRMSE (CPU refit of GPU cells)
+    device: cpu                          # refits never compete with GPU lanes
+    workers: 4                           # processes, one task each
+  elpd: null                             # off here; when on, the declared rule (user, 2026-12-05):
+  #   {snapshots: [0.25, 0.5, 0.75, 1.0], designs: deployment, device: cpu, workers: 4, floor_nats: -20.0}
+  #   (constant floor on the range-normalised scale, every model; see the hbMEP / NINDS headers)
+  waveform_curves:                       # screening views D3 / D4 / D5 from each surrogate's map (user, 2026-12-04; header)
+    best_by: auc_rmse_norm_all           # each surrogate's best own design: lowest median AUC of all-site nRMSE
+    lower_is_better: true                #   (the in-house rule, applied after reading the tables; header says so)
+    snapshot: 0.75                       # D3 / D4 / D5 drawn at 75 % of the queries (t = 16 of 21)
+    reps: [0]                            # reps drawn; the error curves and target reach use every rep
+    target_error: 0.05                   # marginal-curve nRMSE threshold of target_reach_d3 (fraction of the map's range)
+    check_atol: 0.01                     # refit vs stored all-site nRMSE (CPU refit of GPU TabPFN cells)
+    device: cpu
+    workers: 4
+  queries_to_tau:                        # E2 (user, 2026-12-05; header): queries to R^2 >= tau, all sites
+    readout: r2_all
+    tau: 0.6                             # declared 2026-11-30 (user): 0.5 and 0.6; the reach figure draws 0.6, 0.5 is in the sweep
+    tau_grid: [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.92, 0.94, 0.96, 0.98]   # sensitivity (secondary figure)
+    best_by: auc_rmse_norm_all           # each surrogate's best own design: lowest median AUC of all-site nRMSE
+    lower_is_better: true
+    references: [random]                 # each surrogate also on the shared random design (lighter lines)

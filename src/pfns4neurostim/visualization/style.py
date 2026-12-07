@@ -470,6 +470,9 @@ MODEL_ORDER: tuple[str, ...] = (
     "persistence",
     "boltzmann",  # parametric comparator of the NINDS TMS reconstruction (Hyp D, 2026-11-26); grey, moves no colour
     "observed_mean",  # BED reconstruction no-model baseline (Hyp D, 2026-11-26); grey, moves no colour
+    "hbmep_rectified_logistic",  # hbMEP comparators (Hyp D, 2026-12-02); baseline family, grey, move no colour
+    "hbmep_logistic5",
+    "separable_product",  # BED separable product baseline (Hyp D E4, 2026-12-04); grey, moves no colour
 )
 
 #: ``key -> (label, linestyle, marker, family, zorder)``; colours come from the anchors.
@@ -504,6 +507,10 @@ _MODEL_SPECS: dict[str, tuple[str, Linestyle, str, str, int]] = {
     "observed_mean": ("Observed mean", (0, (1, 2)), ".", "baseline", 1),
     # Parametric I/O sigmoid fitted on the queried pulses (Sarkar et al. 2022), a reconstruction comparator (Hyp D).
     "boltzmann": ("Boltzmann", (0, (6, 2)), "+", "baseline", 2),
+    # hbMEP recruitment curves (Tyagi et al. 2025) fitted by Gamma ML on the queried pulses, reconstruction comparators.
+    "hbmep_rectified_logistic": ("Rect.-logistic (hbMEP)", (0, (4, 1, 1, 1)), "1", "baseline", 2),
+    "hbmep_logistic5": ("Logistic-5 (hbMEP)", (0, (2, 2)), "2", "baseline", 2),
+    "separable_product": ("Separable product", (0, (5, 1, 1, 1, 1, 1)), "P", "baseline", 2),
 }
 
 _FAMILY_ANCHOR: dict[str, str] = {"pfn": ANCHOR_PFN, "gp": ANCHOR_GP}
@@ -1315,6 +1322,30 @@ BED_ILLUSTRATION_PERCENT: float = 100.0
 BED_ILLUSTRATION_RESPONSE_LABEL: str = "Response (% of max recorded)"
 #: Legend entry of one (reconstructor, design) line of the single-panel error-curve figure.
 BED_CURVE_LEGEND: str = "{model} | {design}"
+#: Width factor of the central (median) line of every BED fit-summary figure -- error curves, target reach,
+#: calibration, paired-difference box medians -- over LINE_WIDTH (user, 2026-12-01: 25 % thicker).
+BED_SUMMARY_LINE_SCALE: float = 1.25
+#: Reconstructors drawn without a predictive band in the illustrations (user, 2026-12-01: the observed mean's band
+#: spans the whole curve and hides the others); their mean line stays.
+BED_ILLUSTRATION_NO_BAND: tuple[str, ...] = ("observed_mean",)
+#: Reconstructors never drawn in the illustrations (user, 2026-12-02: the observed mean and its score are dropped).
+BED_ILLUSTRATION_EXCLUDE: tuple[str, ...] = ("observed_mean",)
+#: Folder-name of a design type inside ``figures/reconstruction_illustration/`` (one sub-folder per design type, e.g.
+#: ``eig`` holds TabPFN-2.5 on its ``eig`` design and GP-MLL on its ``eig_gp`` design; user, 2026-12-02).
+BED_ILLUSTRATION_DESIGN_DIR: str = "{design}"
+#: ELPD figure (user, 2026-12-01; after Tyagi et al. 2025, Brain Stimulation, their model-comparison figure): per
+#: snapshot, each reconstructor's expected log pointwise predictive density of the recorded trials NOT used in the fit
+#: (out of sample, raw response scale), as the difference from the best reconstructor with a paired SE across tasks.
+BED_ELPD_XLABEL: str = "ELPD difference from the best (nats per held-out trial)"
+BED_ELPD_PANEL_TITLE: str = "{frac:.0f} % of queries (t = {t})"
+BED_ELPD_GROUP: dict[str, str] = {"same": "random design (same queries)", "own": "each on its own design"}
+BED_ELPD_TITLE: str = ("Out-of-sample predictive density (ELPD), mean over tasks; error bars: +/- 1 paired SE "
+                       "across tasks; 0 = best")
+BED_ELPD_ROW_LABEL: str = "{model} | {design}"
+#: The declared zero-density rule (user, 2026-12-05), printed under the title when every row shares one floor.
+BED_ELPD_FLOOR_NOTE: str = "per-trial log density floored at {floor:g} nats (range-normalised scale), every model"
+#: Panel height / width per drawn row of the ELPD figure.
+BED_ELPD_ROW_ASPECT: float = 0.13
 #: Fit-summary figures of a BED run (2026-11-29): reach of a target error, paired per-task differences, calibration.
 BED_REACH_YLABEL: str = "Cells at or below target (%)"
 BED_REACH_TITLE: str = "All-site nRMSE <= {target:g}: share of cells reached by each query count"
@@ -1338,7 +1369,10 @@ BED_CALIBRATION_TITLE: str = "Calibration: does the predictive SD rank the error
 #: only: an extrapolating GP or sigmoid would otherwise flatten the recorded curve).
 BED_ILLUSTRATION_YPAD: float = 0.12
 #: Recorded trials: colour (1-D; a 2-D figure colours them by level), alpha and marker-size factor.
-BED_ILLUSTRATION_TRIAL_COLOR: str = NEUTRAL_GREY
+#: 1-D trials are solid black since 2026-12-02 (user: the queried points are no longer drawn, so the recorded trials
+#: carry the data); a 2-D figure keeps the level colours at BED_ILLUSTRATION_TRIAL_ALPHA.
+BED_ILLUSTRATION_TRIAL_COLOR: str = OUTLINE_COLOR
+BED_ILLUSTRATION_TRIAL_ALPHA_1D: float = 1.0
 BED_ILLUSTRATION_TRIAL_ALPHA: float = 0.55
 BED_ILLUSTRATION_TRIAL_SIZE: float = 0.7
 #: Per-site target (mean of the recorded trials): colour and linestyle (1-D; a 2-D figure colours it by level).
@@ -1357,21 +1391,26 @@ BED_ILLUSTRATION_TEXT_INSET: float = 0.03
 BED_ILLUSTRATION_EDGE_WIDTH: float = 1.6
 #: Line spacing (axes fraction) of the per-reconstructor score lines in a 1-D panel's upper-left corner.
 BED_ILLUSTRATION_SCORE_LINE_STEP: float = 0.075
-#: Legend above the panels and caption below them sit in their own grid rows, sized from their line counts: inches per
-#: legend row and per caption line, the caption's characters per inch of figure width (it is wrapped by hand: SVG text
-#: cannot wrap itself), legend columns, and the height (in) left for the suptitle.
+#: The legend above the panels sits in its own grid row, sized from its line count: inches per legend row, legend
+#: columns, and the height (in) left for the suptitle. No caption below the panels (user, 2026-12-01).
 BED_ILLUSTRATION_LEGEND_ROW_HEIGHT: float = 0.17
-BED_ILLUSTRATION_CAPTION_LINE_HEIGHT: float = 0.15
-BED_ILLUSTRATION_CAPTION_CHARS_PER_INCH: float = 17.0
 BED_ILLUSTRATION_LEGEND_COLUMNS: int = 3
 #: Inches per legend column: a narrower figure gets fewer columns (at least one).
 BED_ILLUSTRATION_LEGEND_COLUMN_WIDTH: float = 2.2
 BED_ILLUSTRATION_TITLE_HEIGHT: float = 0.5
 #: Background box of a panel's score text (white, this alpha), so it stays legible over bands and points.
 BED_ILLUSTRATION_TEXT_BOX_ALPHA: float = 0.75
-#: Task meta keys named in the figure title, in this order, when the task has them.
-BED_ILLUSTRATION_TITLE_KEYS: tuple[str, ...] = ("subject", "channel", "condition", "frequency")
-BED_ILLUSTRATION_TITLE: str = "{task}\nhow each reconstructor rebuilds the curve. Design: {design}, rep {rep}"
+#: Task meta key of the subject tag in the title (the task id when absent).
+BED_ILLUSTRATION_SUBJECT_KEY: str = "subject"
+#: Layouts of a 2-D illustration (``figures.illustration.layout_2d``; user, 2026-12-04): ``curves`` = response vs
+#: ``axes[0]``, one line per level of ``axes[1]``; ``surfaces`` = the map as a heatmap over the (``axes[0]``,
+#: ``axes[1]``) grid, predicted at the sites (a multi-dimensional reconstruction, drawn as one).
+BED_ILLUSTRATION_LAYOUTS: tuple[str, ...] = ("curves", "surfaces")
+#: Panel height / width of a surface panel, and the colormap (shared range = the measured targets, % of max).
+BED_ILLUSTRATION_PANEL_ASPECT_SURFACE: float = 0.75
+BED_ILLUSTRATION_SURFACE_CMAP: str = SEQUENTIAL_CMAP
+#: Title: the subject tag and the design type, nothing else (user, 2026-12-02).
+BED_ILLUSTRATION_TITLE: str = "{subject} | {design}"
 #: Panel, legend and caption texts.
 BED_ILLUSTRATION_TEXT: dict[str, str] = {
     "snapshot": "{t} of {total} queries",
@@ -1379,7 +1418,6 @@ BED_ILLUSTRATION_TEXT: dict[str, str] = {
     "score_header": "nRMSE, all sites",
     "row_score": "{model}: nRMSE (all sites) {rmse:.2f}",
     "fallback": " (fallback)",
-    "no_rep": "none (fixed design)",
     "measured_row": "Measured",
     "trials": "recorded trials",
     "target": "target (site mean of the recorded trials)",
@@ -1388,21 +1426,64 @@ BED_ILLUSTRATION_TEXT: dict[str, str] = {
     "prediction": "{model}: predictive mean",
     "band": "band: central {c:.0f} % (mean +/- {z:.2f} SD)",
     "level": "{label} = {value:g}",
+    "measured_surface": "Measured (site target)",
+    "surface_score": "nRMSE (all sites) {rmse:.2f}",
 }
-BED_ILLUSTRATION_CAPTION: str = (
-    "Each column refits every reconstructor on the first t queries of the stored {design} sequence (X: MinMax over "
-    "the task grid; y scaler: {scaler}; predictions in raw units), exactly as the scores in "
-    "steps.csv; the nRMSE is the RMSE over every site of the task (queried ones included) over its target range. Targets are the mean of the recorded "
-    "trials per site (raw values, no fitted curve). Only predictions at measured sites are scored; the curves "
-    "between them are each model's pointwise predictions on a dense grid, unsmoothed (TabPFN's mean is not smooth "
-    "in its inputs off the grid). Responses are drawn as % of the task's largest recorded response (100 % = {ref:.3g}; "
-    "{unit}). {band}{fallback}Values outside the shown range are clipped (view only)."
-)
-BED_ILLUSTRATION_BAND_NOTE: str = (
-    "Bands: mean +/- {z:.2f} SD of each reconstructor's predictive marginal (a Gaussian summary for every model, "
-    "TabPFN included), nominal central {c:.0f} %. "
-)
-BED_ILLUSTRATION_FALLBACK_NOTE: str = "(fallback): the comparator used its constant-mean model at that fit. "
+
+# --- BED E2: queries to a reconstruction threshold (``visualization/bed_threshold.py``; user, 2026-12-04) ------------
+#: Sub-folder of ``figures/`` of the E2 figures.
+BED_E2_DIR: str = "queries_to_tau"
+#: Panel titles of the two crossing definitions (first crossing = the endpoint; sustained = secondary).
+BED_E2_CROSSING_TITLES: dict[str, str] = {"first": "First crossing", "sustained": "Sustained crossing (stays >= tau)"}
+#: Titles, labels and legend entries.
+BED_E2_REACH_TITLE: str = "{readout} >= {tau:g}: share of cells reached by each query count"
+BED_E2_REACH_YLABEL: str = "Cells reached (%)"
+BED_E2_SWEEP_TITLE: str = "Sensitivity to the threshold: queries to {readout} >= tau (declared tau = {tau:g})"
+BED_E2_MEDIAN_YLABEL: str = "Median queries to tau\n(IQR band; open = not reached)"
+BED_E2_CENSORED_YLABEL: str = "Cells not reached\nwithin the budget (%)"
+BED_E2_TAU_XLABEL: str = "Threshold tau ({readout})"
+BED_E2_LEGEND: str = "{model} | {design}"
+#: A reference system (each surrogate on a reference design, e.g. random) is drawn lighter and thinner.
+BED_E2_REFERENCE_ALPHA: float = 0.45
+BED_E2_REFERENCE_WIDTH: float = 0.7
+#: Band of the median curve (inter-quartile range), the declared-tau marker and the "median not reached" marker.
+BED_E2_BAND_ALPHA: float = 0.15
+BED_E2_TAU_LINESTYLE: str = ":"
+BED_E2_CENSORED_MARKER: str = "o"
+BED_E2_PERCENT: float = 100.0
+
+# --- *Active reconstruction (BED)* paper draft (``visualization/paper.py``; user, 2026-12-05) -----------------------
+#: Panel text where the E2 row has nothing to draw: the dataset declares no threshold.
+PAPER_TAU_NOT_DECLARED_TEXT: str = "threshold $\\tau$\nnot declared"
+#: The declared threshold, written in the panel of its E2 curve, and where (axes fraction, upper left, va top).
+PAPER_REACH_TAU_NOTE: str = "$R^2 \\geq {tau:g}$"
+PAPER_REACH_TAU_NOTE_XY: tuple[float, float] = (0.05, 0.95)
+#: Each surrogate's best own design, one line per surrogate in its colour (axes fraction: right edge of the first
+#: line from the bottom, and the line step upward).
+PAPER_DESIGN_NOTE_XY: tuple[float, float] = (0.97, 0.04)
+PAPER_DESIGN_NOTE_LINE_STEP: float = 0.1
+
+# --- BED waveform curves (Hyp D, in-house sweep; ``visualization/bed_waveform_curves.py``, user 2026-12-02) ---------
+#: Sub-folder of ``figures/`` holding the surrogate-reconstructed screening views (one sub-folder per surrogate).
+BED_WAVEFORM_DIR: str = "waveform_curves"
+#: Title of a surrogate's reconstructed view: subject, surrogate, its best design, the drawn prefix.
+BED_WAVEFORM_TITLE: str = "{view}: {subject} | {channel} | {model} on {design}, {t} of {total} queries"
+#: The D3 figure's title (all channels in one figure).
+BED_WAVEFORM_D3_TITLE: str = "{view}: {subject} | {model} on {design}, {t} of {total} queries (rep {rep})"
+BED_WAVEFORM_D3_LEGEND: dict[str, str] = {"truth": "target (held-back half, site mean)",
+                                          "truth_recorded": "target (site mean of the recorded trials)",
+                                          "prediction": "{model}: predicted mean"}
+#: Error and reach figures of the marginal curves (both surrogates, each on its best design).
+BED_WAVEFORM_ERROR_YLABEL: str = "Marginal-curve nRMSE\n(fraction of the map's range)"
+BED_WAVEFORM_ERROR_TITLE: str = "D3 marginal curves: median error over tasks x reps, each on its best design"
+BED_WAVEFORM_REACH_TITLE: str = "D3 marginal curves: share at or below nRMSE {target:g} by each query count"
+BED_WAVEFORM_PANEL_TITLE: str = "{axis}"
+BED_WAVEFORM_LEGEND: str = "{model} | {design}"
+#: Panel height / width of the D3 reconstruction figure (rows = channels, columns = axes).
+BED_WAVEFORM_D3_PANEL_ASPECT: float = 0.75
+#: y range (%) of the reach figure, and the pad (fraction of the truth's span) of the reconstructed D5's shared y range.
+BED_WAVEFORM_REACH_YLIM: tuple[float, float] = (0.0, 100.0)
+BED_WAVEFORM_D5_YPAD: float = 0.1
 
 #: Titles of the drift-diagnostic figures (Hyp E, ``analysis/drift_diagnostics.py``), one per figure file.
 DRIFT_VIEW_TITLES: dict[str, str] = {

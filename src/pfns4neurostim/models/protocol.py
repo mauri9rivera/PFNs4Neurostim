@@ -161,6 +161,12 @@ class SurrogateAdapter:
             raise NotImplementedError(f"{self.key!r} has no bar-distribution predictive.")
         return self._model.predict_bars(X)
 
+    @property
+    def raw_y(self) -> bool:
+        """Whether the wrapped model fits raw responses (the reconstruction path then skips the online y scaler; the
+        hbMEP Gamma comparators, 2026-12-02)."""
+        return bool(getattr(self._model, "raw_y", False))
+
     def fantasy_engine(self) -> Any:
         """A new, unfitted fantasy engine for the BED criteria (:mod:`~pfns4neurostim.models.fantasy`).
 

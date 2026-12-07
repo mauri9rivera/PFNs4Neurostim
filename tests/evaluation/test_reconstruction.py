@@ -286,8 +286,10 @@ def _write_config(tmp_path: Any, **override: Any) -> str:
                     "fit_summary": {"design_view": "deployment", "target_error": 0.3, "paired_model": "gp_naive", "paired_against": ["observed_mean"],
                                     "calibration_readout": "sigma_spearman_heldout"},
                     "illustration": {"designs": [], "reps": [0], "max_tasks": 1, "snapshots": ["n_init", "budget"],
-                                     "reconstructors": None, "interval": 0.8, "bands_2d": False, "dense_points": 20,
-                                     "check_atol": 1e-9}},
+                                     "reconstructors": None, "interval": 0.8, "bands_2d": False, "layout_2d": "curves",
+                                     "dense_points": 20,
+                                     "check_atol": 1e-9, "device": "cpu", "workers": 1},
+                    "elpd": None, "waveform_curves": None, "queries_to_tau": None},
     }
     raw.update(override)
     path = os.path.join(str(tmp_path), "cfg.yaml")

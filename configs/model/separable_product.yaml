@@ -1,0 +1,16 @@
+# Separable product baseline (Hyp D reconstruction bar; E4 / E2): log y = mu + sum_a f_a(x_a), one smooth curve per axis,
+# fitted by penalised least squares on RAW responses (the online y scaler is ignored: min-max maps the smallest
+# observation to 0, which has no log). Every rule is declared before results are read
+# (models/baselines/separable_product.py).
+# f_a is piecewise linear on n_nodes equally spaced nodes of the unit interval (task MinMax space), so unobserved levels
+# are filled by the penalties (cubic-spline-like inside the observed range, linear in log y outside it) and an axis with
+# one observed level is flat.
+name: separable_product
+params:
+  n_nodes: 21                  # nodes per axis on [0, 1] (the in-house levels are unevenly spaced)
+  curvature_penalty: 1.0e-2    # weight of the integrated squared second derivative of each curve
+  slope_penalty: 1.0e-4        # weight of the integrated squared first derivative (flat curve from one observed level)
+  ridge: 1.0e-8                # weight of ||theta||^2: fixes the constant shared by intercept and curves
+  floor_fraction: 1.0e-3       # responses floored at 0.001 * max(y) before the log
+  sigma_floor: 0.05            # floor of the log-scale residual SD
+  back_transform: lognormal_mean   # exp(m + s^2 / 2) (arithmetic mean of y); `median` = exp(m)

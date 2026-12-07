@@ -157,6 +157,36 @@ def _build_random(device: str = "cpu", **kwargs: Any) -> Any:
     return RandomSearchSurrogate()
 
 
+def _build_hbmep_rectified_logistic(device: str = "cpu", **kwargs: Any) -> Any:
+    """Construct the hbMEP rectified-logistic comparator (Tyagi et al. 2025; Gamma ML; hbmep environment only).
+
+    Args:
+        device: Ignored (a CPU jax fit); kept for a uniform factory signature.
+        **kwargs: Fitting rules forwarded to ``HbmepCurveSurrogate`` (``configs/model/hbmep_rectified_logistic.yaml``).
+
+    Returns:
+        An ``HbmepCurveSurrogate``.
+    """
+    from .baselines.hbmep_curves import HbmepCurveSurrogate  # noqa: PLC0415 - load on demand (needs libs/hbmep)
+
+    return HbmepCurveSurrogate(curve="rectified_logistic", **kwargs)
+
+
+def _build_hbmep_logistic5(device: str = "cpu", **kwargs: Any) -> Any:
+    """Construct the hbMEP logistic-5 comparator (Tyagi et al. 2025's best sigmoid; Gamma ML; hbmep environment only).
+
+    Args:
+        device: Ignored (a CPU jax fit); kept for a uniform factory signature.
+        **kwargs: Fitting rules forwarded to ``HbmepCurveSurrogate`` (``configs/model/hbmep_logistic5.yaml``).
+
+    Returns:
+        An ``HbmepCurveSurrogate``.
+    """
+    from .baselines.hbmep_curves import HbmepCurveSurrogate  # noqa: PLC0415 - load on demand (needs libs/hbmep)
+
+    return HbmepCurveSurrogate(curve="logistic5", **kwargs)
+
+
 def _build_boltzmann(device: str = "cpu", **kwargs: Any) -> Any:
     """Construct the 4-parameter Boltzmann comparator (NINDS TMS reconstruction, Hyp D).
 
@@ -170,6 +200,21 @@ def _build_boltzmann(device: str = "cpu", **kwargs: Any) -> Any:
     from .baselines.boltzmann import BoltzmannSurrogate  # noqa: PLC0415 - load on demand
 
     return BoltzmannSurrogate(**kwargs)
+
+
+def _build_separable_product(device: str = "cpu", **kwargs: Any) -> Any:
+    """Construct the separable product baseline (additive in log y, one penalised curve per axis; Hyp D, E4 / E2 bar).
+
+    Args:
+        device: Ignored (a small linear solve); kept for a uniform factory signature.
+        **kwargs: Fitting rules forwarded to ``SeparableProductSurrogate`` (``configs/model/separable_product.yaml``).
+
+    Returns:
+        A ``SeparableProductSurrogate``.
+    """
+    from .baselines.separable_product import SeparableProductSurrogate  # noqa: PLC0415 - load on demand
+
+    return SeparableProductSurrogate(**kwargs)
 
 
 def _build_external(key: str) -> Callable[..., Any]:
@@ -356,6 +401,47 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
             "Parametric comparator of the NINDS TMS reconstruction (Sarkar et al. 2022's I/O sigmoid), fitted on the "
             "queried pulses only; not the ground truth. One stimulation axis. Report `boltzmann_fallback` next to any "
             "claim about it (rules in models/baselines/boltzmann.py)."
+        ),
+    ),
+    "separable_product": ModelSpec(
+        key="separable_product",
+        version="separable product baseline (log y additive in one penalised piecewise-linear curve per axis on "
+                "unit-space nodes, curvature + slope + ridge penalties, closed-form solve, raw y with a relative "
+                "floor, online y scaler ignored, log-normal mean and residual-only SD) v1 2026-12-04",
+        family="baseline",
+        factory=_build_separable_product,
+        supports=("random",),
+        notes=(
+            "The bar of the BED reconstruction (memo §2.1: a product of 1-D curves explains 68-88 % of the in-house "
+            "log variance). Reconstructor only: it fits raw responses and never drives a design. Rules in "
+            "models/baselines/separable_product.py."
+        ),
+    ),
+    "hbmep_rectified_logistic": ModelSpec(
+        key="hbmep_rectified_logistic",
+        version="hbMEP rectified-logistic (libs/hbmep v0.9.0 functional + Gamma likelihood, eps = StandardHB EPS), "
+                "per-curve Gamma ML (L-BFGS-B, data-relative log bounds, seeded restarts), raw y (online y scaler "
+                "ignored), Gamma-noise std, constant-mean fallback v1 2026-12-02",
+        family="baseline",
+        factory=_build_hbmep_rectified_logistic,
+        supports=("random",),
+        notes=(
+            "Reconstruction comparator of the hbMEP rat SCS tasks: the curve and noise model of Tyagi et al. 2025 taken "
+            "from the paper's library, fitted by maximum likelihood (the paper fits by NUTS). Runs only in the "
+            "pfns4neurostim-hbmep environment; never drives a design. Report `hbmep_fallback` next to any claim."
+        ),
+    ),
+    "hbmep_logistic5": ModelSpec(
+        key="hbmep_logistic5",
+        version="hbMEP logistic-5 (libs/hbmep v0.9.0 functional + Gamma likelihood), per-curve Gamma ML (L-BFGS-B, "
+                "data-relative log bounds, seeded restarts), raw y (online y scaler ignored), Gamma-noise std, "
+                "constant-mean fallback v1 2026-12-02",
+        family="baseline",
+        factory=_build_hbmep_logistic5,
+        supports=("random",),
+        notes=(
+            "The paper's best sigmoid (logistic-5; v = 1 is the Boltzmann form), same Gamma ML fit and rules as "
+            "hbmep_rectified_logistic. pfns4neurostim-hbmep environment only; never drives a design."
         ),
     ),
 }
