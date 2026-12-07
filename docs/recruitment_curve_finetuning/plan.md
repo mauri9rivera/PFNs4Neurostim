@@ -1,0 +1,229 @@
+# Plan: Finetuning TabPFN-2.5 on a Synthetic Recruitment-Curve Prior
+
+Written 2026-12-07 from the idea document (`.research_assistant/docs/ideas/tfm-finetuning-recruitment-curves.md`) and
+three question sessions with the user ([decisions_2026-12-07.md](decisions_2026-12-07.md)). Navigation:
+[README.md](README.md). Generator details: [generator_spec.md](generator_spec.md).
+
+Every numeric setting below is a **proposal** until it is written into the config header. Stage 1 must be done before
+Stage 2 starts. Within a stage, steps run in order unless marked *parallel*.
+
+---
+
+## Minimal first version
+
+The smallest end-to-end experiment that can say yes or no to the hypothesis:
+
+| Piece | Minimal first version | Deferred to |
+|---|---|---|
+| Generator | Hand-set, unit-free ranges, plain numpy, main environment; already-normalised magnitudes | Raw-magnitude mixture: Stage 3. Fitted-posterior generator: Stage 4 |
+| Curve shapes | Rectified-logistic, logistic with 5 parameters, monotone Gaussian-process draws | Two-step and non-monotone shapes: not planned |
+| Recruitment moment | About 80 % inside the tested range, about 20 % outside (never saturating, or never recruited) | Widened or narrowed in Stage 3 |
+| Steepness | Rise width log-uniform, saturation optional | – |
+| Noise | Gamma (heteroscedastic) plus additive floor; signal-to-noise ratio drawn per curve | Noise-family mixture: Stage 3 |
+| Outliers | **Off** (the axis exists with weight 0) | Stage 3 |
+| Context sizes | Weighted to scarce: scarce 3–12 (50 %), task budget 13–30 (30 %), dense 31–120 (20 %) | Ablated in Stage 3 |
+| Placement | Nested equispaced grid with repeats (hbMEP simulation style) + uniform random, named and weighted | Clustered around the rise: Stage 3 |
+| Finetuning | **Full finetuning with L2 penalty toward the pretrained weights** | Low-rank adaptation: Stage 2 |
+| Evaluation | Replay on hbMEP rat (monopolar, bipolar) and NINDS (abductor pollicis brevis, abductor digiti minimi), random design; forgetting on the non-human-primate and spinal benchmarks | Active designs, hierarchical Bayesian comparator: Stage 2 |
+
+**Go / no-go rule for the minimal first version** (user, 2026-12-07). All four must hold:
+1. On both hbMEP rat and NINDS, the finetuned row beats off-the-shelf TabPFN-2.5 on all-site R² **and** normalised root
+   mean squared error at 5 to 12 queries. Paired over (task, repetition); median paired difference, with a bootstrap
+   interval.
+2. It does not lose expected log predictive density at the same snapshots (−20-nat floor, as declared 2026-12-05).
+3. It stays within the pre-registered equivalence margin on the non-human-primate and spinal Bayesian-optimisation
+   tasks (forgetting).
+4. The prior-predictive coverage check (Step 4) was declared before any real-data result was read.
+
+No-go → stop and write up the negative result before touching Stage 2. Partial (one dataset only) → user decision.
+
+---
+
+## Stage 0 — Scope and declarations (no code)
+
+- [ ] **Step 0: Research log reinstating finetuning as an exploratory arm of Hypothesis D (active reconstruction by
+  Bayesian experimental design).**
+  - Run `[take-notes]`. The log records:
+    - the reversal of the 2026-09-16 cut;
+    - the "separate named row" rule;
+    - the three overrides of 2026-12-05 decisions listed in [decisions_2026-12-07.md § Changes to earlier decisions](decisions_2026-12-07.md#changes-to-earlier-decisions).
+  - *User action.*
+- [ ] **Step 1: Declare the generator ranges.**
+  - Write the `generator:` block of `configs/experiment/finetune_recruitment_mvp.yaml` with every axis of
+    [generator_spec.md](generator_spec.md): weights, ranges and seed. Its header states the blind rule: "ranges fixed
+    from first principles and the 2026-12-07 session answers, not set or tuned from the curve statistics of hbMEP rat
+    or NINDS. The authors had seen both datasets in earlier screening (Sprint #6, Step 12)."
+  - The block lives inside the experiment YAML, not in a new `configs/generator/` group. `config.py` composes only the
+    dataset, model and acquisition groups, and `--set` refuses unknown keys, so a new group would need a `config.py`
+    change. Move it to its own group only if Stage 3 needs many generator variants; that change then goes into Step 6.
+  - Commit it **before** Step 4 runs, so the git history proves the order.
+
+## Stage 1 — Minimal first version
+
+- [ ] **Step 2: Curve families and axes** (`data/recruitment_prior/{families,axes,noise,placement}.py`).
+  - Rectified-logistic and logistic with 5 parameters, re-implemented in numpy from the paper's equations (Eq. 4.1.5,
+    and Eq. 4.1.6 for the half-maximal intensity). Never import `hbmep` in the main environment.
+  - Monotone Gaussian-process warp: a logistic backbone on an intensity axis warped by the cumulative integral of a
+    positive transform of a Gaussian-process sample. The warp fixes the half-maximal intensity, so the recruitment
+    moment and steepness axes still control this family ([generator_spec.md, Axis 1](generator_spec.md#axis-1-shape-family)).
+  - Gamma noise on the rise above the offset, plus an additive floor that carries the baseline (no division by zero at
+    offset 0). The noise scale is solved per curve for a target signal-to-noise ratio in decibels,
+    the same convention as stress knob 2 (signal-to-noise degradation, channel level): `data/snr.py` for the definition,
+    `data/stress.py` for the solve.
+  - Placement modes: nested equispaced grid with repeats; uniform random.
+  - Tests:
+    - the numpy curves equal `hbmep.functional` to 1e-10 (run once in `pfns4neurostim-hbmep`, stored as a fixture);
+    - the half-maximal intensity is recovered from the sampled parameters;
+    - the achieved signal-to-noise ratio is within 0.5 dB of its target (median over 1,000 draws);
+    - Gaussian-process-warp curves are non-decreasing and keep their sampled half-maximal intensity;
+    - recruitment-moment shares hold for every family;
+    - every axis can be switched off.
+- [ ] **Step 3: Generator and shards** (`data/recruitment_prior/{generator,shards}.py`).
+  - `sample_curve_task(config, rng)` → one `CurveTask`:
+    - context x and y;
+    - query x and y (noisy trials);
+    - the noise-free mean on a 100-point grid;
+    - the true threshold and half-maximal intensity;
+    - a dict of every sampled knob value.
+  - `write_shards` writes `data/synthetic-recruitment/<generator_id>/shard_*.npz` and `manifest.csv`, with one row per
+    task and one column per knob. `generator_id` is the hash of the resolved generator config, so two configs can never
+    share a folder.
+  - Fail fast on NaN or Inf and on a flat context (a context whose standard deviation is below a declared floor is
+    either resampled or kept and flagged, never silently z-scored at 1e-8; see Step 5).
+  - Test: same seed gives the same shards, byte for byte.
+- [ ] **Step 4: Prior-predictive check, declared then compared.**
+  - Figure `visualization/recruitment_prior.py::prior_predictive_check`: synthetic curves against the normalised
+    hbMEP rat and NINDS curves, plus histograms of the knob-level statistics (recruitment moment, rise width,
+    signal-to-noise ratio, saturation share) on both.
+  - **Rule (user, 2026-12-07):** the check is reported, but any range change made after it is a logged revision, and it
+    turns the dataset it was compared to into an in-sample dataset for every later claim.
+- [ ] **Step 5: Finetuning loop** (`models/pfn/finetune/{loop,regularisers,checkpoint}.py`).
+  - A custom meta-training loop over many small tasks. `FinetunedTabPFNRegressor.fit` takes one (X, y) and chunks it at
+    random, so it cannot be used.
+  - Reuses from TabPFN 6.3.2:
+    - `tabpfn.finetuning.data_util.get_preprocessed_dataset_chunks`, with `max_data_size=None` (otherwise datasets under
+      2,000 rows are silently dropped);
+    - `meta_dataset_collator`;
+    - `TabPFNRegressor.fit_from_preprocessed` / `forward`;
+    - `_compute_regression_loss` (bar-distribution cross-entropy as the base objective).
+  - **Target transform off** for training and prediction: `REGRESSION_Y_PREPROCESS_TRANSFORMS = (None,)` (decided
+    2026-12-05).
+  - Targets are z-scored per task with the context's mean and standard deviation. **Flat-context guard:** a declared
+    standard-deviation floor or target clipping, with a test, so a sub-threshold 5-point context cannot produce extreme
+    z-targets.
+  - Full finetuning + L2 penalty toward the pretrained weights. Proposed: learning rate in [3e-7, 1e-5], penalty weight
+    0.003, AdamW, gradient clipping. All values come from the experiment config.
+  - Validation on held-out synthetic tasks only. **No real task is ever used for early stopping.**
+  - Each batch's loss is logged **before** its gradient step, to `train_log.csv`. Stage 3's epiplexity estimate needs
+    the pre-update loss.
+  - Checkpoint: `model_version` = hash of the weights, registered in `models/registry.py` as a new name.
+  - Tests:
+    - the transform is off;
+    - the loss decreases on a 20-task synthetic set in 2 epochs (the integration baseline of `CLAUDE.md` §9);
+    - the logged loss of a batch equals the loss computed before that batch's step;
+    - the penalty is zero at initialisation;
+    - a saved and reloaded checkpoint predicts identically.
+- [ ] **Step 6: Command-line entry point and config** (`experiments/finetune_recruitment.py`,
+  `configs/experiment/finetune_recruitment_mvp.yaml`).
+  - Subcommands `generate | finetune`, wired into `__main__.py` as `python -m pfns4neurostim finetune_recruitment`.
+  - The experiment's own keys (the `generator:` and `finetune:` blocks) are registered with the config validator, so
+    `--set` accepts them and still refuses typos.
+  - The resolved config is dumped to the run directory with the generator id and the base `model_version`.
+  - One-line commands only.
+- [ ] **Step 7: Synthetic sanity run.**
+  - Off-the-shelf against finetuned on held-out synthetic tasks, per context-size regime: R², threshold error,
+    half-maximal-intensity error.
+  - Predictive standard deviation at queried against unqueried intensities. This is the user's reason for including
+    Gaussian-process draws: the model should learn to shrink its uncertainty where it has observed.
+  - Training on GPU (Mila or Narval; the user submits every job).
+- [ ] **Step 8: Real-data replay.**
+  - Run `bed_reconstruction` with the new model name added to the four configs `bed_reconstruction_{hbmep_monopolar,
+    hbmep_bipolar,ninds_apb,ninds_adm}.yaml`, random design.
+  - The existing rows come from the cell cache, so only the new row runs.
+  - Metrics: all-site R² and normalised root mean squared error at 5, 8, 10, 12, 20 and 30 queries; queries to τ
+    (Experiment E2: queries until R² ≥ τ); expected log predictive density at 25 / 50 / 75 / 100 % of the budget.
+- [ ] **Step 9: Forgetting check.**
+  - Rerun `hyp_a_nhp.yaml` and `hyp_a_spinal.yaml` with the finetuned row (TabPFN family acquisition: marginal Thompson
+    sampling), plus off-the-shelf. These tasks have multi-dimensional inputs (electrode positions), which is the point:
+    a forgetting check runs the model outside its finetuning prior. The run therefore sets the registry's explicit
+    `forgetting_probe: true` flag (see Risk 3).
+  - Test equivalence on final regret with the pre-registered margin (`evaluation/stats.py`, two one-sided tests of equivalence).
+  - The finetuned model is **never** run as a reconstruction or deployment row on SPARC 9 (two-dimensional) or the
+    in-house data (three-dimensional).
+- [ ] **Step 10: Go / no-go** against the rule above. Write the outcome to a research log (`[take-notes]`).
+
+## Stage 2 — Second arm and stronger comparators (after a "go")
+
+- [ ] **Step 11: Low-rank adaptation** (`models/pfn/finetune/lora.py`).
+  - Adapters on the item-attention query, key and value and the output projection (raw tensors `_w_qkv`, `_w_out`,
+    via `torch.nn.utils.parametrize`), and on `mlp.linear1/2` of about the last 6 layers, plus the decoder.
+  - Rank 4–8.
+  - Legacy defects not to carry over: an empty checkpoint saved after fit; checkpoint resume failing; the `.mlp.` pattern
+    also matching `encoder.5.mlp`; an adapter initialisation 5–7× that of the parameter-efficient finetuning library (Hugging Face PEFT).
+  - Tests: only the adapter weights receive gradients; merging is exact.
+- [ ] **Step 12: Same evaluation as Steps 7–10**, now with three rows: off-the-shelf, full + L2 penalty, low-rank
+  adaptation.
+- [ ] **Step 13: Active designs and the hierarchical Bayesian comparator.**
+  - Replay the finetuned rows on each model's declared best own design.
+  - Add the hbMEP hierarchical Bayesian transductive fit (idea document, "Bayesian hbMEP baseline") to the expected log
+    predictive density comparison.
+
+## Stage 3 — Epiplexity ablations of the generator
+
+Goal: rank generator design choices by the structural information they give the model, so that the prior is built from
+the choices that measurably help. User's example hypothesis: *curves with diverse recruitment moments carry more
+learnable structure than curves that differ only in their budget.*
+
+- [ ] **Step 14: Epiplexity estimator** (`analysis/epiplexity.py`).
+  - Prequential estimate from one fixed-compute finetuning run: the area between the logged training-loss curve and its
+    final value (user choice, 2026-12-07).
+  - **Before implementing, confirm the exact estimator** against Finzi, Qiu, Jiang, Izmailov, Kolter and Wilson 2026
+    (arXiv 2601.03220, Section 4). Record the equation number in the docstring.
+  - Test: on a generator with all axes switched off (one fixed curve), the estimate is about 0.
+- [ ] **Step 15: Fixed-compute ablation protocol.**
+  - Every arm uses the same number of optimiser steps, tasks per step and seed set, and changes **one** generator axis
+    from its minimal-first-version setting.
+  - **Single pass:** every task is seen once (no epochs); shards are generated large enough for the whole run, and the
+    logged loss is the pre-update loss (Step 5). Since every arm starts from the pretrained weights, the estimate
+    measures structure new relative to TabPFN-2.5.
+  - Per arm, record:
+    - the epiplexity estimate;
+    - the final synthetic validation loss;
+    - the real-data gain at 5–12 queries (Step 8 metrics).
+  - Pre-register the reading: whether higher epiplexity predicts higher real-data gain (rank correlation across arms).
+- [ ] **Step 16: The four ablations, in this order** (user, 2026-12-07):
+  1. **Recruitment moment:** narrow (all inside the range, centred) / minimal-first-version (80 / 20) / wide (uniform
+     over an extended range).
+  2. **Context-size mix:** scarce-only / minimal-first-version weights / uniform 3–120. This is the control for the
+     user's hypothesis.
+  3. **Shape-family mix:** each family alone / the minimal-first-version mixture.
+  4. **Noise level and placement:** signal-to-noise range narrow and wide; grid-only, random-only and with the clustered
+     mode added.
+  - Later axes on the same protocol: the raw-magnitude mixture and outliers.
+- [ ] **Step 17: Prior revision.** Rebuild the generator from the axes that won (a logged revision), retrain with the
+  winning arm (full or low-rank adaptation), and repeat Steps 8–9.
+
+## Stage 4 — Fitted-posterior generator (the idea document's original generator)
+
+- [ ] **Step 18: Posterior-predictive generator in the hbMEP environment.**
+  - Draw new curves from the hierarchical posterior's population parameters, as the paper does. Written to
+    `data/synthetic-hbMEP/` in the same shard and manifest format as Step 3, so the finetuning loop is unchanged.
+  - The 2026-12-05 in-sample rule applies here: generator fitted to a dataset, evaluated on it, disclosed.
+  - Then the subject-fold version (50 % of subjects fit the generator, the other half are evaluated, swapped).
+- [ ] **Step 19: Mixture of the hand-set and fitted generators** as one more Stage 3 axis.
+
+---
+
+## Risks (from the idea document, updated)
+
+1. **Little headroom at the final budget.** The case rests on 5–12 queries; at 20–30 queries TabPFN-2.5 already ties or
+   leads.
+2. **Synthetic-to-real gap.** Gamma noise and parametric shapes may fit rat spinal cord stimulation better than human
+   transcranial magnetic stimulation. The prior-predictive check (Step 4) measures this, and the blind rule keeps it
+   honest.
+3. **Forgetting.** A one-dimensional curve model must never be a reconstruction or deployment row on two- or
+   three-dimensional tasks. Enforced in the registry: the model refuses inputs with more than one feature, unless the
+   run sets `forgetting_probe: true`, which only the forgetting check (Step 9) does.
+4. **Epiplexity is a measure of information, not a guarantee of transfer** (the paper's own caveat). Step 15
+   pre-registers the test of whether it predicts real gain.
+5. **Cost.** About 3–5 days to a trustworthy engine (Steps 2–6), plus GPU time on the cluster.

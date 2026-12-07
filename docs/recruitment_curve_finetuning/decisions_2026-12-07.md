@@ -1,0 +1,52 @@
+# Decisions of 2026-12-07: Three Question Sessions on the Recruitment-Curve Generator
+
+Three sessions of five questions each, asked on 2026-12-07 to define the synthetic generator and the minimal first
+version. User answers are quoted verbatim where they were typed rather than picked. Navigation: [README.md](README.md).
+These decisions are applied in [generator_spec.md](generator_spec.md) and [plan.md](plan.md). They become binding when a
+research log records them (plan Step 0).
+
+## Session 1 — Curve shape and recruitment moment
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Which curve shape families? | Rectified-logistic, logistic with 5 parameters, and "monotone gaussian-process draws so that the TFM learns to decrease its predicted uncertainty at queried points (if possible)". Not chosen: logistic with 4 parameters on its own, rectified-linear, two-step curves, non-monotone curves. *Applied as* a Gaussian-process warp of the intensity axis under a logistic backbone, so the recruitment-moment and steepness axes still control this family (design review, same day; [generator_spec.md, Axis 1](generator_spec.md#axis-1-shape-family)) |
+| 2 | Where does the recruitment moment fall on [0, 1]? | "inside the range mostly (~80%), but some outside/before so that they depict recruitment curves that either never saturate or aren't targeted" |
+| 3 | Steepness and saturation? | Log-uniform rise width (step-like to nearly linear); saturation optional |
+| 4 | Where do the parameter ranges come from in the minimal first version? | Hand-set, unit-free ranges in plain numpy (main environment). The fitted hierarchical posterior becomes a later stage |
+| 5 | One- or two-dimensional inputs? | One-dimensional only (intensity). The finetuned model is barred from two- and three-dimensional tasks |
+
+## Session 2 — Data regime: magnitudes, noise, budgets, placement
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | How do response magnitudes vary? | "MVP should be generated already normalised, but we'll keep both as named mixture as future target for epiplexity ablation" |
+| 2 | Noise family and signal-to-noise range? | hbMEP Gamma noise plus an additive floor; signal-to-noise ratio log-uniform over about −3 to 20 decibels |
+| 3 | Outliers? | None in the first version (the axis exists with weight 0) |
+| 4 | Context sizes? | Weighted to scarce: scarce 3–12 (about 50 %), task budget 13–30 (about 30 %), dense 31–120 (about 20 %) |
+| 5 | Placement of the context intensities? | First answer: "unsure about this one... how does the hbMEP generator implement this?". The hbMEP library and paper code were checked (equispaced grid over the full range, nested subsets for fewer pulses, 1–8 repeats; details in [generator_spec.md, Axis 8](generator_spec.md#axis-8-placement-of-the-context-intensities)). Asked again, the answer was **two named, weighted modes: hbMEP-style nested equispaced grid with repeats, and uniform random**. The clustered-around-the-rise mode is added later for the epiplexity ablation |
+
+## Session 3 — Epiplexity, minimal first version, evaluation
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Arm order for the minimal first version? | Full finetuning with an L2 penalty toward the pretrained weights first, then low-rank adaptation |
+| 2 | Which datasets may be looked at while setting the ranges? | First answer: "Since data is preprocessed (normalized), aren't we already 'blind to both datasets'?" Reply given: normalisation removes units, not the normalised shape statistics (threshold position, steepness, saturation share, signal-to-noise), which differ between datasets. Asked again, the answer was **neither dataset: declare the ranges, then check**. Ranges are fixed from first principles and these answers, and committed before any real curve is compared. A prior-predictive coverage check against hbMEP rat and NINDS is then reported. Any range change after it is a logged revision that turns that dataset in-sample |
+| 3 | Which epiplexity estimate? | Prequential: the area between a fixed-compute training-loss curve and its final value (estimator to be confirmed against arXiv 2601.03220, Section 4) |
+| 4 | Which axis to ablate first? | "I like those 4 experiments, but do recruitment moment first." Order: recruitment moment, then context-size mix, shape-family mix, noise level and placement |
+| 5 | Go / no-go for the minimal first version? | The small-budget mean improves with no forgetting. On both hbMEP rat and NINDS the finetuned row beats off-the-shelf TabPFN-2.5 on all-site R² and normalised root mean squared error at 5–12 queries; it does not lose expected log predictive density; and it stays within the pre-registered margin on the non-human-primate and spinal Bayesian-optimisation tasks |
+
+## Changes to earlier decisions
+
+These override parts of the idea document's "Decided so far" (2026-12-05) and must be recorded by the research log of
+plan Step 0:
+
+1. **Generation environment.** It was "generation runs in the hbMEP environment". Now the minimal first version
+   generates in the main environment with numpy. The hbMEP-environment generator returns in Stage 4.
+2. **Primary setting.** It was the "in-sample generator" (fitted to the dataset it is evaluated on). Now the minimal
+   first version is **declared blind** to both evaluation datasets. The in-sample rule still governs the Stage 4
+   fitted-posterior generator.
+3. **Arm order.** The idea document listed low-rank adaptation as arm 1 and full finetuning as the upper bound. Now full
+   finetuning with the L2 penalty comes first and is the minimal first version, and low-rank adaptation is arm 2.
+
+Unchanged: target transform off for training and prediction; our own curated training set through a custom loop; the
+finetuned model is a separate named row; −20-nat floor on expected log predictive density.

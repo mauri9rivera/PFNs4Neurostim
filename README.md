@@ -41,6 +41,10 @@ Thompson, greedy, random), `evaluation/` (BO loop, metrics, robustness statistic
 source of figure style), `analysis/` (Hypothesis C), and `legacy_code/` (superseded code kept
 for reproducing earlier results). See CLAUDE.md section 5 for the full tree.
 
+Experimental tracks with their own plan and navigation page live under `docs/`:
+`docs/recruitment_curve_finetuning/` (finetuning TabPFN-2.5 on a synthetic recruitment-curve prior; branch
+`exp/tfm-recruitment-curve-finetuning`).
+
 ## Installation
 
 ### 1. Clone the repository with submodules
