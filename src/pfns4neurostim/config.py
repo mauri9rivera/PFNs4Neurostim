@@ -702,7 +702,7 @@ def resolved_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             "generator_hotspots": cfg.dataset.generator_hotspots,
         },
         "models": list(cfg.models),
-        "model_version": {name: model_version(name) for name in cfg.models},
+        "model_version": {name: model_version(name, cfg.model_params.get(name)) for name in cfg.models},
         "model_params": cfg.model_params,
         "acquisition": cfg.acquisition.as_block(),
         "acquisitions": [a.as_block() for a in cfg.acquisitions],

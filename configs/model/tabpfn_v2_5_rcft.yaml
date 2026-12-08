@@ -1,0 +1,9 @@
+# TabPFN v2.5 finetuned on the synthetic recruitment-curve prior (finetuning plan Step 5; Hyp D exploratory arm).
+# Same surrogate as tabpfn_v2_5 (n_estimators=1 at prediction, native bar distribution) with the weights of a checkpoint
+# written by models/pfn/finetune/checkpoint.py::save_checkpoint, and the target transform off as in finetuning.
+# The row's model_version carries the checkpoint's weights hash. One-dimensional curve tasks only.
+name: tabpfn_v2_5_rcft
+params:
+  device: null       # per-model override of the experiment `device`
+  n_estimators: 1
+  checkpoint: null   # REQUIRED: path of the finetuned checkpoint (set with --set model_params.tabpfn_v2_5_rcft.checkpoint=<path>)

@@ -72,6 +72,18 @@ solve cannot handle. Offered floor-only noise, resampling, or a signal-to-noise 
 user chose **resample the curve**. It is redrawn within its family and recruitment-moment case, so the declared weights
 hold; `late` and `early` draws shift toward a visible rise ([generator_spec.md § Conventions fixed in Step 2](generator_spec.md#conventions-fixed-in-step-2)).
 
+## Step 5: finetuning-loop settings (same day)
+
+Asked before the loop was built, the user settled: skip generator-flagged flat contexts **and** clip standardised
+query targets to the bar-distribution support, logging both counts; **one pass** over about 100,000 tasks, no epochs;
+the learning rate is one config value per run, its 3e-7 / 1e-6 / 1e-5 sweep is Step 7 and is chosen on held-out
+synthetic validation only; keep the **best checkpoint on synthetic validation** (seed 43) at a declared interval, plus
+the final one; **2 estimators** to train and validate, while the registered finetuned row predicts with **1**, matching
+the off-the-shelf `tabpfn_v2_5` row (the TabPFN finetuner's defaults of 2 / 2 / 8 were asked about and kept only for
+training and validation); L2 penalty toward the pretrained weights **0.003**, AdamW weight decay **0**; **16 tasks per
+step**, padded to the longest context, gradient clipping at norm **1.0**; unit tests on a tiny randomly initialised
+TabPFN stand-in, plus one slow test on the real checkpoint.
+
 ## Changes to earlier decisions
 
 These override parts of the idea document's "Decided so far" (2026-12-05) and must be recorded by the research log of

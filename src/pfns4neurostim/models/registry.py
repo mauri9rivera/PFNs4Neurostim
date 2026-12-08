@@ -13,7 +13,7 @@ are package-native modules; nothing here reaches into the old flat ``src/`` tree
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 __all__ = [
     "ModelSpec",
@@ -47,6 +47,9 @@ class ModelSpec:
             never a model name.
         bar_acquisition: True for a surrogate whose EI / PI / UCB are the closed forms over its bar distribution
             (``models.pfn.bar_acquisition``); its ``acquisition_form`` model param selects ``bars`` (default) or ``moments``.
+        version_fn: For a surrogate whose identity lives in a file named by its model params (a finetuned checkpoint):
+            ``version_fn(params) -> version string`` that includes the file's weights hash. ``model_version(name,
+            params)`` calls it; ``None`` for every other row, whose ``version`` is a fixed string.
         notes: Short provenance note for tables and captions.
     """
 
@@ -58,6 +61,7 @@ class ModelSpec:
     has_predictive_distribution: bool = True
     native_policy: bool = False
     bar_acquisition: bool = False
+    version_fn: Optional[Callable[[Mapping[str, Any]], str]] = None
     notes: str = ""
 
 
@@ -84,6 +88,54 @@ def _build_tabpfn_v2_5(device: str = "cpu", n_estimators: int = 1, acquisition_f
         **kwargs,
     )
     return TabPFNSurrogate(regressor, acquisition_form=acquisition_form)
+
+
+#: Inference config of the finetuned row: no target transform, as in finetuning (plan Step 5, decided 2026-12-05).
+FINETUNED_INFERENCE_CONFIG: dict[str, Any] = {"REGRESSION_Y_PREPROCESS_TRANSFORMS": (None,)}
+
+
+def _rcft_checkpoint(params: Mapping[str, Any]) -> str:
+    """The required ``checkpoint`` model param of the finetuned row (fail fast when unset)."""
+    checkpoint = params.get("checkpoint")
+    if not checkpoint:
+        raise ValueError(
+            "tabpfn_v2_5_rcft needs its checkpoint: set model_params.tabpfn_v2_5_rcft.checkpoint to the path of a "
+            "checkpoint written by finetune.checkpoint.save_checkpoint (configs/model/tabpfn_v2_5_rcft.yaml).")
+    return str(checkpoint)
+
+
+def _rcft_version(params: Mapping[str, Any]) -> str:
+    """Version string of the finetuned row: names the prior and carries the checkpoint's weights hash (P0.1)."""
+    from .pfn.finetune.checkpoint import checkpoint_hash  # noqa: PLC0415 - heavy import, load on demand
+
+    return ("TabPFN v2.5 finetuned on the recruitment-curve prior (finetuning plan Step 5), weights "
+            f"{checkpoint_hash(_rcft_checkpoint(params))}, target transform off")
+
+
+def _build_tabpfn_v2_5_rcft(device: str = "cpu", n_estimators: int = 1, acquisition_form: str = "bars",
+                            checkpoint: Optional[str] = None, **kwargs: Any) -> Any:
+    """Construct the TabPFN v2.5 surrogate carrying the recruitment-curve finetuned weights.
+
+    Built by :func:`_build_tabpfn_v2_5` on the checkpoint (``n_estimators`` 1 at prediction, same acquisition form),
+    with the target transform off as in finetuning. The checkpoint's weights are verified against the hash it stores.
+
+    Args:
+        device: ``'cpu'`` or ``'cuda'``.
+        n_estimators: Ensemble members; 1 as for the off-the-shelf row.
+        acquisition_form: ``'bars'`` or ``'moments'``.
+        checkpoint: Path of a checkpoint written by ``save_checkpoint`` (required; ``None`` raises).
+        **kwargs: Forwarded to ``TabPFNRegressor``.
+
+    Returns:
+        A ``TabPFNSurrogate`` wrapping a ``TabPFNRegressor`` that loads the checkpoint.
+    """
+    from .pfn.finetune.checkpoint import checkpoint_hash  # noqa: PLC0415 - heavy import, load on demand
+
+    path = _rcft_checkpoint({"checkpoint": checkpoint})
+    checkpoint_hash(path, verify=True)  # raises if the file's weights no longer match the hash it stores
+    kwargs.setdefault("inference_config", dict(FINETUNED_INFERENCE_CONFIG))
+    return _build_tabpfn_v2_5(device=device, n_estimators=n_estimators, acquisition_form=acquisition_form,
+                              model_path=path, **kwargs)
 
 
 def _build_gp_mll(
@@ -272,6 +324,20 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         supports=("ei", "ucb", "ts_marginal"),
         bar_acquisition=True,
         notes="Pretrained, no finetuning; n_estimators=1; native bar distribution.",
+    ),
+    "tabpfn_v2_5_rcft": ModelSpec(
+        key="tabpfn_v2_5_rcft",
+        version="TabPFN v2.5 finetuned on the recruitment-curve prior (finetuning plan Step 5)",
+        family="pfn",
+        factory=_build_tabpfn_v2_5_rcft,
+        supports=("ei", "ucb", "ts_marginal"),
+        bar_acquisition=True,
+        version_fn=_rcft_version,
+        notes=(
+            "TabPFN-2.5 finetuned on the synthetic recruitment-curve prior (Hyp D exploratory arm); n_estimators=1, "
+            "target transform off, native bar distribution. Needs model_params.checkpoint; the version string carries "
+            "the weights hash, so read it with model_version(key, params). One-dimensional curves only."
+        ),
     ),
     "gp_mll": ModelSpec(
         key="gp_mll",
@@ -507,21 +573,30 @@ def build_surrogate(name: str, device: str = "cpu", **params: Any) -> Any:
     return SurrogateAdapter(spec.factory(device=device, **params), key=name, family=spec.family)
 
 
-def model_version(name: str) -> str:
+def model_version(name: str, params: Optional[Mapping[str, Any]] = None) -> str:
     """Return the version string logged for a model (P0.1).
 
     Args:
         name: Canonical model key.
+        params: The model's config parameters. Only a row whose version depends on them (``ModelSpec.version_fn``,
+            e.g. the finetuned checkpoint's weights hash) reads them; every other row ignores them.
 
     Returns:
         Version string.
 
     Raises:
         KeyError: If the model key is unknown.
+        ValueError: If the row's version depends on its params and none were given, or they lack what it needs.
     """
     if name not in MODEL_REGISTRY:
         raise KeyError(f"Unknown model {name!r}. Registered: {sorted(MODEL_REGISTRY)}.")
-    return MODEL_REGISTRY[name].version
+    spec = MODEL_REGISTRY[name]
+    if spec.version_fn is None:
+        return spec.version
+    if params is None:
+        raise ValueError(f"The version of {name!r} depends on its model params (its checkpoint): "
+                         f"call model_version({name!r}, params).")
+    return spec.version_fn(params)
 
 
 def available_models() -> list[str]:

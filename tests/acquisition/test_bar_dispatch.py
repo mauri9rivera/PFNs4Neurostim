@@ -61,6 +61,7 @@ def test_moments_form_keeps_the_gaussian_versions() -> None:
     assert np.allclose(spec.score_fn(s, X, st, rng, p), s._m + 2.0 * s._s)
 
 
-def test_only_the_bar_capable_model_changes_its_identity() -> None:
-    assert MODEL_REGISTRY["tabpfn_v2_5"].bar_acquisition
-    assert not any(spec.bar_acquisition for k, spec in MODEL_REGISTRY.items() if k != "tabpfn_v2_5")
+def test_only_the_bar_capable_models_change_their_identity() -> None:
+    bar_models = {"tabpfn_v2_5", "tabpfn_v2_5_rcft"}  # the finetuned row is the same TabPFN-2.5 bar distribution
+    assert all(MODEL_REGISTRY[k].bar_acquisition for k in bar_models)
+    assert not any(spec.bar_acquisition for k, spec in MODEL_REGISTRY.items() if k not in bar_models)

@@ -116,7 +116,7 @@ def run_channel_bo(
 
     row: dict[str, Any] = {
         "model": model,
-        "model_version": model_version(model),
+        "model_version": model_version(model, model_params),
         "acq_type": acq_fn,
         "budget": int(budget),
         "n_init": int(n_init),

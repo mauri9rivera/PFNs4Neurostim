@@ -82,7 +82,7 @@ def cell_identity(
         "subject": channel.subject,
         "emg": channel.emg,
         "model": model,
-        "model_version": model_version(model),
+        "model_version": model_version(model, cfg.model_params.get(model)),
         "model_params": {k: v for k, v in cfg.model_params.get(model, {}).items() if k != "acquisition_form"},
         "device": cfg.device,
         "acq_type": acq.type,

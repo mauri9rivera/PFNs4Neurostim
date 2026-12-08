@@ -128,7 +128,16 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     signal-to-noise ratio, saturation share) on both.
   - **Rule (user, 2026-12-07):** the check is reported, but any range change made after it is a logged revision, and it
     turns the dataset it was compared to into an in-sample dataset for every later claim.
-- [ ] **Step 5: Finetuning loop** (`models/pfn/finetune/{loop,regularisers,checkpoint}.py`).
+- [x] **Step 5: Finetuning loop** (`models/pfn/finetune/{loop,regularisers,checkpoint}.py`). *Done 2026-12-07.
+  TabPFN's collator takes one task per batch, so a 16-task step is gradient accumulation (mean of per-task losses,
+  one AdamW step), never padded context rows. TabPFN's own pipeline z-scores y with the context mean and standard
+  deviation; the loop only clips standardised query targets to the bar support. Checkpoints are TabPFN's own file
+  format plus `model_version` (12-hex weights hash) and run metadata; registry row `tabpfn_v2_5_rcft` takes
+  `checkpoint:` and its `model_version(name, params)` carries the hash. Real-checkpoint GPU smoke: about 0.3 s per
+  training task. Still to wire before Step 8: `bed_reconstruction.py` and `workshop.py` call `model_version(key)`
+  without params (they raise for this row), `style.py` has no entry for it, and the plan risk 3 guard (refuse more
+  than one input feature unless `forgetting_probe: true`) is not implemented. On GPU a step the gradient scaler
+  skips (inf gradient) is logged with `step_skipped = 1`.*
   - A custom meta-training loop over many small tasks. `FinetunedTabPFNRegressor.fit` takes one (X, y) and chunks it at
     random, so it cannot be used.
   - Reuses from TabPFN 6.3.2:
@@ -154,6 +163,19 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     - the logged loss of a batch equals the loss computed before that batch's step;
     - the penalty is zero at initialisation;
     - a saved and reloaded checkpoint predicts identically.
+  - **Settled before the build (user, 2026-12-07):**
+    1. Flat guard: tasks with `flat_context_flag` are skipped, and the standardised query targets are clipped to the
+       bar-distribution support; both counts are logged.
+    2. One pass over about 100,000 tasks, no epochs (`n_passes` is a config key, 1 in production; the 20-task test
+       uses more passes).
+    3. Learning rate: one value per run from the config; the 3e-7 / 1e-6 / 1e-5 sweep is Step 7, chosen on held-out
+       synthetic validation only.
+    4. Checkpoint: the best on synthetic validation (seed 43), evaluated at a declared interval, plus the final one.
+    5. Estimators: 2 for training and 2 for validation; the registered finetuned row predicts with 1, as the
+       off-the-shelf `tabpfn_v2_5` row does.
+    6. L2 penalty toward the pretrained weights 0.003; AdamW weight decay 0.
+    7. 16 tasks per step, padded to the longest context; gradient clipping at norm 1.0.
+    8. Unit tests use a tiny randomly initialised TabPFN stand-in; one slow test uses the real checkpoint.
 - [ ] **Step 6: Command-line entry point and config** (`experiments/finetune_recruitment.py`,
   `configs/experiment/finetune_recruitment_mvp.yaml`, which names the generator file by path).
   - Subcommands `generate | finetune`, wired into `__main__.py` as `python -m pfns4neurostim finetune_recruitment`.
