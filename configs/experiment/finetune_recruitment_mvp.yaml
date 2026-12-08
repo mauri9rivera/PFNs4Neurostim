@@ -1,0 +1,50 @@
+# Finetune TabPFN-2.5 on the synthetic recruitment-curve prior: minimal first version (plan Step 6, written 2026-12-08).
+# Hyp D exploratory arm; plan: docs/recruitment_curve_finetuning/plan.md (Steps 3, 5, 6, 7); settings: Step 5, "Settled
+# before the build" (decisions_2026-12-07.md, "Step 5").
+#
+# Commands (one line each; --set takes dotted keys and refuses to invent one):
+#   python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml
+#   python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetune_recruitment_mvp.yaml --set finetune.learning_rate=3.0e-7
+# Add --overwrite to replace existing shards (generate) or an existing run's checkpoints (finetune).
+#
+# LEARNING RATE. learning_rate has no default anywhere in code; it is one value per run. 1.0e-6 is the middle of the
+#   sweep: Step 7 runs 3.0e-7 / 1.0e-6 / 1.0e-5 and chooses on held-out SYNTHETIC validation only (seed 43). No real task
+#   is ever used to choose it, or to stop a run.
+#
+# Who chose what:
+#   * user, Step 5 settings 2026-12-07: one pass over about 100,000 tasks, no epochs (n_passes 1); 2 estimators to train
+#     and validate (the registered finetuned row predicts with 1); L2 penalty toward the pretrained weights 0.003 and
+#     AdamW weight decay 0; 16 tasks per step; gradient clipping at norm 1.0; best checkpoint on synthetic validation
+#     (seed 43) at a declared interval, plus the final one; the learning-rate sweep is Step 7.
+#   * declared here from first principles (not from data): shards.shard_size, finetune.validation_interval_steps (every
+#     500 steps = 8,000 tasks, 12 validations and the step-0 one in a 6,250-step run), finetune.n_validation_tasks
+#     (the whole 1,000-task validation split), finetune.seed, finetune.device (GPU on Mila or Narval; the user submits
+#     every job; --set finetune.device=cpu for a local run).
+#   * the validation split has its own seed stream (validation_seed 43 in the generator file).
+
+experiment: finetune_recruitment
+tag: baseline                       # run dir: <output_root>/<generator_id>/<tag>
+
+generator_config: configs/generator/recruitment_prior_mvp.yaml   # plain YAML by path: never composed, never touched by --set
+shard_root: data/synthetic-recruitment                           # shards: <shard_root>/<generator_id>/{train,validation}
+output_root: output/recruitment_prior/finetune                   # run dir: <output_root>/<generator_id>/<tag>
+base_model: tabpfn_v2_5             # registry row whose default checkpoint is finetuned; its model_version is recorded
+
+shards:
+  n_train: 100000                   # one pass over about 100,000 tasks (user, 2026-12-07)
+  n_validation: 1000                # held-out synthetic tasks, validation_seed 43
+  shard_size: 1000                  # tasks per .npz (first principles)
+
+finetune:                           # one key per FinetuneConfig field (models/pfn/finetune/loop.py)
+  learning_rate: 1.0e-6             # REQUIRED; the Step 7 sweep is 3.0e-7 / 1.0e-6 / 1.0e-5
+  l2sp_weight: 0.003                # L2 penalty toward the pretrained weights (user, 2026-12-07)
+  weight_decay: 0.0                 # AdamW's own decay stays 0 when the L2 penalty is used (user, 2026-12-07)
+  grad_clip_norm: 1.0               # (user, 2026-12-07)
+  tasks_per_step: 16                # gradient accumulation over 16 tasks (user, 2026-12-07)
+  n_passes: 1                       # no epochs (user, 2026-12-07); the 20-task test uses more
+  n_estimators_train: 2             # (user, 2026-12-07)
+  n_estimators_validation: 2        # (user, 2026-12-07)
+  validation_interval_steps: 500    # best-on-validation checkpoint check interval (first principles)
+  n_validation_tasks: 1000          # the whole validation split (first principles)
+  seed: 42
+  device: cuda

@@ -15,6 +15,7 @@ from pfns4neurostim.experiments.bed_reconstruction import load_bed_reconstructio
 from pfns4neurostim.experiments.bed_screening import load_bed_screening_config
 from pfns4neurostim.experiments.drift_diagnostics import load_drift_diagnostics_config
 from pfns4neurostim.experiments.drift_forecast import load_drift_forecast_config
+from pfns4neurostim.experiments.finetune_recruitment import load_finetune_recruitment_config
 from pfns4neurostim.experiments.mechanism import load_mechanism_config
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -34,6 +35,8 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
         load_drift_diagnostics_config(path)
     elif os.path.basename(path).startswith("drift_forecast_"):
         load_drift_forecast_config(path)
+    elif os.path.basename(path).startswith("finetune_recruitment_"):
+        load_finetune_recruitment_config(path)
     else:
         cfg = load_experiment_config(path)
         assert cfg.models, f"{path}: no models"
@@ -42,5 +45,5 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
 def test_spinal_budgets_fit_the_grid() -> None:
     """Spinal runs on an 8x8 grid: a budget above 64 sites would be undefined."""
     for path in _CONFIGS:
-        if path.endswith("_spinal.yaml") and not os.path.basename(path).startswith(("mechanism_", "drift_diagnostics_", "drift_forecast_")):
+        if path.endswith("_spinal.yaml") and not os.path.basename(path).startswith(("mechanism_", "drift_diagnostics_", "drift_forecast_", "finetune_recruitment_")):
             assert load_experiment_config(path).budget <= 64, path

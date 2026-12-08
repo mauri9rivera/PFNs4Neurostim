@@ -5,6 +5,7 @@ Experiments are dispatched by name so a SLURM script never imports a module path
     python -m pfns4neurostim bo_benchmark --config configs/experiment/hyp_a_nhp.yaml
     python -m pfns4neurostim stress_sweep --config configs/experiment/stress_k2_channel_draws_nhp.yaml
     python -m pfns4neurostim stress_sweep --config configs/experiment/stress_k2_channel_draws_nhp.yaml --replot
+    python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml
 
 Each runner owns its own argument parser; unknown experiment names list what is
 available rather than failing obscurely.
@@ -143,6 +144,20 @@ def _bed_sizing(argv: list[str]) -> int:
     return runner(argv)
 
 
+def _finetune_recruitment(argv: list[str]) -> int:
+    """Dispatch to the recruitment-curve finetuning (``generate`` shards | ``finetune`` TabPFN-2.5; Hyp D arm, plan Step 6).
+
+    Args:
+        argv: Remaining CLI arguments (starting with the subcommand).
+
+    Returns:
+        Process exit code.
+    """
+    from .experiments.finetune_recruitment import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
 #: Registered experiment runners, keyed by CLI name.
 EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "bo_benchmark": _bo_benchmark,
@@ -154,6 +169,7 @@ EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "drift_forecast": _drift_forecast,
     "bed_reconstruction": _bed_reconstruction,
     "bed_sizing": _bed_sizing,
+    "finetune_recruitment": _finetune_recruitment,
 }
 
 

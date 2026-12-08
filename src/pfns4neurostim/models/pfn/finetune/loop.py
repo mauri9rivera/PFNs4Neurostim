@@ -45,7 +45,7 @@ from pfns4neurostim.models.pfn.finetune.checkpoint import save_checkpoint
 from pfns4neurostim.models.pfn.finetune.regularisers import L2SP
 from pfns4neurostim.seeding import seed_for, set_seed
 
-__all__ = ["FinetuneConfig", "FinetuneResult", "finetune", "prepare_batch", "batch_loss", "task_seed"]
+__all__ = ["FinetuneConfig", "FinetuneResult", "finetune", "validate_config", "prepare_batch", "batch_loss", "task_seed"]
 
 #: The only target preprocessing allowed (no power transform of y), decided 2026-12-05.
 Y_TRANSFORMS_OFF: tuple[Optional[str], ...] = (None,)
@@ -165,8 +165,15 @@ def batch_loss(regressor: Any, batch: RegressorBatch) -> torch.Tensor:
 # ----------------------------------------------------------------------------------------------------------------------
 # setup helpers
 # ----------------------------------------------------------------------------------------------------------------------
-def _validate_config(config: FinetuneConfig) -> None:
-    """Fail fast on values that cannot run."""
+def validate_config(config: FinetuneConfig) -> None:
+    """Fail fast on values that cannot run (also called by the Step 6 loader before any model is built).
+
+    Args:
+        config: Run settings.
+
+    Raises:
+        ValueError: A count below 1, or a learning rate that is not finite or is negative.
+    """
     for name in ("tasks_per_step", "n_passes", "n_estimators_train", "n_estimators_validation",
                  "validation_interval_steps", "n_validation_tasks"):
         if getattr(config, name) < 1:
@@ -310,7 +317,7 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
         ValueError: Invalid config or regressor setup.
         RuntimeError: Non-finite loss or gradient norm (naming the step and task indices), or no trainable task.
     """
-    _validate_config(config)
+    validate_config(config)
     set_seed(config.seed)
     os.makedirs(out_dir, exist_ok=True)
     model = _prepare_regressor(regressor, config)

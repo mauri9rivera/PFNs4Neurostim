@@ -178,8 +178,14 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     6. L2 penalty toward the pretrained weights 0.003; AdamW weight decay 0.
     7. 16 tasks per step, padded to the longest context; gradient clipping at norm 1.0.
     8. Unit tests use a tiny randomly initialised TabPFN stand-in; one slow test uses the real checkpoint.
-- [ ] **Step 6: Command-line entry point and config** (`experiments/finetune_recruitment.py`,
-  `configs/experiment/finetune_recruitment_mvp.yaml`, which names the generator file by path).
+- [x] **Step 6: Command-line entry point and config** (`experiments/finetune_recruitment.py`,
+  `configs/experiment/finetune_recruitment_mvp.yaml`, which names the generator file by path). *Done 2026-12-08.
+  Every key is required, with no defaults in code; `learning_rate` is 1e-6 in the YAML as a placeholder for the Step 7
+  sweep. Bad values (non-finite or non-positive learning rate, non-integral counts) are refused at load, before a
+  model is built. Run dir `output/recruitment_prior/finetune/<generator_id>/<tag>`; its `config.yaml` is written
+  with `status: started` before training and reloads as a config. `finetune` refuses shards of another generator id,
+  and `--overwrite` removes the old run's checkpoints and logs first. 79 tests in
+  `tests/experiments/test_finetune_recruitment{,_contract}.py`; CLI smoke with TabPFN-2.5 on GPU passed.*
   - Subcommands `generate | finetune`, wired into `__main__.py` as `python -m pfns4neurostim finetune_recruitment`.
   - The experiment's own keys (`generator_config:` and the `finetune:` block) are registered with the config validator,
     so `--set` accepts them and still refuses typos. A loader is added to `tests/test_experiment_configs.py`'s dispatch.
