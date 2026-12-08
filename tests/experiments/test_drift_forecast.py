@@ -210,7 +210,7 @@ def test_real_config_loads_and_lists_the_declared_models() -> None:
 @pytest.mark.parametrize("name, expected", [
     ("drift_forecast_spinal.yaml", "output/neural-drift/spinal-drift/baseline"),
     ("drift_forecast_context_sensitivity_spinal.yaml", "output/neural-drift/spinal-drift/context_sensitivity"),
-    ("drift_forecast_synthetic.yaml", "output/neural-drift/drift-synthetic/forecast/baseline"),
+    ("drift_forecast_synthetic.yaml", "output/neural-drift/drift-synthetic/forecast/recalibrated"),
 ])
 def test_shipped_configs_write_to_output_root_slash_tag(name: str, expected: str) -> None:
     """The run directory is ``<output_root>/<tag>``: the dataset is already part of ``output_root``."""

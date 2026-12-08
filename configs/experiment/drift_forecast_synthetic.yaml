@@ -58,7 +58,7 @@ response: evoked         # unused by the generator; kept in the cell identity li
 data_root: ./data        # unused by the generator
 output_root: output/neural-drift/drift-synthetic/forecast
 cells_root: output/cells
-tag: baseline
+tag: recalibrated        # 2026-12-08 scenarios (per-draw migration jump, minimum effect); the 2026-12-07 run stays in baseline/
 seed: 42
 device: cuda             # default device; model_devices overrides it per model (recorded in each cell's identity)
 model_devices: {persistence: cpu}
