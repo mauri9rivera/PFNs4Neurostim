@@ -11,6 +11,9 @@ bar-distribution predictive (TabPFN) are scored by the same code on the same raw
 * :func:`causal_bin_log_score`: the log of the predictive mass of the bin holding the observation, on bins whose edges are
   quantiles of the *context* responses only (the drift package's rule; causal: no future information in the bins).
 * :func:`pit`: the continuous probability integral transform ``F(y)``.
+* :func:`expected_score`: the expected CRPS and expected causal-bin log score of a predictive under a *known*
+  observation distribution (synthetic drift benchmark): the two scores above averaged over the quantiles of that
+  distribution, so the noise of one delivered observation never enters.
 """
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ import numpy as np
 
 from ..models.forecast import ForecastPredictive
 
-__all__ = ["crps", "crps_gaussian", "crps_quantile", "causal_bin_log_score", "pit"]
+__all__ = ["crps", "crps_gaussian", "crps_quantile", "causal_bin_log_score", "pit", "expected_score"]
 
 
 def _check_observations(pred: ForecastPredictive, y: np.ndarray) -> np.ndarray:
@@ -98,10 +101,42 @@ def crps_quantile(pred: ForecastPredictive, y: np.ndarray, n_levels: int) -> np.
     if n_levels < 2:
         raise ValueError(f"crps_levels must be >= 2, got {n_levels}")
     y = _check_observations(pred, y)
+    u, q = _predictive_quantiles(pred, y.shape[0], n_levels)            # [L], [M, L]
+    return _pinball_crps(u, q, y)
+
+
+def _predictive_quantiles(pred: ForecastPredictive, n_points: int, n_levels: int) -> tuple[np.ndarray, np.ndarray]:
+    """Midpoint levels ``u_i = (i + 1/2) / n_levels`` and the predictive quantiles at them.
+
+    Args:
+        pred: The predictive at ``n_points`` query points.
+        n_points: Number of query points M.
+        n_levels: Number of levels L.
+
+    Returns:
+        ``(u, q)``, shapes [L] and [M, L].
+
+    Raises:
+        RuntimeError: If the quantiles have the wrong shape or are non-finite.
+    """
     u = (np.arange(n_levels, dtype=np.float64) + 0.5) / n_levels        # [L]
     q = np.asarray(pred.ppf(u), dtype=np.float64)                       # [M, L]
-    if q.shape != (y.shape[0], n_levels) or not np.isfinite(q).all():
-        raise RuntimeError(f"predictive ppf returned shape {q.shape} with non-finite values for {y.shape[0]} points")
+    if q.shape != (n_points, n_levels) or not np.isfinite(q).all():
+        raise RuntimeError(f"predictive ppf returned shape {q.shape} with non-finite values for {n_points} points")
+    return u, q
+
+
+def _pinball_crps(u: np.ndarray, q: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Midpoint-rule quantile-score CRPS at observations ``y``, given the predictive quantiles ``q`` at levels ``u``.
+
+    Args:
+        u: Levels, shape [L].
+        q: Predictive quantiles, shape [M, L].
+        y: Observations, shape [M].
+
+    Returns:
+        CRPS per query point, shape [M].
+    """
     below = (y[:, None] < q).astype(np.float64)                         # [M, L]
     qs = (below - u[None, :]) * (q - y[:, None])                        # [M, L] pinball loss at each level
     return 2.0 * qs.mean(axis=1)                                        # [M]
@@ -161,13 +196,37 @@ def causal_bin_log_score(
     if not 0.0 < floor < 1.0:
         raise ValueError(f"log_score_floor must be in (0, 1), got {floor}")
     y = _check_observations(pred, y)
+    edges, cdf = _bin_cdf(pred, context_y, n_bins)                      # [K+1], [M, K+1]
+    mass = _bin_mass(edges, cdf, y[:, None])[:, 0]                      # [M]
+    floored = mass < floor                                              # [M]
+    return np.log(np.maximum(mass, floor)), floored
+
+
+def _bin_cdf(pred: ForecastPredictive, context_y: np.ndarray, n_bins: int) -> tuple[np.ndarray, np.ndarray]:
+    """Bin edges fixed by the context responses and the predictive CDF at every edge.
+
+    Args:
+        pred: The predictive at M query points.
+        context_y: Responses of the context, shape [N].
+        n_bins: Number of quantile bins (ties in the context reduce it).
+
+    Returns:
+        ``(edges, cdf)``: the K + 1 edges (outer ones at -inf / +inf), shape [K + 1], and ``F(edge)`` per query point,
+        shape [M, K + 1] (0 at the first edge, 1 at the last).
+
+    Raises:
+        ValueError: If ``n_bins < 1`` or the context has a single distinct value.
+        RuntimeError: If the predictive's CDF is non-finite.
+    """
+    if n_bins < 1:
+        raise ValueError(f"log_score_bins must be >= 1, got {n_bins}")
     context_y = np.asarray(context_y, dtype=np.float64)                 # [N]
     edges = np.unique(np.quantile(context_y, np.linspace(0.0, 1.0, n_bins + 1)))  # [K+1]
     if edges.size < 2:
         raise ValueError("the context responses have a single distinct value: no bins can be formed")
     edges[0], edges[-1] = -np.inf, np.inf
     k = edges.size - 1                                                  # number of bins
-    m = y.shape[0]
+    m = np.asarray(pred.mean).shape[0]
     cdf = np.zeros((m, k + 1))                                          # [M, K+1] F at every edge
     cdf[:, k] = 1.0
     if k > 1:
@@ -175,11 +234,24 @@ def causal_bin_log_score(
         if inner.shape != (m, k - 1) or not np.isfinite(inner).all():
             raise RuntimeError(f"predictive cdf returned shape {inner.shape} with non-finite values")
         cdf[:, 1:k] = inner
-    b = np.clip(np.searchsorted(edges, y, side="right") - 1, 0, k - 1)  # [M] bin of each observation
-    rows = np.arange(m)
-    mass = np.clip(cdf[rows, b + 1] - cdf[rows, b], 0.0, 1.0)           # [M]
-    floored = mass < floor                                              # [M]
-    return np.log(np.maximum(mass, floor)), floored
+    return edges, cdf
+
+
+def _bin_mass(edges: np.ndarray, cdf: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Predictive mass of the bin holding each observation.
+
+    Args:
+        edges: Bin edges, shape [K + 1].
+        cdf: Predictive CDF at the edges, shape [M, K + 1].
+        y: Observations, shape [M, Q] (Q = 1 for one observation per query point).
+
+    Returns:
+        Mass in [0, 1], shape [M, Q].
+    """
+    k = edges.size - 1
+    b = np.clip(np.searchsorted(edges, y, side="right") - 1, 0, k - 1)  # [M, Q] bin of each observation
+    rows = np.arange(cdf.shape[0])[:, None]                             # [M, 1]
+    return np.clip(cdf[rows, b + 1] - cdf[rows, b], 0.0, 1.0)           # [M, Q]
 
 
 def pit(pred: ForecastPredictive, y: np.ndarray) -> np.ndarray:
@@ -200,3 +272,57 @@ def pit(pred: ForecastPredictive, y: np.ndarray) -> np.ndarray:
     if p.shape != (y.shape[0], 1) or not np.isfinite(p).all():
         raise RuntimeError(f"predictive cdf returned shape {p.shape} with non-finite values")
     return np.clip(p[:, 0], 0.0, 1.0)
+
+
+def expected_score(
+    pred: ForecastPredictive,
+    y_q: np.ndarray,
+    context_y: np.ndarray,
+    n_levels: int,
+    n_bins: int,
+    floor: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Expected CRPS and expected causal-bin log score of a predictive under a known observation distribution.
+
+    ``E_Y[CRPS(F, Y)]`` and ``E_Y[log score(F, Y)]`` for ``Y ~ G``, approximated by deterministic quadrature: ``y_q`` holds
+    ``Q`` quantiles of ``G`` at each query point (levels ``(q + 1/2) / Q``) and the score is averaged over them. This is
+    :func:`crps` and :func:`causal_bin_log_score` evaluated at every quantile, with everything that does not depend on the
+    observation (the bar predictive's quantile grid, its CDF at the bin edges) computed once.
+
+    Args:
+        pred: The predictive at M query points.
+        y_q: Quantiles of the true observation distribution at each query point, shape [M, Q].
+        context_y: Responses of the context fixing the log-score bins, shape [N].
+        n_levels: Quantile levels of the CRPS integral (used only for ``'bars'``).
+        n_bins: Number of quantile bins of the log score.
+        floor: Smallest mass entering the log, in (0, 1).
+
+    Returns:
+        ``(expected_crps, expected_log_score)``, each float64 shape [M].
+
+    Raises:
+        ValueError: On a shape mismatch, an unknown predictive ``kind`` or an out-of-range ``floor``.
+        RuntimeError: On a non-finite ``y_q``.
+    """
+    y_q = np.asarray(y_q, dtype=np.float64)                             # [M, Q]
+    m = np.asarray(pred.mean).shape[0]
+    if y_q.ndim != 2 or y_q.shape[0] != m or y_q.shape[1] < 1:
+        raise ValueError(f"y_q has shape {y_q.shape}, expected [{m}, Q]")
+    if not np.isfinite(y_q).all():
+        raise RuntimeError(f"{int((~np.isfinite(y_q)).sum())} non-finite observation quantile(s) in an expected score")
+    if not 0.0 < floor < 1.0:
+        raise ValueError(f"log_score_floor must be in (0, 1), got {floor}")
+    if pred.kind == "gaussian":
+        mean, sd = np.asarray(pred.mean, dtype=np.float64), np.asarray(pred.sd, dtype=np.float64)   # [M] each
+        exp_crps = crps_gaussian(np.broadcast_to(mean[:, None], y_q.shape), np.broadcast_to(sd[:, None], y_q.shape),
+                                 y_q).mean(axis=1)                      # [M]
+    elif pred.kind == "bars":
+        if n_levels < 2:
+            raise ValueError(f"crps_levels must be >= 2, got {n_levels}")
+        u, q = _predictive_quantiles(pred, m, n_levels)                 # [L], [M, L]
+        exp_crps = np.mean([_pinball_crps(u, q, y_q[:, i]) for i in range(y_q.shape[1])], axis=0)   # [M]
+    else:
+        raise ValueError(f"unknown predictive kind {pred.kind!r}")
+    edges, cdf = _bin_cdf(pred, context_y, n_bins)                      # [K+1], [M, K+1]
+    mass = _bin_mass(edges, cdf, y_q)                                   # [M, Q]
+    return exp_crps, np.log(np.maximum(mass, floor)).mean(axis=1)

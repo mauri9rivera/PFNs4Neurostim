@@ -1,0 +1,146 @@
+# A3 gate of the synthetic drift benchmark (Hyp E, task-plan Step 16): is the synthetic noise realistic?
+# PRE-REGISTERED HEADER, dated 2026-12-07: this comment is committed before the first reading of any result and fixes the
+# estimators, the noise parameters the gate is evaluated with, and the pass rule. A1, A2 and A6 of the one-pager are
+# deferred (user, 2026-12-07); A3 is the only gate.
+#
+# Data. The three drift implants of drift_forecast_spinal.yaml (rat3 C6 300 uA, rat2 C6 300 uA, rat1 mid-C4 500 uA), loaded
+# with the drift response definition (`evoked`: the unfiltered per-trial evoked peak, no isvalid filter, raw-EMG scale) and
+# time_axis = blocks (only the delivery order matters here; rat1 / rat2 have no sweeps). One channel = implant x muscle.
+#
+# Estimators (the SAME ones on the in-vivo channels and on the synthetic `null` channels). Everything is computed from
+# SUCCESSIVE HITS of the same electrode (consecutive stimulations of that electrode in delivery order), so a slow drift
+# cancels in the difference; electrodes are ranked by the channel's session-mean response and the top / floor sets are the
+# `n_extreme` strongest / weakest.
+#   sigma_top    multiplicative log-SD: log y_{k+1} - log y_k over the top electrodes, SD/sqrt(2); robust = 1.4826 x MAD about
+#                the median (`robust: true`), so a rare jump does not dominate. Pairs with a non-positive y are excluded and
+#                COUNTED (n_dropped), never silently.
+#   floor_sigma  the same on the floor electrodes (a log-normal fit of the floor).
+#   floor_frac   mean response of the floor electrodes / mean response of the top electrodes (the floor as a fraction of the
+#                top-electrode level; an upper bound of the pure floor, since floor electrodes also carry a little signal).
+#   snr_db       10 log10(signal / noise) with the bias-corrected formula of data/snr.py::bias_corrected_snr,
+#                signal = Var_e[mean y_e] - mean_e[s2_e / n_e], noise = mean_e[s2_e], but with the within-site variance s2_e
+#                replaced by the successive-difference estimator s2_e = mean over pairs of (y_{k+1} - y_k)^2 / 2 (drift-robust).
+#                `snr_db_within` (the plain within-site bias-corrected SNR, which carries drift) is reported beside it.
+#
+# Noise parameters the gate is evaluated with (declared BEFORE the first run). `use_fitted_noise: true`: the CLI fits the
+# noise model from the in-vivo channels in the same run and evaluates the gate with the fitted values, so the first reading
+# is unambiguous. Fit = the MEDIAN over in-vivo channels of sigma_top and floor_sigma; the floor level is solved from the
+# median floor_frac r as floor = (r - m_fl) / (1 - r) in units where the j = 0 top electrodes average 1 (m_fl = the median
+# synthetic floor-electrode level of the null maps). The fitted values are then copied into `synthetic.noise` below (dated);
+# a re-run with `use_fitted_noise: false` must reproduce the gate result, and the output records whether the declared block
+# equals the fit. Until that copy `synthetic.noise` held PLACEHOLDERS (the prototype's CV 0.4 / floor 0.03); the copy was made
+# on 2026-12-07 after the first run (see the values and their comment below).
+#
+# Pass rule (fixed here; NOT to be changed after seeing a result). Let [lo, hi] be the minimum and maximum `snr_db` over all
+# in-vivo channels with status ok (pooled over the three implants). For each delivery protocol, take the
+# `synthetic_quantiles` = [0.05, 0.95] quantiles of `snr_db` over the synthetic `null` channels (one channel per kept draw).
+# A protocol passes iff lo <= its 5 % quantile and its 95 % quantile <= hi (quantiles over the channels with a valid SNR) and
+# no synthetic channel has its signal below its noise (status signal_below_noise: that alone fails the protocol, so such a
+# channel can fail the gate but never hides from it). The gate passes iff every protocol passes.
+# Reported, not gated: the fraction of synthetic channels inside [lo, hi], the per-implant in-vivo ranges, and the
+# sigma_top / floor_sigma / floor_frac of the synthetic null channels re-estimated with the same estimators beside the
+# in-vivo ones (the floor-shape check of A3; descriptive).
+#
+# Amendment, 2026-12-07, AFTER the first run was read (the quantile and range rule above is UNCHANGED). Run 1 (fitted noise,
+# placeholders in the config): PASS, in-vivo SNR range -1.06 .. 22.69 dB, synthetic 5-95 % quantiles 20.1 .. 22.5 dB (sweeps) and
+# 20.5 .. 22.5 dB (shuffle). What changed after reading it: (1) the below-noise rule, from "counts as SNR = -inf" to "fails the
+# protocol outright" (stricter; no channel was below noise); (2) the migration scenario gained `correlation_tolerance` and
+# `direction_tries` (the map correlation jumps when an electrode changes territory, so a bisection could end 0.1 off the
+# target; scenario controls, not the noise gate); (3) the run builds the whole `synthetic:` block, so the null channels are the
+# draws that survive every scenario's feasibility check (20 -> 19 per protocol; draw 17 has fewer than two non-silent
+# territories); (4) the fitted noise was copied into `synthetic.noise` (4 significant digits) and `use_fitted_noise` shipped as
+# false, so the gate now evaluates the declared block, the one the forecast runs on; `--set use_fitted_noise=true` refits and
+# `declared_matches_fit` in a3_result.json says whether the declared block still equals the fit (tolerance 1e-3).
+#
+# Amendment 2, 2026-12-07 (user), AFTER reading the gate (the quantile and range rule above is UNCHANGED). With sigma = the
+# in-vivo median sigma_top (0.06589, CV ~ 0.066) the synthetic null median SNR was ~21 dB against the in-vivo pooled median
+# 12.03 dB (rat3 18.4, rat2 11.5, rat1 4.8 dB): G5 maps have more spatial contrast than the spinal maps, so a matched noise CV
+# gives too high an SNR. The refit now matches the SNR instead (`sigma_fit.target: median_snr`): sigma is bisected (log scale,
+# common random numbers) until the median successive-difference SNR of the synthetic null channels, pooled over both
+# protocols, equals the in-vivo pooled median within `tolerance_db`; floor and floor_sigma keep their fit. Result: sigma =
+# 0.1949 (CV ~ 0.20, about 3x the in-vivo top-electrode noise), median 12.02 dB, 5-95 % quantiles 11.0 .. 13.6 dB (both
+# protocols): PASS. Trade-off disclosed: the synthetic trial noise exceeds the measured in-vivo noise CV; it is the SNR,
+# the quantity the forecast difficulty depends on, that is matched. Per-implant SNR regimes (18.4 / 11.5 / 4.8 dB) are a
+# possible follow-up, not run.
+#
+# Disclosure. G5 is M1-like by design and not matched to the spinal maps (the SNR gate does not test that); the noise
+# parameters come from three implants chosen for their drift diagnostics (drift_forecast_spinal.yaml header).
+experiment: drift_synthetic_noise
+implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
+response: evoked
+data_root: ./data
+output_root: output/drift_synthetic
+tag: a3_noise
+seed: 42
+use_fitted_noise: false     # true = refit from the in-vivo channels in this run (see the amendment)
+sigma_fit:                   # how the refit sets `sigma` (amendment 2, 2026-12-07)
+  target: median_snr         # median_snr: synthetic null median SNR = in-vivo median SNR | median_sigma: in-vivo median sigma_top
+  bracket: [0.02, 1.0]       # log-bisection bracket for sigma
+  tolerance_db: 0.05
+  max_iterations: 40
+estimator:
+  n_extreme: 10              # the drift package's top-electrode count (drift_diagnostics_spinal.yaml)
+  robust: true               # MAD-based log-scale estimates
+  min_repeated_fraction: 0.9 # bias_corrected_snr: smallest share of electrodes with >= 2 hits
+pass_rule:
+  synthetic_quantiles: [0.05, 0.95]
+synthetic:
+  n_draws: 20
+  session_length: 960        # one rat1 / rat2 session (15 hits per electrode); every in-vivo session is <= this long except rat3
+  n_electrodes_side: 8       # the spinal 8 x 8 array
+  protocols: [sweeps, shuffle]
+  generator:                 # prototype hyperparameters (peak_generators_prototype.py, G2 / G5), declared defaults
+    parents_range: [1, 2]
+    parent_region: [0.2, 0.8]          # extent fractions
+    peaks_poisson_mean: 8
+    peaks_min: 4
+    peak_scatter: 1.6                  # electrodes
+    peak_sd_range: [0.4, 1.0]          # electrodes
+    rotation_range: [0.0, 3.141592653589793]
+    amplitude_log_mean: 0.0
+    amplitude_log_sigma: 0.8
+    background_width: 2.5              # electrodes
+    background_fraction: 0.15
+    territories: true                  # false = G2 (no borders)
+    territory_count_range: [6, 10]
+    territory_region: [0.0, 1.0]       # extent fractions
+    gain_log_mean: 0.0
+    gain_log_sigma: 0.6
+    silent_probability: 0.3
+    silent_factor: 0.1
+    top_level_electrodes: 10           # the j = 0 map is scaled so its 10 strongest electrodes average 1
+  noise:                     # the A3 fit of 2026-12-07 (use_fitted_noise: true), copied here, 4 significant digits
+    sigma: 0.1949              # sigma_fit median_snr (amendment 2): synthetic null median SNR 12.02 dB = in-vivo median 12.03 dB
+    floor_sigma: 0.3266        # median floor_sigma
+    floor: 0.02806             # solved from the median floor_frac and the null maps' floor-electrode level (top electrodes = 1)
+    ppf_nodes: 32              # Gauss-Hermite nodes of the quantile function (matches Monte Carlo to < 0.5 %)
+    ppf_iterations: 40         # bisection halvings
+  scenarios:
+    "null": {type: "null"}    # quoted: a bare null is YAML None
+    gain:                    # uneven gain: top territories (by peak mass) +1 log2 (rat2 C6), the rest flat
+      type: gain
+      n_top: 2
+      delta_top_log2: 1.0
+      delta_floor_log2: 0.0
+      jitter_log2: 0.2
+      time_course: linear
+      t_mid: 480             # sigmoid only (stimulations)
+      width: 240             # sigmoid only: 10-90 % rise span (stimulations)
+    migration:
+      type: migration
+      t_jump: 480            # stimulations
+      target_correlation: 0.8          # Pearson correlation of the post-jump map with the j = 0 map over the electrodes
+      correlation_tolerance: 0.02      # the correlation jumps when an electrode changes territory: accept within this of the target
+      direction_tries: 16              # directions drawn in turn until one lands within the tolerance; none -> the draw is dropped
+      bisect_iterations: 40
+      walk_step: 0.1         # electrodes per move
+      walk_every: 64         # stimulations between moves
+      margin: 0.5            # electrodes; parent centres stay this far inside the array
+    swap_fast:
+      type: swap
+      t_cross: 480
+      width: 64              # about one window
+    swap_slow:
+      type: swap
+      t_cross: 480
+      width: 480

@@ -90,6 +90,7 @@
 # likeliest reading: sweeps to track change, a flat shuffle for unbiased map estimation; to ask the collaborator).
 # The estimand, contrasts, scores and GP rows are unchanged.
 experiment: drift_forecast
+dataset: spinal           # spinal (recorded sessions) | synthetic (drift_forecast_synthetic.yaml)
 implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
 muscles: null            # null = every EMG channel of the implant; a list of muscle names splits a run
 response: evoked

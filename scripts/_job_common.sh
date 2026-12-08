@@ -5,6 +5,7 @@
 #   job_activate                       # env $CONDA_ENV (default pfns4neurostim): conda on Mila, venv on Narval
 #   job_stage_data "${CONFIG}"         # copies the dataset to $SLURM_TMPDIR, sets STAGED_ROOT
 #   job_dispatch bo_benchmark "${CONFIG}" "${OVERRIDES[@]}"    # LANES=N (default 1) processes
+#   job_run_pool drift_forecast "${CONFIG}" "${OVERRIDES[@]}"  # LANES=N work-pool lanes (--cells-only --claim-ttl)
 #
 # Signals: sbatch sends USR1 300 s before the time limit (--signal=B:USR1@300) -> stop and REQUEUE (resumes from the cell cache).
 # TERM is what `scancel` and preemption send -> stop and EXIT, never requeue (an earlier version trapped TERM to requeue, so
@@ -73,6 +74,31 @@ job_run_lanes() {
     LANE_PIDS+=($!)
   done
   echo "[job] started ${lanes} lanes: logs/lane*_${SLURM_JOB_ID:-local}.out"
+  trap 'echo "[job] time-limit warning (USR1): stopping lanes and requeueing"; kill -TERM "${LANE_PIDS[@]}" 2>/dev/null || true; wait || true; scontrol requeue "${SLURM_JOB_ID}"; exit 0' USR1
+  trap 'echo "[job] TERM (scancel or preemption): stopping lanes, NOT requeueing"; kill -TERM "${LANE_PIDS[@]}" 2>/dev/null || true; wait || true; exit 143' TERM
+  local failed=0 pid
+  for pid in "${LANE_PIDS[@]}"; do
+    wait "${pid}" || failed=1
+  done
+  return "${failed}"
+}
+
+# Work-pool lanes (drift_forecast, 2026-12-07): every lane runs the FULL config with `--cells-only --claim-ttl
+# ${CLAIM_TTL}` and claims each cell before computing it (evaluation/cache.py), so there is no `--shard` and several
+# jobs (or a local run) can share one grid. CLAIM_TTL (seconds) must exceed the slowest cell, or two lanes compute the
+# same cell (2026-10-23). No `--compute-only`: the lanes write no tables; assemble once afterwards without the flags.
+job_run_pool() {
+  local experiment="${1:?experiment}" config="${2:?config}"
+  shift 2
+  local lanes="${LANES:-1}" ttl="${CLAIM_TTL:?CLAIM_TTL (seconds) must be set}"
+  export CLUSTER_DIAG="${CLUSTER_DIAG:-1}"
+  export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+  local i
+  for ((i = 0; i < lanes; i++)); do
+    python -m pfns4neurostim "${experiment}" --config "${config}" --cells-only --claim-ttl "${ttl}" --set "$@" > "logs/lane${i}_${SLURM_JOB_ID:-local}.out" 2>&1 &
+    LANE_PIDS+=($!)
+  done
+  echo "[job] started ${lanes} work-pool lanes (claim TTL ${ttl} s): logs/lane*_${SLURM_JOB_ID:-local}.out"
   trap 'echo "[job] time-limit warning (USR1): stopping lanes and requeueing"; kill -TERM "${LANE_PIDS[@]}" 2>/dev/null || true; wait || true; scontrol requeue "${SLURM_JOB_ID}"; exit 0' USR1
   trap 'echo "[job] TERM (scancel or preemption): stopping lanes, NOT requeueing"; kill -TERM "${LANE_PIDS[@]}" 2>/dev/null || true; wait || true; exit 143' TERM
   local failed=0 pid

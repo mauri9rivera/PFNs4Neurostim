@@ -1,0 +1,152 @@
+# Synthetic drift benchmark: forecasting on G5 maps with exact truth (Hyp E, task-plan Step 16; intent
+# docs/intent/synthetic-drift-benchmark.md, one-pager docs/ideas/synthetic-drift-benchmark.md). PRE-REGISTERED HEADER, dated
+# 2026-12-07: this comment is committed before the first reading of any synthetic result, and fixes WHICH quantities are
+# computed and the declared defaults, nothing else.
+#
+# Nature. Descriptive only (log 2026-11-25, "pure diagnosis"): no margin, no tie rule, no verdict. The synthetic arm answers
+# the supervisor's objection that the in-vivo ground truth is ill-defined: here the truth E[y | electrode, j] is exact.
+#
+# Task, models, contrasts, scores, origins, window and bootstrap: identical to drift_forecast_spinal.yaml (same seven rows,
+# same params; the forecast task is next-window forecasting at the stimulation index, window = 64, origins every window from
+# the second, CRPS / causal-bin log score / PIT against the DELIVERED noisy response). Dataset: `synthetic`; one implant per
+# scenario x delivery protocol (`synth_<scenario>_<protocol>`), one channel per prior draw (`draw<d>`); the block `synthetic:`
+# below is passed verbatim to data/synthetic_drift.py::build_sessions and its digest is part of every cell identity (a changed
+# generator, noise or scenario parameter can never reuse a stale cell; there is no global cache-version bump).
+#
+# Additional quantities (synthetic only; no others are computed).
+#   - Truth comparisons: the predicted mean against E[y | electrode, j] at every forecast target (obs: mu, mean_err), and the
+#     pick regret at T + 1 under THREE ground truths (origins: regret_true, regret_rel = the in-vivo symmetric window of
+#     +-gt_window_stimulations = 128, regret_future = the future-only window T + 1 .. T + gt_future_window_stimulations; each
+#     with a has_gt flag). The pick is the argmax of the predicted mean over the grid at t = T + 1, as in vivo.
+#   - Exact expected scores (obs: exp_crps, exp_log_score): the CRPS and causal-bin log score of each predictive averaged over
+#     the true observation distribution at the target (deterministic quadrature on scores.expected_quantiles = 64 quantiles
+#     of the noise model), so no delivered-noise realisation enters them. Proper scores are never taken against the noiseless
+#     truth (not proper: it rewards narrow predictives).
+#   - At replot: the audit tables audit_regret (mean regret per implant x model x ground truth with a bootstrap over draws,
+#     also restricted to the origins where all three ground truths are defined, with each ground truth's defined share),
+#     audit_rank_agreement (Kendall tau of the model ranking under symmetric / future-only against true), audit_contrasts (the
+#     headline contrasts tabpfn_v2_5_t vs gp_drift and vs gp_forget on the regret under each ground truth, |mean_err| and
+#     exp_crps, the last two per truth range) and audit_error_by_steps; and the figures truth_maps, regret_by_ground_truth and
+#     mean_error_by_steps_ahead.
+#
+# Declared defaults (dated 2026-12-07, not tuned): n_draws = 20 independent prior draws per scenario (bootstrap unit); future
+# window gt_future_window_stimulations = 128 (the size of the future half of the symmetric window); session length 960
+# stimulations (one rat1 / rat2 session) under both delivery protocols (rat3-style sweeps, rat1 / rat2-style shuffles).
+#
+# Disclosures. (1) The G5 family was chosen after the in-vivo forecast results were read, and the scenario parameters are
+# informed by the in-vivo drift diagnostics. (2) G5 is M1-like by design and not matched to the spinal maps; the synthetic is a
+# controlled testbed, and its link to the in-vivo result is drawn per drift type, never per map statistic. (3) There is NO
+# neutrality baseline: A1 (calibration against the NHP maps), A2 (drift resemblance) and A6 (static TabPFN-2.5 vs static
+# GP-MLL on no-drift maps) are deferred (user, 2026-12-07), so a contrast cannot be separated from a base-map preference of
+# one model family; the `null` scenario is the only no-drift reference. (4) The synthetic cannot repair the post-hoc
+# implant selection of the in-vivo set. (5) The noise comes from the A3 fit (drift_synthetic_noise_a3.yaml, amendment 2:
+# sigma matched to the in-vivo median SNR of 12.0 dB, so the trial-noise CV is ~3x the in-vivo one); the in-vivo
+# noise gate passed or failed as recorded in output/drift_synthetic/a3_noise.
+experiment: drift_forecast
+dataset: synthetic
+# First run: the shuffle protocol only (user, 2026-12-07); the sweeps protocol is deferred to a later item. Selected here,
+# NOT by editing synthetic.protocols: the synthetic block (protocols included) is hashed into data_cohort, so leaving it
+# unchanged keeps these cells valid when the five synth_*_sweeps implants are added back to this list.
+implants: [synth_null_shuffle, synth_gain_shuffle, synth_migration_shuffle, synth_swap_fast_shuffle,
+           synth_swap_slow_shuffle]
+muscles: null            # null = every draw of the implant; a list of draw names splits a run
+response: evoked         # unused by the generator; kept in the cell identity like every drift_forecast run
+data_root: ./data        # unused by the generator
+output_root: output/drift
+cells_root: output/cells
+tag: baseline
+seed: 42
+device: cuda             # default device; model_devices overrides it per model (recorded in each cell's identity)
+model_devices: {persistence: cpu}
+accept_devices: [cuda, cpu]
+window: 64               # stimulations per window: the origin step and the forecast horizon
+origins:                 # in windows: origin k fits on windows <= k and forecasts window k + 1
+  first: 1
+  stride: 1
+gt_window_stimulations: 128           # symmetric ground truth: each electrode's mean over hits within +-128 of T + 1 (in vivo)
+gt_future_window_stimulations: 128    # future-only ground truth: each electrode's mean over hits in T + 1 .. T + 128
+context_sampling: null
+run_models: null
+models:
+  tabpfn_v2_5_t: {n_estimators: 8}
+  tabpfn_v2_5: {n_estimators: 8}
+  tabpfn_recency: {n_estimators: 8, window: 320}
+  gp_static: {adam_steps: 100, lr: 0.08, max_context: 1500}
+  gp_drift: {adam_steps: 100, lr: 0.08, max_context: 1500}
+  gp_forget: {adam_steps: 100, lr: 0.08, max_context: 1500}
+  persistence: {n_hits: 3, window: 320, shrinkage: 1.0, residual_horizon: 64}
+contrasts:
+  - {a: tabpfn_v2_5_t, b: gp_static, role: named}
+  - {a: tabpfn_v2_5_t, b: tabpfn_v2_5, role: beside}
+  - {a: gp_drift, b: gp_static, role: extra}
+  - {a: gp_forget, b: gp_static, role: extra}
+scores:
+  crps_levels: 1000
+  log_score_bins: 10
+  log_score_floor: 1.0e-12
+  pit_bins: 10
+  pit_coverage: 0.8
+  expected_quantiles: 64  # quantiles of the true observation distribution of the expected-score quadrature
+bootstrap:
+  n_boot: 10000
+  ci_level: 0.95
+synthetic:
+  n_draws: 20
+  session_length: 960        # one rat1 / rat2 session (15 hits per electrode); every in-vivo session is <= this long except rat3
+  n_electrodes_side: 8       # the spinal 8 x 8 array
+  protocols: [sweeps, shuffle]
+  generator:                 # prototype hyperparameters (peak_generators_prototype.py, G2 / G5), declared defaults
+    parents_range: [1, 2]
+    parent_region: [0.2, 0.8]          # extent fractions
+    peaks_poisson_mean: 8
+    peaks_min: 4
+    peak_scatter: 1.6                  # electrodes
+    peak_sd_range: [0.4, 1.0]          # electrodes
+    rotation_range: [0.0, 3.141592653589793]
+    amplitude_log_mean: 0.0
+    amplitude_log_sigma: 0.8
+    background_width: 2.5              # electrodes
+    background_fraction: 0.15
+    territories: true                  # false = G2 (no borders)
+    territory_count_range: [6, 10]
+    territory_region: [0.0, 1.0]       # extent fractions
+    gain_log_mean: 0.0
+    gain_log_sigma: 0.6
+    silent_probability: 0.3
+    silent_factor: 0.1
+    top_level_electrodes: 10           # the j = 0 map is scaled so its 10 strongest electrodes average 1
+  noise:                     # the A3 fit of 2026-12-07 (use_fitted_noise: true), copied here, 4 significant digits
+    sigma: 0.1949              # sigma_fit median_snr (amendment 2): synthetic null median SNR 12.02 dB = in-vivo median 12.03 dB
+    floor_sigma: 0.3266        # median floor_sigma
+    floor: 0.02806             # solved from the median floor_frac and the null maps' floor-electrode level (top electrodes = 1)
+    ppf_nodes: 32              # Gauss-Hermite nodes of the quantile function (matches Monte Carlo to < 0.5 %)
+    ppf_iterations: 40         # bisection halvings
+  scenarios:
+    "null": {type: "null"}    # quoted: a bare null is YAML None
+    gain:                    # uneven gain: top territories (by peak mass) +1 log2 (rat2 C6), the rest flat
+      type: gain
+      n_top: 2
+      delta_top_log2: 1.0
+      delta_floor_log2: 0.0
+      jitter_log2: 0.2
+      time_course: linear
+      t_mid: 480             # sigmoid only (stimulations)
+      width: 240             # sigmoid only: 10-90 % rise span (stimulations)
+    migration:
+      type: migration
+      t_jump: 480            # stimulations
+      target_correlation: 0.8          # Pearson correlation of the post-jump map with the j = 0 map over the electrodes
+      correlation_tolerance: 0.02      # the correlation jumps when an electrode changes territory: accept within this of the target
+      direction_tries: 16              # directions drawn in turn until one lands within the tolerance; none -> the draw is dropped
+      bisect_iterations: 40
+      walk_step: 0.1         # electrodes per move
+      walk_every: 64         # stimulations between moves
+      margin: 0.5            # electrodes; parent centres stay this far inside the array
+    swap_fast:
+      type: swap
+      t_cross: 480
+      width: 64              # about one window
+    swap_slow:
+      type: swap
+      t_cross: 480
+      width: 480

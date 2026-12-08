@@ -800,6 +800,9 @@ AXIS_LABELS: dict[str, str] = {
     "forecast_number": "Forecast number\n(while >= {pct:.0f} % of channels reach it)",
     "kept_per_window": "Stimulations kept per 64-stimulation window\n(mean over channels; 64 = every stimulation)",
     "cum_regret_rel": "Cumulative relative regret",
+    # Synthetic drift benchmark (Hyp E, task-plan Step 16).
+    "truth_response": "Expected response (a.u.)",
+    "abs_err_per_range": "|Mean - truth| / truth range",
     "r2": r"$R^2$ of surrogate",
     # Heavy-tailed metrics are summarized by the median with an interquartile band over channels
     # (a single badly fitted channel would otherwise dominate the mean); the aggregation is in the label.
@@ -1641,6 +1644,37 @@ DRIFT_ILLUSTRATION_WIDTH: str = "full"
 DRIFT_ILLUSTRATION_FOOTER_HEIGHT: float = 1.3
 #: Footer height (in) of an illustration without caption (the stimulation-index view, user 2026-12-02): legend only.
 DRIFT_ILLUSTRATION_LEGEND_FOOTER_HEIGHT: float = 0.6
+# --- Synthetic drift benchmark (Hyp E, task-plan Step 16; ``visualization/drift_synthetic.py``) -----------------------
+#: Display names of the scenarios (the implant id is ``synth_<scenario>_<protocol>``) and of the delivery protocols;
+#: an unknown one falls back to its id with spaces.
+DRIFT_SYNTHETIC_SCENARIO_LABELS: dict[str, str] = {
+    "null": "No drift", "gain": "Uneven gain", "migration": "Migration",
+    "swap_fast": "Peak swap (fast)", "swap_slow": "Peak swap (slow)",
+}
+DRIFT_SYNTHETIC_PROTOCOL_LABELS: dict[str, str] = {"sweeps": "Sweeps", "shuffle": "Shuffled blocks"}
+DRIFT_SYNTHETIC_PANEL_TITLE: str = "{scenario}, {protocol}"
+#: The three ground truths of the pick-regret audit: legend text and marker. No window width here (a config value).
+DRIFT_SYNTHETIC_GT_LABELS: dict[str, str] = {
+    "symmetric": "Symmetric window (in-vivo rule)", "future": "Future-only window", "true": "True expected response",
+}
+DRIFT_SYNTHETIC_GT_MARKERS: dict[str, str] = {"symmetric": "o", "future": "s", "true": "^"}
+#: Truth maps: fractions of the session shown (first stimulation, middle, last), the title of each column, the width
+#: token and the panel aspect of the map grid, and the width of the colorbar column (fraction of the axes).
+DRIFT_SYNTHETIC_TRUTH_FRACTIONS: tuple[float, ...] = (0.0, 0.5, 1.0)
+DRIFT_SYNTHETIC_TRUTH_TITLE: str = "j = {j}"
+DRIFT_SYNTHETIC_TRUTH_WIDTH: str = "double"
+DRIFT_SYNTHETIC_PANEL_ASPECT: float = 0.9
+DRIFT_SYNTHETIC_COLORBAR_FRACTION: float = 0.05
+#: Regret and error grids (rows = protocol, columns = scenario): width token, panel aspect, vertical spacing of the three
+#: ground-truth markers of one model (fraction of a model row) and the title of the regret figure.
+DRIFT_SYNTHETIC_GRID_WIDTH: str = "full"
+DRIFT_SYNTHETIC_GRID_ASPECT: float = 0.75
+DRIFT_SYNTHETIC_MARKER_SPREAD: float = 0.22
+DRIFT_SYNTHETIC_TITLES: dict[str, str] = {
+    "truth": "Truth maps of one synthetic draw per scenario",
+    "regret": "Pick regret of each model under three ground truths (mean over draws, {ci:.0%} bootstrap interval)",
+    "error": "Error of the forecast mean against the truth (mean over draws, +-{k:g} SE)",
+}
 #: Fraction of a model row spanned by a model's mean bar in the score strip, and the alpha of its channel dots.
 DRIFT_STRIP_BAR_HALF_HEIGHT: float = 0.38
 DRIFT_STRIP_DOT_ALPHA: float = 0.8
