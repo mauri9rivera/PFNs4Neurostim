@@ -38,7 +38,7 @@ import pandas as pd
 from scipy.stats import spearmanr
 
 __all__ = ["per_sweep_table", "map_similarity_table", "similarity_by_lag", "electrode_ranks", "per_trial_table",
-           "time_track_table", "variogram_table"]
+           "time_track_table", "variogram_table", "drift_magnitude_table"]
 
 _KEYS: tuple[str, ...] = ("implant", "muscle")
 
@@ -339,4 +339,78 @@ def variogram_table(trials: pd.DataFrame, edges: Sequence[float]) -> pd.DataFram
             rows.append({"implant": implant, "muscle": muscle, "lag_lo": float(e[i]), "lag_hi": float(e[i + 1]),
                          "lag_mean": lag_sum[i] / n_pairs[i], "gamma": g_sum[i] / n_el[i],
                          "n_electrodes": int(n_el[i]), "n_pairs": int(n_pairs[i]), "n_excluded": excluded})
+    return pd.DataFrame(rows)
+
+
+def drift_magnitude_table(
+    trials: pd.DataFrame,
+    block_stimulations: int,
+    horizon_stimulations: int,
+    min_common: int,
+    value_col: str = "y",
+) -> pd.DataFrame:
+    """How much each channel's map changes over a fixed horizon: the A2 drift-magnitude measures (2026-12-08).
+
+    The first ``horizon_stimulations`` of a session (or the whole session if shorter) are cut into consecutive blocks
+    of ``block_stimulations``; incomplete trailing blocks are dropped. A block's map is each electrode's mean
+    ``value_col`` over its hits in the block (NaN where not hit). Per channel, between the first and the last block:
+    the Spearman map correlation (as :func:`map_similarity_table`), and where the best electrode (the map's argmax)
+    sits; over all blocks: how often the best electrode changes between consecutive blocks and how far from its first
+    position it ever gets. Distances are Euclidean on the grid positions ``(p0, p1)``, in electrode spacings.
+
+    The same function measures recorded sessions (``value_col='y'``) and synthetic ones, on the delivered responses
+    (``'y'``, comparable with the recordings: noise included) and on the exact truth of each hit (``'mu'``: the same
+    binning without noise), so the noise's share of the apparent drift is visible. Descriptive: no criterion.
+
+    Args:
+        trials: Ordered trial table with ``implant``, ``muscle``, ``j``, ``electrode``, ``p0``, ``p1`` and ``value_col``.
+        block_stimulations: Stimulations per block (> 0).
+        horizon_stimulations: Stimulations measured from the session's start (>= ``2 * block_stimulations``).
+        min_common: Fewest electrodes hit in both the first and the last block for a correlation.
+        value_col: Response column.
+
+    Returns:
+        One row per (implant, muscle): ``value``, ``n_blocks``, ``span_stimulations`` (first to last block centre),
+        ``rho_first_last``, ``n_common``, ``rho_defined``, ``best_first``, ``best_last``, ``best_displacement``,
+        ``best_max_excursion``, ``n_best_changes``.
+
+    Raises:
+        ValueError: On a non-positive block, a horizon shorter than two blocks, or a missing column.
+    """
+    if block_stimulations <= 0 or horizon_stimulations < 2 * block_stimulations:
+        raise ValueError(f"need block_stimulations > 0 and horizon_stimulations >= 2 blocks, got {block_stimulations}, "
+                         f"{horizon_stimulations}")
+    missing = sorted({*_KEYS, "j", "electrode", "p0", "p1", value_col} - set(trials.columns))
+    if missing:
+        raise ValueError(f"trials lack columns {missing}")
+    rows: list[dict[str, object]] = []
+    for (implant, muscle), d in trials.groupby(list(_KEYS), sort=True):
+        n_stim = min(int(d["j"].max()) + 1, int(horizon_stimulations))
+        n_blocks = n_stim // int(block_stimulations)
+        if n_blocks < 2:
+            continue                                          # session shorter than two blocks: nothing to compare
+        d = d[d["j"] < n_blocks * block_stimulations].assign(block=lambda t: t["j"] // block_stimulations)
+        pos = d.groupby("electrode")[["p0", "p1"]].first()                                   # [N, 2]
+        M = d.pivot_table(index="block", columns="electrode", values=value_col, aggfunc="mean")   # [B, N]
+        M = M.reindex(index=range(n_blocks))
+        vals, electrodes = M.to_numpy(dtype=float), M.columns.to_numpy()
+        xy = pos.reindex(electrodes).to_numpy(dtype=float)                                   # [N, 2]
+        best = np.array([int(np.nanargmax(v)) if np.isfinite(v).any() else -1 for v in vals])   # [B] column index
+        ok = best >= 0
+        first, last = vals[0], vals[-1]
+        both = np.isfinite(first) & np.isfinite(last)
+        n_common = int(both.sum())
+        rho_ok = n_common >= min_common
+        rho = float(spearmanr(first[both], last[both])[0]) if rho_ok else np.nan
+        b_ok = best[ok]
+        dist_from_first = np.linalg.norm(xy[b_ok] - xy[b_ok[0]], axis=1) if b_ok.size else np.array([np.nan])
+        rows.append({
+            "implant": implant, "muscle": muscle, "value": value_col, "n_blocks": n_blocks,
+            "span_stimulations": (n_blocks - 1) * int(block_stimulations),
+            "rho_first_last": rho, "n_common": n_common, "rho_defined": rho_ok,
+            "best_first": int(electrodes[b_ok[0]]) if b_ok.size else -1,
+            "best_last": int(electrodes[b_ok[-1]]) if b_ok.size else -1,
+            "best_displacement": float(dist_from_first[-1]), "best_max_excursion": float(dist_from_first.max()),
+            "n_best_changes": int((np.diff(b_ok) != 0).sum()),
+        })
     return pd.DataFrame(rows)

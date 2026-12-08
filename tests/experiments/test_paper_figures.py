@@ -70,7 +70,7 @@ def test_load_paper_config_accepts_exactly_the_kinds_keys(tmp_path: Path, kind: 
 
 
 def test_load_paper_config_returns_values_unchanged(tmp_path: Path) -> None:
-    raw = _valid("drift_context_sensitivity") | {"run": "output/drift/spinal/x", "formats": ["svg"], "data_root": None}
+    raw = _valid("drift_context_sensitivity") | {"run": "output/neural-drift/spinal-drift/x", "formats": ["svg"], "data_root": None}
     cfg = pf.load_paper_config(_write(tmp_path / "c.yaml", raw))
     assert cfg == raw
 

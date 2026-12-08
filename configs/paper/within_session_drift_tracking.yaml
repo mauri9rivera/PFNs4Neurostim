@@ -7,8 +7,8 @@
 # beside (b) the mean rank of the score models over the 32 channels (drift_forecast baseline run; recency and
 # persistence left out); row 2 = (c) the example forecast, C6 Right Wrist Flexor (kept by the user), mean of its
 # strongest electrodes on the 0-1 display scale.
-diagnostics_run: output/drift_diagnostics/spinal/baseline
-forecast_run: output/drift/spinal/baseline
+diagnostics_run: output/neural-drift/drift-diagnostics/spinal/baseline
+forecast_run: output/neural-drift/spinal-drift/baseline
 sweep_mean_implants: [rat3_C6_300uA]
 example: {implant: rat3_C6_300uA, muscle: Right Wrist Flexor}
 example_models: [tabpfn_v2_5_t, gp_static, gp_drift]

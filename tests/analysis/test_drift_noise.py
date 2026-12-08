@@ -186,7 +186,7 @@ def _fake_invivo(seed: int = 3) -> dict[str, _FakeSession]:
 
 def test_shipped_config_loads_and_strict_keys_are_enforced(tmp_path: Path) -> None:
     cfg = dn.load_drift_noise_config(str(CONFIG))
-    assert cfg.run_dir.replace("\\", "/").endswith("output/drift_synthetic/a3_noise")
+    assert cfg.run_dir.replace("\\", "/").endswith("output/neural-drift/drift-synthetic/a3_noise")
     raw = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
     bad_variants = [
         {**raw, "extra": 1},

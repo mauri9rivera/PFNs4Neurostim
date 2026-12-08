@@ -295,6 +295,16 @@ class TestSummaries:
         assert ylabels == [style.model_label(m) for m in MODELS]
         save(fig, tmp_path, "scores")
 
+    def test_score_strip_draws_one_row_per_group(self) -> None:
+        t = make_tables()
+        fig = viz.plot_forecast_scores(t["channel_scores"], nominal_coverage=0.8,
+                                       groups=[("Drift", ["imp_b"]), ("No drift", ["imp_a"])])
+        assert len(fig.axes) == 2 * len(style.DRIFT_SCORE_PANELS)
+        n = len(style.DRIFT_SCORE_PANELS)
+        assert [fig.axes[0].get_title(loc="left"), fig.axes[n].get_title(loc="left")] == ["Drift", "No drift"]
+        with pytest.raises(ValueError, match="name no implant"):
+            viz.plot_forecast_scores(t["channel_scores"], nominal_coverage=0.8, groups=[("x", ["nope"])])
+
     def test_response_ranges_match_the_display_scale(self) -> None:
         trials = pd.DataFrame(dict(implant="i", muscle="m", window=[0, 0, 0, 1, 1], electrode=[0, 0, 1, 0, 1],
                                    y=[1.0, 3.0, 5.0, 4.0, 10.0]))
@@ -506,3 +516,64 @@ def test_cumulative_regret_on_the_stimulation_index_is_the_window_figure_relabel
         np.testing.assert_allclose(lb.get_ydata(), la.get_ydata())
     assert b.axes[-1].get_title() == style.DRIFT_POOLED_TITLE_STIMULATION.format(n=o[["implant", "muscle"]]
                                                                               .drop_duplicates().shape[0])
+
+
+# ------------------------------------------------------------------------------------------- synthetic truth (2026-12-08)
+def _with_truth(cf: viz.ChannelForecast) -> viz.ChannelForecast:
+    """The channel with an exact truth (the window ground truth repeated per stimulation) and a true regret."""
+    truth = np.repeat(cf.gt, cf.window, axis=0)                                  # [S * window, E]
+    return replace(cf, truth=truth, regret_true={m: v + 0.01 for m, v in cf.regret.items()})
+
+
+def test_truth_by_window_averages_each_window_and_is_none_without_truth() -> None:
+    cf = make_cf()
+    assert viz.truth_by_window(cf) is None
+    np.testing.assert_allclose(viz.truth_by_window(_with_truth(cf)), cf.gt)
+
+
+def test_a_truth_of_the_wrong_shape_or_a_missing_model_is_refused() -> None:
+    cf = make_cf()
+    with pytest.raises(ValueError, match="truth has shape"):
+        replace(cf, truth=np.ones((2, N_E)))
+    with pytest.raises(ValueError, match="regret_true models"):
+        replace(_with_truth(cf), regret_true={MODELS[0]: np.zeros(ORIGINS.size)})
+
+
+@pytest.mark.parametrize("x_axis", list(style.DRIFT_ILLUSTRATION_X_AXES))
+def test_a_synthetic_illustration_draws_one_more_map_per_row(x_axis: str) -> None:
+    cf = make_cf()
+    n_plain = len(viz.plot_channel_illustration(cf, x_axis=x_axis).axes)
+    fig = viz.plot_channel_illustration(_with_truth(cf), x_axis=x_axis)
+    assert len(fig.axes) == n_plain + 2                                          # two map rows, one truth map each
+    titles = [ax.get_title() for ax in fig.axes]
+    assert sum(t.startswith("true expected response") for t in titles) == 2
+    assert any("(true " in t for t in titles)
+
+
+def test_cumulative_true_regret_sums_its_own_column_and_pools_a_named_group() -> None:
+    """Synthetic view (2026-12-08): the true regret's running sum, the pooled panel restricted to the drift implants."""
+    o = make_tables()["origins"]
+    o = o.assign(regret_true=o["regret_rel"].fillna(0.0) * 2.0)
+    fig = viz.plot_cumulative_regret(o, window=64, regret_col="regret_true", pooled=("Drift", ["imp_b"]))
+    assert fig.get_suptitle() == style.DRIFT_FORECAST_VIEW_TITLES["regret_true"]
+    pooled = fig.axes[2]
+    assert pooled.get_title().startswith("Drift: 3 channels")
+    assert fig.axes[0].get_ylabel() == style.axis_label("cum_regret_true")
+    with pytest.raises(ValueError, match="no column"):
+        viz.plot_cumulative_regret(o.drop(columns="regret_true"), window=64, regret_col="regret_true")
+    with pytest.raises(ValueError, match="pooled implants"):
+        viz.plot_cumulative_regret(o, window=64, regret_col="regret_true", pooled=("x", ["nope"]))
+
+
+def test_cumulative_regret_groups_draw_only_the_pooled_panels() -> None:
+    """Synthetic true-regret view (2026-12-08): one pooled panel per group, no per-implant panel, legend kept."""
+    o = make_tables()["origins"]
+    o = o.assign(regret_true=o["regret_rel"].fillna(0.0))
+    implants = list(dict.fromkeys(o["implant"]))
+    fig = viz.plot_cumulative_regret(o, window=64, regret_col="regret_true",
+                                     groups=[("Drift", implants[1:]), ("Static", implants[:1])])
+    titles = [ax.get_title() for ax in fig.axes]
+    assert len(titles) == 2 and titles[0].startswith("Drift:") and titles[1].startswith("Static:")
+    assert fig.legends and fig.legends[0].get_texts()
+    with pytest.raises(ValueError, match="pooled implants"):
+        viz.plot_cumulative_regret(o, window=64, regret_col="regret_true", groups=[("x", ["nope"])])

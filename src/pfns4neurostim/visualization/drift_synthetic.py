@@ -5,7 +5,9 @@
 * :func:`plot_regret_by_ground_truth` -- each model's pick regret under the three ground truths, per scenario and delivery
   protocol (``analysis/drift_synthetic_audit.regret_table``);
 * :func:`plot_mean_error_by_steps_ahead` -- the error of each model's forecast mean against the truth over the number of
-  stimulations ahead (``analysis/drift_synthetic_audit.error_by_steps_table``).
+  stimulations ahead (``analysis/drift_synthetic_audit.error_by_steps_table``);
+* :func:`plot_drift_magnitude` -- A2: how much the maps change, recorded implants against synthetic scenarios
+  (``analysis/drift_diagnostics.drift_magnitude_table``).
 
 Every function takes plain tables / sessions and returns a figure; everything visual comes from :mod:`.style`. Descriptive
 only: no verdict.
@@ -20,9 +22,10 @@ import pandas as pd
 
 from ..analysis.drift_synthetic_audit import GROUND_TRUTHS, split_implant
 from . import style
+from .drift import implant_label
 from .drift_forecast import _grid_image, _ordered_models
 
-__all__ = ["plot_truth_maps", "plot_regret_by_ground_truth", "plot_mean_error_by_steps_ahead"]
+__all__ = ["plot_truth_maps", "plot_regret_by_ground_truth", "plot_mean_error_by_steps_ahead", "plot_drift_magnitude"]
 
 
 def _scenario_label(scenario: str) -> str:
@@ -173,4 +176,71 @@ def plot_mean_error_by_steps_ahead(
     fig.legend(handles, labels, loc="outside lower center", ncol=min(len(labels), style.DRIFT_LEGEND_MAX_COLUMNS),
                frameon=False, fontsize=style.FONT_SIZES["legend"])
     fig.suptitle(style.DRIFT_SYNTHETIC_TITLES["error"].format(k=k))
+    return fig
+
+
+def plot_drift_magnitude(
+    invivo: pd.DataFrame,
+    synthetic: pd.DataFrame,
+    *,
+    block_stimulations: int,
+    horizon_stimulations: int,
+) -> mpl.figure.Figure:
+    """A2: the drift-magnitude measures of the recorded implants next to those of the synthetic scenarios.
+
+    One panel per measure (:data:`style.DRIFT_MAGNITUDE_PANELS`); one row per recorded implant (its block span in the
+    label: shorter sessions span fewer stimulations) and, per synthetic scenario, one row on the delivered responses
+    (comparable with the recordings) and one on the truth (the same blocks without noise). Dots are channels, the bar
+    their median. Descriptive only.
+
+    Args:
+        invivo: ``drift_magnitude`` table of the recorded run (``value == 'y'``).
+        synthetic: ``drift_magnitude`` table of the synthetic run (``value`` in ``{'y', 'mu'}``).
+        block_stimulations: Block size of both tables (title).
+        horizon_stimulations: Horizon of both tables (title).
+
+    Returns:
+        The figure.
+    """
+    rows: list[tuple[str, pd.DataFrame, str, str]] = []                  # (label, channels, colour key, value)
+    for implant, d in invivo.groupby("implant", sort=False):
+        rows.append((style.DRIFT_MAGNITUDE_INVIVO_ROW.format(implant=implant_label(implant),
+                                                              span=int(d["span_stimulations"].median())),
+                     d, implant, "y"))
+    for implant in dict.fromkeys(synthetic["implant"]):
+        scenario, protocol = split_implant(implant)
+        for value in ("y", "mu"):
+            d = synthetic[(synthetic["implant"] == implant) & (synthetic["value"] == value)]
+            if not d.empty:
+                rows.append((style.DRIFT_MAGNITUDE_SYNTHETIC_ROW[value].format(scenario=_scenario_label(scenario)),
+                             d, implant, value))
+    colors = style.implant_colors(list(dict.fromkeys(r[2] for r in rows)))
+    panels = style.DRIFT_MAGNITUDE_PANELS
+    width = style.FIG_WIDTHS["wide"]
+    aspect = len(rows) * style.DRIFT_MAGNITUDE_ROW_HEIGHT / (width / len(panels))
+    fig, axes = style.figure("wide", nrows=1, ncols=len(panels), panel_aspect=aspect, sharey=True,
+                             layout=style.LAYOUT_ENGINE, squeeze=False)
+    rng = np.random.default_rng(0)                                         # display jitter only
+    for ax, (col, label) in zip(axes[0], panels):
+        for i, (_, d, key, value) in enumerate(rows):
+            v = d[col].to_numpy(dtype=float)
+            v = v[np.isfinite(v)]
+            y = i + rng.uniform(-style.DRIFT_MAGNITUDE_DOT_JITTER, style.DRIFT_MAGNITUDE_DOT_JITTER, v.size)
+            ax.scatter(v, y, s=(style.MARKER_SIZE * 1.1) ** 2, color=colors[key], alpha=style.DRIFT_MAGNITUDE_DOT_ALPHA,
+                       marker=style.DRIFT_MAGNITUDE_MARKERS[value], lw=0)
+            if v.size:
+                med = float(np.median(v))
+                ax.plot([med, med], [i - 0.35, i + 0.35], color=style.OUTLINE_COLOR, lw=style.LINE_WIDTH * 2)
+        for edge in range(len(rows) - 1):
+            ax.axhline(edge + 0.5, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, alpha=0.4)
+        ax.set_xlabel(label)
+    axes[0, 0].set_yticks(range(len(rows)), [r[0] for r in rows])
+    axes[0, 0].set_ylim(len(rows) - 0.5, -0.5)
+    handles = [mpl.lines.Line2D([], [], ls="", marker=style.DRIFT_MAGNITUDE_MARKERS[v], color=style.NEUTRAL_GREY,
+                                ms=style.MARKER_SIZE) for v in ("y", "mu")]
+    handles.append(mpl.lines.Line2D([], [], color=style.OUTLINE_COLOR, lw=style.LINE_WIDTH * 2))
+    labels = [style.DRIFT_MAGNITUDE_LEGEND[v] for v in ("y", "mu")] + ["median over channels"]
+    fig.legend(handles, labels, loc="outside lower center", ncol=len(labels), frameon=False,
+               fontsize=style.FONT_SIZES["legend"])
+    fig.suptitle(style.DRIFT_MAGNITUDE_TITLE.format(block=block_stimulations, horizon=horizon_stimulations))
     return fig

@@ -1,0 +1,23 @@
+# A2 drift magnitude of the synthetic drift sessions (Hyp E, task-plan Step 16; user, 2026-12-08): how much each
+# channel's map changes over a session, on the delivered responses (comparable with the recordings) and on the truth
+# (the same blocks without noise), against the recorded rat1 / rat2 / rat3 implants of drift_diagnostics_spinal.yaml.
+# Descriptive only: no criterion. The sessions are rebuilt from the synthetic forecast run's own config, so A2 measures
+# exactly the sessions that run scored. Block and horizon: as drift_diagnostics_spinal.yaml (keep the two equal).
+#
+#   python -m pfns4neurostim drift_diagnostics --config configs/experiment/drift_diagnostics_spinal.yaml
+#   python -m pfns4neurostim drift_diagnostics --config configs/experiment/drift_diagnostics_synthetic.yaml
+#   python -m pfns4neurostim drift_diagnostics --config configs/experiment/drift_diagnostics_synthetic.yaml --replot
+experiment: drift_diagnostics
+dataset: synthetic
+forecast_config: configs/experiment/drift_forecast_synthetic.yaml
+invivo_run: output/neural-drift/drift-diagnostics/spinal/baseline
+output_root: output/neural-drift/drift-diagnostics
+tag: baseline
+seed: 42
+analysis:
+  min_common: 8
+  magnitude:
+    block_stimulations: 192
+    horizon_stimulations: 960
+figures:
+  formats: [svg]

@@ -192,14 +192,18 @@ def test_gain_sigmoid_course_is_centred_and_has_the_declared_span() -> None:
     assert s[0] == pytest.approx(0.1, abs=1e-9) and s[2] == pytest.approx(0.9, abs=1e-9)    # 10-90 % span = width
 
 
-def test_migration_reaches_the_target_correlation_and_stays_still_before_the_jump(
+def test_migration_jumps_the_declared_distance_and_stays_still_before_the_jump(
     block: dict[str, Any], xy: np.ndarray
 ) -> None:
+    """2026-12-08: the jump is a distance in electrodes (log-normal; here degenerate at 2), not a target correlation."""
     draw = _draw(block, 0, xy)
-    mu = _signal("migration", block, draw, xy, walk_step=0.0, target_correlation=0.8, bisect_iterations=50,
-                 correlation_tolerance=1e-3, direction_tries=64)
+    controls = dict(walk_step=0.0, jump_log_mean=float(np.log(2.0)), jump_log_sd=0.0, min_effect_electrodes=0.0)
+    mu = _signal("migration", block, draw, xy, **controls)
+    spec = {**block["scenarios"]["migration"], **controls}
+    jump, _, _ = sd._migration_jump(draw, xy, spec, rng_for("scenario", "migration", 0, base_seed=SEED))
+    assert np.linalg.norm(jump) == pytest.approx(2.0)
     np.testing.assert_array_equal(mu[:T_MID], np.tile(mu[0], (T_MID, 1)))
-    assert np.corrcoef(mu[0], mu[T_MID])[0, 1] == pytest.approx(0.8, abs=1e-3)
+    np.testing.assert_allclose(mu[T_MID], sd.evaluate(draw, xy, shift=jump), atol=1e-12)
     np.testing.assert_allclose(mu[T_MID:], np.tile(mu[T_MID], (N_STIM - T_MID, 1)), atol=1e-12)   # no walk: stays at the jump
 
 
@@ -212,26 +216,46 @@ def test_migration_walk_is_reflected_inside_the_box() -> None:
     np.testing.assert_allclose(folded[2], [0.0, 0.0])
 
 
-def test_migration_unreachable_target_is_infeasible(block: dict[str, Any], xy: np.ndarray) -> None:
+def test_migration_without_room_or_below_the_minimum_effect_is_infeasible(block: dict[str, Any], xy: np.ndarray) -> None:
     draw = _draw(block, 0, xy)
-    with pytest.raises(sd.InfeasibleDraw):
-        _signal("migration", block, draw, xy, target_correlation=-0.99)
+    with pytest.raises(sd.InfeasibleDraw, match="room"):
+        _signal("migration", block, draw, xy, jump_log_mean=float(np.log(50.0)), jump_log_sd=0.0)
+    with pytest.raises(sd.InfeasibleDraw, match="min_effect"):
+        _signal("migration", block, draw, xy, min_effect_electrodes=100.0)
+
+
+def test_best_displacement_is_the_grid_distance_of_the_first_and_last_argmax(xy: np.ndarray) -> None:
+    signal = np.zeros((3, N_ELEC))
+    signal[0, 0], signal[-1, 9] = 1.0, 1.0                               # electrode 0 -> electrode 9
+    assert sd.best_displacement(signal, xy) == pytest.approx(float(np.linalg.norm(xy[0] - xy[9])))
+    assert sd.best_displacement(np.ones((3, N_ELEC)), xy) == 0.0
+
+
+def test_every_kept_migration_and_swap_draw_reaches_the_minimum_effect(
+    block: dict[str, Any], sessions: dict[str, sd.SyntheticDriftSession], xy: np.ndarray
+) -> None:
+    for name, spec in block["scenarios"].items():
+        if "min_effect_electrodes" not in spec:
+            continue
+        s = sessions[f"synth_{name}_shuffle"]
+        for truth in s.truth.values():
+            assert sd.best_displacement(truth, xy) >= float(spec["min_effect_electrodes"])
 
 
 def test_swap_masses_cross_exactly_at_t_cross(block: dict[str, Any], xy: np.ndarray) -> None:
     draw = _draw(block, 0, xy)
-    a, b, delta = sd._swap_pair(draw, xy)
+    a, b, delta = sd._swap_pairs(draw, xy)[0]                          # no minimum effect: the first pair is used
     assert delta >= 0.0
     terr = sd.territory_of(draw, xy)
     for name in ("swap_fast", "swap_slow"):
-        mu = _signal(name, block, draw, xy)
+        mu = _signal(name, block, draw, xy, min_effect_electrodes=0.0)
         mass = np.stack([np.bincount(terr, weights=row, minlength=draw.n_territories) for row in mu])   # [J, M]
         assert mass[0, a] > mass[0, b]                                      # A is the top territory at the start
         assert mass[T_MID, a] == pytest.approx(mass[T_MID, b], rel=1e-9)   # equal exactly at t_cross
         assert mass[-1, a] < mass[-1, b]                                    # swapped by the end
         assert mass[-1, a] == pytest.approx(mass[0, b], rel=0.1)            # the masses exchange (s(0), s(J) ~ 0, 1)
-    fast = _signal("swap_fast", block, draw, xy)
-    slow = _signal("swap_slow", block, draw, xy)
+    fast = _signal("swap_fast", block, draw, xy, min_effect_electrodes=0.0)
+    slow = _signal("swap_slow", block, draw, xy, min_effect_electrodes=0.0)
     assert np.abs(fast[T_MID - 32] - fast[0]).max() < np.abs(slow[T_MID - 32] - slow[0]).max() + 1.0
     assert np.abs(fast[T_MID + 40] - fast[-1]).max() < np.abs(slow[T_MID + 40] - slow[-1]).max()   # fast has finished
 
@@ -267,10 +291,11 @@ def test_responses_are_positive_and_unbiased_around_the_truth(sessions: dict[str
 def test_truth_equals_noise_mean_of_the_signal(block: dict[str, Any], sessions: dict[str, sd.SyntheticDriftSession],
                                                xy: np.ndarray) -> None:
     s = sessions["synth_migration_sweeps"]
-    draw = _draw(block, 0, xy)
-    signal = _signal("migration", block, draw, xy)
-    np.testing.assert_allclose(s.truth["draw00"], s.noise.mean(signal))
-    np.testing.assert_allclose(s.truth["draw00"] - s.noise.floor, signal, atol=1e-12)
+    muscle = s.emg_names[0]
+    d = int(muscle[len("draw"):])
+    signal = _signal("migration", block, _draw(block, d, xy), xy, index=d)
+    np.testing.assert_allclose(s.truth[muscle], s.noise.mean(signal))
+    np.testing.assert_allclose(s.truth[muscle] - s.noise.floor, signal, atol=1e-12)
 
 
 def test_sweeps_visit_each_electrode_once_per_block_and_shuffle_n_reps_times(
@@ -296,11 +321,13 @@ def test_shuffle_needs_a_whole_number_of_copies() -> None:
 def test_pairing_same_draw_is_the_same_map_and_order_everywhere(sessions: dict[str, sd.SyntheticDriftSession]) -> None:
     ref = sessions["synth_null_sweeps"]
     for name, s in sessions.items():
-        # same base map at j = 0 (a swap's logistic is not exactly 0 at j = 0: s(0) <= 1.2 %, so a few % at most)
-        np.testing.assert_allclose(s.truth["draw02"][0], ref.truth["draw02"][0], rtol=0.05 if "swap" in name else 1e-9)
-    for scenario in ("gain", "migration", "swap_fast", "swap_slow"):
-        a = sessions[f"synth_{scenario}_sweeps"].trials
-        np.testing.assert_array_equal(a["electrode"], ref.trials["electrode"])           # same order across scenarios
+        # a draw index kept by two scenarios is the same base map at j = 0 (a swap's logistic is not exactly 0 at j = 0:
+        # s(0) <= 1.2 %, so a few % at most) and the same delivery order
+        for muscle in set(s.emg_names) & set(ref.emg_names):
+            np.testing.assert_allclose(s.truth[muscle][0], ref.truth[muscle][0], rtol=0.05 if "swap" in name else 1e-9)
+            if name.endswith("_sweeps"):
+                np.testing.assert_array_equal(s.trials.query("muscle == @muscle")["electrode"],
+                                              ref.trials.query("muscle == @muscle")["electrode"])
     # noise is drawn per scenario: not shared
     assert not np.array_equal(sessions["synth_gain_sweeps"].trials["y"], ref.trials["y"])
 
@@ -313,24 +340,27 @@ def test_sessions_are_reproducible_and_depend_on_the_seed(block: dict[str, Any],
     assert not np.array_equal(other["synth_swap_slow_shuffle"].trials["y"], sessions["synth_swap_slow_shuffle"].trials["y"])
 
 
-def test_infeasible_draws_are_dropped_from_every_scenario() -> None:
-    harsh = _block(n_draws=20)
-    harsh["generator"].update(silent_probability=0.7, territory_count_range=[2, 3])
+def test_a_dropped_draw_is_replaced_in_its_own_scenario_only() -> None:
+    """2026-12-08 (user): every scenario keeps n_draws draws; a dropped draw leaves its scenario only."""
+    harsh = _block(n_draws=8)
+    harsh["generator"].update(silent_probability=0.4, territory_count_range=[3, 4])
     kept, dropped = sd.feasible_draws(harsh, SEED)
-    assert kept and dropped and set(kept) | set(dropped) == set(range(20))
+    assert any(dropped.values())
+    for name in harsh["scenarios"]:
+        assert len(kept[name]) == 8 and not set(kept[name]) & set(dropped[name])
+        assert set(kept[name]) | set(dropped[name]) == set(range(max(kept[name]) + 1))   # tried in order, no skip
+    assert kept["null"] == list(range(8)) and not dropped["null"]                     # never infeasible
     sessions = sd.build_sessions(harsh, SEED)
-    expected = tuple(f"draw{d:02d}" for d in kept)                       # original indices: a dropped one leaves a gap
-    for s in sessions.values():
-        assert s.emg_names == expected
-        assert set(s.truth) == set(expected)
-    # every scenario, including the ones that were feasible by themselves, lost the same draws
-    assert {s.emg_names for s in sessions.values()} == {expected}
+    for name in harsh["scenarios"]:
+        expected = tuple(f"draw{d:02d}" for d in kept[name])             # original indices: a dropped one leaves a gap
+        for protocol in harsh["protocols"]:
+            assert sessions[f"synth_{name}_{protocol}"].emg_names == expected
 
 
-def test_all_draws_infeasible_raises() -> None:
+def test_a_scenario_short_of_draws_raises() -> None:
     impossible = _block()
     impossible["generator"].update(territory_count_range=[1, 1])          # one territory: a swap cannot exist
-    with pytest.raises(ValueError, match="infeasible"):
+    with pytest.raises(ValueError, match="max_draws"):
         sd.build_sessions(impossible, SEED)
 
 
@@ -350,11 +380,17 @@ def test_the_shipped_block_validates(block: dict[str, Any]) -> None:
     lambda b: b["noise"].pop("floor"),
     lambda b: b["scenarios"].update(odd={"type": "wobble"}),
     lambda b: b["scenarios"]["gain"].update(extra=1),
+    lambda b: b["scenarios"]["gain"].update(min_effect_electrodes=1.0),
     lambda b: b["scenarios"]["swap_fast"].pop("width"),
     lambda b: b["scenarios"]["gain"].update(time_course="step"),
     lambda b: b["scenarios"].update({None: {"type": None}}),
     lambda b: b.update(protocols=["sweeps", "rotate"]),
     lambda b: b.update(n_draws=0),
+    lambda b: b.update(max_draws=b["n_draws"] - 1),
+    lambda b: b.pop("max_draws"),
+    lambda b: b["scenarios"]["migration"].update(target_correlation=0.8),
+    lambda b: b["scenarios"]["swap_slow"].pop("min_effect_electrodes"),
+    lambda b: b["scenarios"]["swap_slow"].update(min_effect_electrodes=-1.0),
     lambda b: b["generator"].update(parents_range=[3, 1]),
     lambda b: b["generator"].update(silent_probability=1.5),
 ])
@@ -365,6 +401,16 @@ def test_unknown_missing_or_invalid_keys_raise(mutate: Any) -> None:
         sd.validate_synthetic_block(bad)
     with pytest.raises(ValueError):
         sd.build_sessions(bad, SEED)
+
+
+def test_scenario_block_keeps_only_what_a_scenario_depends_on(block: dict[str, Any]) -> None:
+    """2026-12-08 per-scenario cache: n_draws, max_draws, protocols and the other scenarios are left out."""
+    part = sd.scenario_block(block, "null")
+    assert set(part) == {"generator", "noise", "session_length", "n_electrodes_side", "scenario"}
+    assert part["scenario"] == {"null": block["scenarios"]["null"]}
+    assert sd.scenario_of("synth_swap_fast_shuffle", block) == "swap_fast"
+    with pytest.raises(ValueError):
+        sd.scenario_of("synth_swap_shuffle", block)
 
 
 def test_migration_jump_must_fall_inside_the_session(block: dict[str, Any], xy: np.ndarray) -> None:

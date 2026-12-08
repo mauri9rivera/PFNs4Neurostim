@@ -33,15 +33,28 @@ from ..visualization import drift as viz
 from ..visualization import style
 
 __all__ = ["CHANNEL_DIR", "DriftDiagnosticsConfig", "channel_file", "load_drift_diagnostics_config", "main", "run", "VIEW_DIR",
-           "TIME_VIEW_DIR", "replot"]
+           "TIME_VIEW_DIR", "replot", "run_synthetic", "replot_synthetic", "MAGNITUDE_FILE", "MAGNITUDE_FIGURE"]
 
-_KEYS: dict[str, set[str]] = {
-    "": {"experiment", "implants", "block_implants", "response", "data_root", "output_root", "tag", "seed", "analysis",
-         "figures"},
-    "analysis": {"n_extreme", "min_common", "track_width", "track_min_hits", "variogram_edges"},
-    "figures": {"formats", "sweep_means_rows", "variogram_min_electrodes"},
+#: Keys per ``dataset`` (2026-12-08: the synthetic run measures A2's drift magnitude only).
+_KEYS_BY_DATASET: dict[str, dict[str, set[str]]] = {
+    "spinal": {
+        "": {"experiment", "dataset", "implants", "block_implants", "response", "data_root", "output_root", "tag",
+             "seed", "analysis", "figures"},
+        "analysis": {"n_extreme", "min_common", "track_width", "track_min_hits", "variogram_edges", "magnitude"},
+        "analysis.magnitude": {"block_stimulations", "horizon_stimulations"},
+        "figures": {"formats", "sweep_means_rows", "variogram_min_electrodes"},
+    },
+    "synthetic": {
+        "": {"experiment", "dataset", "forecast_config", "invivo_run", "output_root", "tag", "seed", "analysis",
+             "figures"},
+        "analysis": {"min_common", "magnitude"},
+        "analysis.magnitude": {"block_stimulations", "horizon_stimulations"},
+        "figures": {"formats"},
+    },
 }
-_DATASET: str = "spinal"
+#: The A2 table (both datasets) and its figure (synthetic runs, against the recorded run's table).
+MAGNITUDE_FILE: str = "drift_magnitude.csv"
+MAGNITUDE_FIGURE: str = "drift_magnitude"
 #: Tables of a run and their file names (the two per-stimulation tables are compressed).
 _TABLES: dict[str, str] = {"per_sweep": "per_sweep.csv", "map_similarity": "map_similarity.csv",
                            "similarity_by_lag": "similarity_by_lag.csv", "per_trial": "per_trial.csv.gz",
@@ -61,8 +74,12 @@ class DriftDiagnosticsConfig:
     raw: dict[str, Any]
 
     @property
+    def dataset(self) -> str:
+        return str(self.raw["dataset"])
+
+    @property
     def run_dir(self) -> str:
-        return os.path.join(str(self.raw["output_root"]), _DATASET, str(self.raw["tag"]))
+        return os.path.join(str(self.raw["output_root"]), self.dataset, str(self.raw["tag"]))
 
     @property
     def formats(self) -> tuple[str, ...]:
@@ -84,7 +101,10 @@ class DriftDiagnosticsConfig:
 
 
 def _check_keys(raw: dict[str, Any], path: str) -> None:
-    for scope, allowed in _KEYS.items():
+    dataset = raw.get("dataset")
+    if dataset not in _KEYS_BY_DATASET:
+        raise ValueError(f"{path}: dataset must be one of {sorted(_KEYS_BY_DATASET)}, got {dataset!r}.")
+    for scope, allowed in _KEYS_BY_DATASET[dataset].items():
         node: Any = raw
         for part in [p for p in scope.split(".") if p]:
             node = node.get(part, {}) if isinstance(node, dict) else {}
@@ -117,6 +137,8 @@ def load_drift_diagnostics_config(path: str, overrides: Sequence[str] | None = N
     _check_keys(raw, path)
     if raw["experiment"] != "drift_diagnostics":
         raise ValueError(f"{path}: experiment must be 'drift_diagnostics', got {raw['experiment']!r}.")
+    if raw["dataset"] == "synthetic":
+        return DriftDiagnosticsConfig(copy.deepcopy(raw))
     if raw["response"] not in ("evoked", "filtered"):
         raise ValueError(f"{path}: response must be 'evoked' or 'filtered', got {raw['response']!r}.")
     if not raw["implants"]:
@@ -160,6 +182,8 @@ def run(cfg: DriftDiagnosticsConfig) -> str:
         The run directory.
     """
     set_seed(int(cfg.raw["seed"]))
+    if cfg.dataset == "synthetic":
+        return run_synthetic(cfg)
     trials = load_trials(cfg)
     a = cfg.raw["analysis"]
     sim = dd.map_similarity_table(trials, int(a["min_common"]))
@@ -177,12 +201,75 @@ def run(cfg: DriftDiagnosticsConfig) -> str:
     trials.to_csv(os.path.join(tdir, "trials.csv.gz"), index=False)
     for name, df in tables.items():
         df.to_csv(os.path.join(tdir, _TABLES[name]), index=False)
+    _magnitude(trials, a, ("y",)).to_csv(os.path.join(tdir, MAGNITUDE_FILE), index=False)
     resolved = copy.deepcopy(cfg.raw)
     resolved["resolved"] = {"data_cohort": spinal_ordered.COHORT}
     with open(os.path.join(cfg.run_dir, "config.yaml"), "w", encoding="utf-8") as handle:
         yaml.safe_dump(resolved, handle, sort_keys=False, allow_unicode=True)
     replot(cfg.run_dir, cfg.formats, cfg.track_width, cfg.variogram_min_electrodes, cfg.sweep_means_rows)
     return cfg.run_dir
+
+
+def _magnitude(trials: pd.DataFrame, analysis: Mapping[str, Any], values: Sequence[str]) -> pd.DataFrame:
+    """The A2 table of ``trials`` for each response column in ``values`` (stacked)."""
+    m = analysis["magnitude"]
+    return pd.concat([dd.drift_magnitude_table(trials, int(m["block_stimulations"]), int(m["horizon_stimulations"]),
+                                               int(analysis["min_common"]), value_col=v) for v in values],
+                     ignore_index=True)
+
+
+def run_synthetic(cfg: DriftDiagnosticsConfig) -> str:
+    """A2 on the synthetic sessions: the drift-magnitude table on the delivered responses and on the truth.
+
+    The sessions are rebuilt from ``forecast_config`` (the synthetic forecast run's own config, so A2 measures the
+    sessions that run scored; generation is deterministic), and the cohort is recorded.
+
+    Args:
+        cfg: Resolved config (``dataset: synthetic``).
+
+    Returns:
+        The run directory.
+    """
+    from .drift_forecast import data_cohort, load_drift_forecast_config, load_sessions  # noqa: PLC0415 - heavy
+
+    fcfg = load_drift_forecast_config(str(cfg.raw["forecast_config"]))
+    sessions = load_sessions(fcfg.raw)
+    trials = pd.concat([s.trials.assign(implant=i) for i, s in sessions.items()], ignore_index=True)
+    tdir = os.path.join(cfg.run_dir, "tables")
+    os.makedirs(tdir, exist_ok=True)
+    _magnitude(trials, cfg.raw["analysis"], ("y", "mu")).to_csv(os.path.join(tdir, MAGNITUDE_FILE), index=False)
+    resolved = copy.deepcopy(cfg.raw)
+    resolved["resolved"] = {"data_cohort": data_cohort("synthetic", fcfg.raw["synthetic"])}
+    with open(os.path.join(cfg.run_dir, "config.yaml"), "w", encoding="utf-8") as handle:
+        yaml.safe_dump(resolved, handle, sort_keys=False, allow_unicode=True)
+    replot_synthetic(cfg)
+    return cfg.run_dir
+
+
+def replot_synthetic(cfg: DriftDiagnosticsConfig) -> list[str]:
+    """The A2 figure of a synthetic run, against the recorded run's table (``invivo_run``).
+
+    Args:
+        cfg: Resolved config (``dataset: synthetic``).
+
+    Returns:
+        Written figure paths.
+
+    Raises:
+        FileNotFoundError: If either run lacks its ``drift_magnitude.csv`` (rerun the recorded run without --replot).
+    """
+    from ..visualization.drift_synthetic import plot_drift_magnitude  # noqa: PLC0415 - heavy
+
+    paths = [os.path.join(cfg.run_dir, "tables", MAGNITUDE_FILE),
+             os.path.join(str(cfg.raw["invivo_run"]), "tables", MAGNITUDE_FILE)]
+    for path in paths:
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"{path} is missing: run that drift_diagnostics config without --replot first.")
+    synthetic, invivo = (pd.read_csv(p, keep_default_na=False, na_values=[""]) for p in paths)
+    m = cfg.raw["analysis"]["magnitude"]
+    fig = plot_drift_magnitude(invivo, synthetic, block_stimulations=int(m["block_stimulations"]),
+                               horizon_stimulations=int(m["horizon_stimulations"]))
+    return style.save_figure(fig, os.path.join(cfg.run_dir, "figures"), MAGNITUDE_FIGURE, formats=cfg.formats)
 
 
 def channel_file(implant: str, muscle: str) -> str:
@@ -269,6 +356,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--replot", action="store_true", help="rebuild figures from the run's tables only")
     args = p.parse_args(list(argv) if argv is not None else None)
     cfg = load_drift_diagnostics_config(args.config, args.set)
+    if args.replot and cfg.dataset == "synthetic":
+        for path in replot_synthetic(cfg):
+            print(path)
+        return 0
     if args.replot:
         for path in replot(cfg.run_dir, cfg.formats, cfg.track_width, cfg.variogram_min_electrodes,
                            cfg.sweep_means_rows):

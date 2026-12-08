@@ -800,6 +800,7 @@ AXIS_LABELS: dict[str, str] = {
     "forecast_number": "Forecast number\n(while >= {pct:.0f} % of channels reach it)",
     "kept_per_window": "Stimulations kept per 64-stimulation window\n(mean over channels; 64 = every stimulation)",
     "cum_regret_rel": "Cumulative relative regret",
+    "cum_regret_true": "Cumulative relative regret\n(against the true expected response)",
     # Synthetic drift benchmark (Hyp E, task-plan Step 16).
     "truth_response": "Expected response (a.u.)",
     "abs_err_per_range": "|Mean - truth| / truth range",
@@ -1644,6 +1645,8 @@ DRIFT_ILLUSTRATION_WIDTH: str = "full"
 DRIFT_ILLUSTRATION_FOOTER_HEIGHT: float = 1.3
 #: Footer height (in) of an illustration without caption (the stimulation-index view, user 2026-12-02): legend only.
 DRIFT_ILLUSTRATION_LEGEND_FOOTER_HEIGHT: float = 0.6
+#: Extra footer height (in) on synthetic channels: one more legend row (truth line, diamond) and one caption line.
+DRIFT_ILLUSTRATION_TRUTH_FOOTER_EXTRA: float = 0.35
 # --- Synthetic drift benchmark (Hyp E, task-plan Step 16; ``visualization/drift_synthetic.py``) -----------------------
 #: Display names of the scenarios (the implant id is ``synth_<scenario>_<protocol>``) and of the delivery protocols;
 #: an unknown one falls back to its id with spaces.
@@ -1716,7 +1719,12 @@ DRIFT_FORECAST_VIEW_TITLES: dict[str, str] = {
               "(1 = best of {m})"),
     "pit": "PIT histograms of the next-window forecasts",
     "regret": "Cumulative relative regret of the picked electrode",
+    "regret_true": "Cumulative relative regret of the picked electrode against the true expected response at T + 1",
 }
+#: Pooled panel of the cumulative-regret figures when it pools a named subset of implants (synthetic runs: the drift
+#: scenarios only, 2026-12-08); ``{name}`` is the group, ``{n}`` its channels.
+DRIFT_POOLED_GROUP_TITLE: str = "{name}: {n} channels (aligned on forecast number)"
+DRIFT_POOLED_GROUP_TITLE_STIMULATION: str = "{name}: {n} channels (aligned on the stimulation index)"
 DRIFT_ILLUSTRATION_TOP_TITLES: tuple[str, ...] = ("best electrode (#{electrode})", "2nd best (#{electrode})",
                                                   "3rd best (#{electrode})")
 DRIFT_ILLUSTRATION_MEAN_TITLE: str = "mean of the {n} best"
@@ -1740,6 +1748,11 @@ DRIFT_ILLUSTRATION_TEXT: dict[str, str] = {
     "map_seen_stimulation": "mean of the data seen\nstimulations 0-{t}",
     "row_label_stimulation": "forecast at stimulation {t1}\nfrom stimulations 0-{t}",
     "map_model": "{model}\nregret {regret:.2f}, log score {log_score:.2f}",
+    "map_model_true": "{model}\nregret {regret:.2f} (true {regret_true:.2f}), log {log_score:.2f}",
+    "map_truth_stimulation": "true expected response\nstimulation {t1}",
+    "map_truth_window": "true expected response\nmean over window {window}",
+    "truth": "true expected response E[y | electrode, t] (synthetic only)",
+    "diamond": "diamond: true best electrode",
     "row_label": "forecast from windows 0-{k}\nfor window {window}",
     "no_forecast": "no forecast",
 }
@@ -1763,6 +1776,18 @@ DRIFT_ILLUSTRATION_CAPTION: str = (
     "over the window's stimulations. Windows are 0-based, as in the tables. The band is the central "
     "{c:.0f} % interval of each model's own predictive (TabPFN: quantiles of its bar distribution; GPs: Gaussian). {scale}"
 )
+#: Synthetic channels only (2026-12-08): the exact truth drawn next to the window ground truth. Same grey as the dashed
+#: window ground truth, solid, so the pair reads as "the target" and "its in-vivo estimate".
+DRIFT_TRUTH_COLOR: str = CALIBRATION_TARGET_COLOR
+DRIFT_TRUTH_LINESTYLE: str = "-"
+DRIFT_TRUTH_LINE_WIDTH_FACTOR: float = 1.3
+#: Marker of the true best electrode on the synthetic truth map (the star stays the window ground truth's best).
+DRIFT_MAP_TRUE_BEST_MARKER: str = "D"
+DRIFT_MAP_TRUE_BEST_SIZE: float = 30.0
+#: Caption sentence appended on synthetic channels.
+DRIFT_ILLUSTRATION_TRUTH_NOTE: str = (
+    "Synthetic channel: the solid grey line and the 'true expected response' map are the exact E[y | electrode, t] "
+    "(diamond: its best electrode); 'true' regret is the pick's regret against it at T + 1.")
 #: Draw the illustrations on each channel's 0-1 scale (user, 2026-11-26); the models still predict raw EMG.
 DRIFT_ILLUSTRATION_UNIT_SCALE: bool = True
 #: Last caption sentence, keyed by ``unit_scale``.
@@ -1819,6 +1844,32 @@ DRIFT_RANK_PANEL_TITLE: str = "{name}\n{n} channels"
 DRIFT_RANK_POOLED_NAME: str = "All implants"
 DRIFT_RANK_FIG_WIDTH: str = "wide"
 DRIFT_RANK_FIG_HEIGHT: float = 3.2
+#: Height (in) of each row of the rank-matrix figure when its cells are square (2026-12-08: the cells were tall
+#: rectangles); the figure is ``DRIFT_RANK_FIG_WIDTH`` wide and the matrices keep ``DRIFT_RANK_CELL_ASPECT``.
+DRIFT_RANK_ROW_HEIGHT: float = 3.6
+DRIFT_RANK_CELL_ASPECT: str = "equal"
+#: A2 drift magnitude (2026-12-08, ``plot_drift_magnitude``): one panel per measure of
+#: ``analysis/drift_diagnostics.drift_magnitude_table``, one row per recorded implant and per synthetic scenario x value.
+DRIFT_MAGNITUDE_PANELS: tuple[tuple[str, str], ...] = (
+    ("rho_first_last", "Map Spearman correlation,\nfirst vs last block"),
+    ("best_displacement", "Best electrode, first to last block\n(electrode spacings)"),
+    ("best_max_excursion", "Best electrode, largest distance\nfrom its first block (electrode spacings)"),
+    ("n_best_changes", "Best-electrode changes\nbetween consecutive blocks"),
+)
+DRIFT_MAGNITUDE_TITLE: str = ("How much each channel's map changes: blocks of {block} stimulations over the first "
+                              "{horizon} (dots: channels; bar: median)")
+DRIFT_MAGNITUDE_INVIVO_ROW: str = "{implant} ({span} stim.)"
+DRIFT_MAGNITUDE_SYNTHETIC_ROW: dict[str, str] = {"y": "{scenario}: delivered", "mu": "{scenario}: truth"}
+#: Marker per measured value: recorded and delivered responses as dots, the synthetic truth as triangles.
+DRIFT_MAGNITUDE_MARKERS: dict[str, str] = {"y": "o", "mu": "^"}
+DRIFT_MAGNITUDE_LEGEND: dict[str, str] = {"y": "recorded / delivered response (noise included)",
+                                          "mu": "synthetic truth, same blocks (no noise)"}
+DRIFT_MAGNITUDE_DOT_ALPHA: float = 0.7
+DRIFT_MAGNITUDE_DOT_JITTER: float = 0.15
+DRIFT_MAGNITUDE_ROW_HEIGHT: float = 0.22
+#: Synthetic drift runs (2026-12-08): the no-drift scenario is reported apart from the drift scenarios.
+DRIFT_SYNTHETIC_NULL_GROUP: str = "No drift"
+DRIFT_SYNTHETIC_DRIFT_GROUP: str = "All drift scenarios"
 DRIFT_RANK_COLORBAR_SHRINK: float = 0.85
 #: Context-size sensitivity: figure width and panels ``(column, axis key, reference line or None)``. Absolute scores
 #: only (user, 2026-11-27): the CRPS panel is the mean CRPS per forecast as a fraction of the channel's response range,

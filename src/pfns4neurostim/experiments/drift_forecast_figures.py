@@ -3,7 +3,7 @@
 ::
 
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --replot
-    python -m pfns4neurostim drift_forecast --run-dir output/drift/spinal/baseline --replot
+    python -m pfns4neurostim drift_forecast --run-dir output/neural-drift/spinal-drift/baseline --replot
 
 Fits nothing and touches no GPU or cell cache. Reads ``<run_dir>/tables/`` and the run's own ``config.yaml`` (implants,
 response rule, data root, ground-truth window, nominal PIT coverage), and re-reads the ordered recordings only for what
@@ -12,9 +12,12 @@ window ground truth. Two consistency checks fail fast: the loaded responses must
 and the relative regret recomputed from the loaded ground truth and each model's pick must equal ``origins.csv``.
 
 Writes ``<run_dir>/figures/``: ``forecast_scores``, ``forecast_ranks``, ``pit_histograms``; ``crps_over_session`` and
-``cumulative_regret`` once per x axis, in ``time_sweep/`` (stimulation index) and ``stimulation_sweep/`` (window count)
+``cumulative_regret`` once per x axis, in ``time_sweep/`` (stimulation index) and ``stimulation_sweep/`` (window count;
+a synthetic run adds ``cumulative_regret_true``, the regret against the exact truth at T + 1, in two pooled panels, drift
+scenarios and no drift; ``cumulative_regret`` pools only its drift scenarios in the last regret panel)
 and, in ``forecast_illustration/``, one figure per EMG channel in each of ``time_sweep/`` (top row on the stimulation
-index) and ``stimulation_sweep/`` (one point per window), plus ``candidates.csv`` (the sortable gallery index); a
+index) and ``stimulation_sweep/`` (one point per window; a synthetic run draws one per scenario x draw), plus
+``candidates.csv`` (the sortable gallery index, spinal runs only); a
 context-sampling run writes ``context_sensitivity`` (every channel pooled) and, with several animals,
 ``context_sensitivity_<animal>`` per animal. CRPS is drawn as a fraction of each channel's response range
 (absolute; the contrast figure was removed 2026-11-27, ``contrasts.csv`` is still written by the run). SVG unless the
@@ -30,7 +33,7 @@ import pandas as pd
 import yaml
 
 from ..analysis.drift_forecast import candidates_table
-from ..analysis.drift_synthetic_audit import audit_tables
+from ..analysis.drift_synthetic_audit import audit_tables, split_implant
 from ..visualization import drift_forecast as viz
 from ..visualization import style
 from ..visualization.drift import rat_of
@@ -73,7 +76,7 @@ def load_run(run_dir: str) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
     """Read a run's resolved config and tables.
 
     Args:
-        run_dir: ``<output_root>/spinal/<tag>``.
+        run_dir: ``<output_root>/<tag>`` (e.g. ``output/neural-drift/spinal-drift/baseline``).
 
     Returns:
         ``(config, tables)``; ``tables`` has the keys of :data:`TABLE_NAMES`, plus those of :data:`OPTIONAL_TABLES`
@@ -256,6 +259,7 @@ def build_channel_forecasts(
     gt_half_width: int,
     coverage: float,
     window: int,
+    truth: Mapping[tuple[str, str], np.ndarray] | None = None,
 ) -> list[viz.ChannelForecast]:
     """One :class:`~pfns4neurostim.visualization.drift_forecast.ChannelForecast` per channel of the run.
 
@@ -269,6 +273,8 @@ def build_channel_forecasts(
             ``s * window`` (``T + 1`` of origin ``s - 1``).
         coverage: Nominal coverage of the ``q_lo`` / ``q_hi`` interval (the run's ``scores.pit_coverage``).
         window: The run's ``window`` (stimulations per window).
+        truth: Synthetic runs only: the exact truth per ``(implant, muscle)``, shape [J, E] each; with it each channel
+            also carries the run's ``regret_true``.
 
     Returns:
         The channels, in the order of ``obs``.
@@ -298,6 +304,8 @@ def build_channel_forecasts(
         at = np.searchsorted(windows, ks)                                          # [K] row of each origin
         seen = np.where(cum_counts[at] > 0, cum_sums[at] / np.maximum(cum_counts[at], 1), np.nan)   # [K, E]
         mean, lo, hi, pick, regret, log_score = {}, {}, {}, {}, {}, {}
+        tr_truth = None if truth is None else truth[(implant, muscle)]                # [J, E]
+        regret_true: dict[str, np.ndarray] | None = None if tr_truth is None else {}
         sel_origins = origins[(origins["implant"] == implant) & (origins["muscle"] == muscle)]
         for model, om in o.groupby("model", sort=False):
             ki = np.searchsorted(ks, om["origin"].to_numpy())
@@ -310,13 +318,16 @@ def build_channel_forecasts(
             po = sel_origins[sel_origins["model"] == model].set_index("origin").reindex(ks)
             pick[model] = po["pick"].to_numpy(int)
             regret[model] = po["regret_rel"].to_numpy(float)
+            if regret_true is not None:
+                regret_true[model] = po["regret_true"].to_numpy(float)
             log_score[model] = om.groupby("origin")["log_score"].mean().reindex(ks).to_numpy(float)
         grid_mean = None if grid is None else _grid_means(grid, implant, muscle, ks, n_e, pick)
         out.append(viz.ChannelForecast(implant, muscle, pos_xy, windows, measured, gt, ks, mean, lo, hi, pick,
                                        regret, log_score, seen, gt_half_width, coverage, window,
                                        hits=tr[["j", "electrode", "y"]].reset_index(drop=True),
                                        targets=o[["model", "origin", "j", "electrode", "mean", "q_lo", "q_hi"]]
-                                       .reset_index(drop=True), grid_mean=grid_mean))
+                                       .reset_index(drop=True), grid_mean=grid_mean, truth=tr_truth,
+                                       regret_true=regret_true))
     return out
 
 
@@ -488,28 +499,46 @@ def replot(
     nominal = float(cfg["scores"]["pit_coverage"])
     written: list[str] = []
 
-    figures = {"forecast_scores": lambda: viz.plot_forecast_scores(t["channel_scores"], nominal_coverage=nominal),
-               "forecast_ranks": lambda: plot_forecast_ranks(t["channel_scores"], nominal_coverage=nominal),
+    # Synthetic runs report the no-drift scenario apart from the drift scenarios (user, 2026-12-08).
+    null, drift = synthetic_null_split(cfg, implants) if dataset == "synthetic" else ([], implants)
+    score_groups = rank_layout = None
+    if null:
+        score_groups = [(style.DRIFT_SYNTHETIC_DRIFT_GROUP, drift), (style.DRIFT_SYNTHETIC_NULL_GROUP, null)]
+        rank_layout = [[(_synthetic_name(i), [i]) for i in drift],
+                       [(style.DRIFT_SYNTHETIC_NULL_GROUP, null), (style.DRIFT_SYNTHETIC_DRIFT_GROUP, drift)]]
+    figures = {"forecast_scores": lambda: viz.plot_forecast_scores(t["channel_scores"], nominal_coverage=nominal,
+                                                                   groups=score_groups),
+               "forecast_ranks": lambda: plot_forecast_ranks(t["channel_scores"], nominal_coverage=nominal,
+                                                             layout=rank_layout),
                "pit_histograms": lambda: viz.plot_pit_histograms(t["pit_hist"])}
     for name, make in figures.items():
         written += style.save_figure(make(), fdir, name, formats=fmts)
     # The two per-origin figures, once per x axis (user, 2026-12-01): time_sweep/ on the stimulation index (each
     # forecast at its first target stimulation T + 1), stimulation_sweep/ on the window count; same values.
+    # Synthetic runs pool only the drift scenarios in the last regret panel, and add the regret against the exact
+    # truth at T + 1 (cumulative_regret_true; user, 2026-12-08), drawn as two pooled panels: every drift scenario, then
+    # the no-drift scenario.
+    pooled = (style.DRIFT_SYNTHETIC_DRIFT_GROUP, drift) if null else None
     for x_axis, sub in style.DRIFT_ILLUSTRATION_X_AXES.items():
         per_origin = {"crps_over_session": lambda: viz.plot_crps_over_session(t["origins"], ranges, window=window,
                                                                               x_axis=x_axis),
-                      "cumulative_regret": lambda: viz.plot_cumulative_regret(t["origins"], window=window, x_axis=x_axis)}
+                      "cumulative_regret": lambda: viz.plot_cumulative_regret(t["origins"], window=window, x_axis=x_axis,
+                                                                              pooled=pooled)}
+        if dataset == "synthetic":
+            per_origin["cumulative_regret_true"] = lambda: viz.plot_cumulative_regret(
+                t["origins"], window=window, x_axis=x_axis, regret_col="regret_true", groups=score_groups)
         for name, make in per_origin.items():
             written += style.save_figure(make(), os.path.join(fdir, sub), name, formats=fmts)
 
-    if dataset == "synthetic":
-        return written + _replot_synthetic(cfg, t, sessions, run_dir, fmts)
-    channels = build_channel_forecasts(trials, xy, t, half, nominal, window)
-    for cf in channels:
+    # One illustration per channel, for both datasets (synthetic: one channel per scenario x draw, 2026-12-08).
+    truth = None if dataset != "synthetic" else {(i, m): arr for i, s in sessions.items() for m, arr in s.truth.items()}
+    for cf in build_channel_forecasts(trials, xy, t, half, nominal, window, truth=truth):
         for x_axis, sub in style.DRIFT_ILLUSTRATION_X_AXES.items():
             fig = viz.plot_channel_illustration(cf, models=illustration_models, map_origins=map_origins, x_axis=x_axis)
             written += style.save_figure(fig, os.path.join(idir, sub), illustration_file(cf.implant, cf.muscle),
                                          formats=fmts)
+    if dataset == "synthetic":
+        return written + _replot_synthetic(cfg, t, sessions, run_dir, fmts)
 
     named = next((c for c in cfg["contrasts"] if c["role"] == "named"), None)
     a, b = (named["a"], named["b"]) if named else style.DRIFT_NAMED_CONTRAST
@@ -527,6 +556,34 @@ def replot(
     return written
 
 
+def synthetic_null_split(cfg: Mapping[str, Any], implants: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split a synthetic run's implants into the no-drift scenario(s) and the drift scenarios.
+
+    A scenario is no-drift when its config ``type`` is ``'null'`` (``synthetic.scenarios.<name>.type``).
+
+    Args:
+        cfg: The run's resolved config (``dataset: synthetic``).
+        implants: Implant ids ``synth_<scenario>_<protocol>``, in run order.
+
+    Returns:
+        ``(null implants, drift implants)``, each in run order.
+
+    Raises:
+        KeyError: If an implant's scenario is not in the config's scenarios.
+    """
+    scenarios = cfg["synthetic"]["scenarios"]
+    is_null = {i: scenarios[split_implant(i)[0]]["type"] == "null" for i in implants}
+    return [i for i in implants if is_null[i]], [i for i in implants if not is_null[i]]
+
+
+def _synthetic_name(implant: str) -> str:
+    """Display name of a synthetic implant: scenario and protocol (:data:`style.DRIFT_SYNTHETIC_PANEL_TITLE`)."""
+    scenario, protocol = split_implant(implant)
+    return style.DRIFT_SYNTHETIC_PANEL_TITLE.format(
+        scenario=style.DRIFT_SYNTHETIC_SCENARIO_LABELS.get(scenario, scenario.replace("_", " ")),
+        protocol=style.DRIFT_SYNTHETIC_PROTOCOL_LABELS.get(protocol, protocol))
+
+
 def _replot_synthetic(
     cfg: Mapping[str, Any],
     tables: Mapping[str, pd.DataFrame],
@@ -536,8 +593,8 @@ def _replot_synthetic(
 ) -> list[str]:
     """The synthetic run's own outputs: the three-ground-truth audit tables and the three synthetic figures.
 
-    The per-channel illustrations and the candidates table of the spinal replot are not drawn: they read the drift
-    diagnostics of recorded channels, and a synthetic run has hundreds of channels (one per draw).
+    The per-channel illustrations are drawn by :func:`replot` for both datasets; the candidates table is spinal only
+    (it ranks recorded channels against the held-out implants).
 
     Args:
         cfg: The run's resolved config.

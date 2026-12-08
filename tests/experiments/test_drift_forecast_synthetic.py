@@ -21,14 +21,32 @@ from pfns4neurostim.evaluation import forecast_scores as fs
 from pfns4neurostim.evaluation.cache import cell_key
 from pfns4neurostim.experiments import drift_forecast as df_mod
 from pfns4neurostim.models.forecast import DRIFT_MODEL_KEYS
+from pfns4neurostim.visualization import style
 
 from test_drift_forecast import (CONFIG, GRID, WINDOW, FakePredictive, factory, fake_version, make_session, run_fake,
                                  sessions, tables, write_config)
 
 FLOOR, SIGMA, N_QUANTILES = 0.05, 0.3, 16
 IMPLANTS = ("synth_gain_sweeps", "synth_null_shuffle")
+#: The scenarios of IMPLANTS, as in a real synthetic block (the replot splits the no-drift ones off by type).
+SCENARIOS = {"gain": {"type": "gain"}, "null": {"type": "null"}}
 DRAWS = ("draw00", "draw01")
 FAKE_COHORT = "fake-synthetic-1"
+
+
+def _stub_scenario_of(implant: str, block: dict[str, Any]) -> str:
+    """Scenario of a fake implant ``synth_<scenario>_<protocol>`` (the stub blocks carry no protocol list)."""
+    return implant.split("_")[1]
+
+
+def _stub_scenario_block(block: dict[str, Any], scenario: str) -> dict[str, Any]:
+    """Everything but the other scenarios, like ``synthetic_drift.scenario_block`` on a block without a generator."""
+    return {**{k: v for k, v in block.items() if k != "scenarios"}, "scenario": {scenario: block["scenarios"][scenario]}}
+
+
+#: The generator stub: its cohort and the per-scenario stamp helpers (2026-12-08).
+STUB_GENERATOR: dict[str, Any] = {"COHORT": FAKE_COHORT, "scenario_of": _stub_scenario_of,
+                                  "scenario_block": _stub_scenario_block}
 SPINAL_OBS_COLUMNS = ["implant", "muscle", "model", "model_version", "origin", "window", "j", "steps_ahead", "electrode", "y",
                       "mean", "sd", "crps", "log_score", "log_floored", "pit", "outer", "q_lo", "q_hi"]
 SPINAL_ORIGINS_COLUMNS = ["implant", "muscle", "model", "origin", "n_targets", "crps_sum", "pick", "pick_gt", "regret_rel",
@@ -87,7 +105,7 @@ def synthetic_sessions() -> dict[str, FakeSyntheticSession]:
 
 @pytest.fixture(autouse=True)
 def stub_generator(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(df_mod, "synthetic_module", lambda: types.SimpleNamespace(COHORT=FAKE_COHORT))
+    monkeypatch.setattr(df_mod, "synthetic_module", lambda: types.SimpleNamespace(**STUB_GENERATOR))
 
 
 def write_synthetic_config(tmp_path: Path, **edits: Any) -> str:
@@ -95,7 +113,7 @@ def write_synthetic_config(tmp_path: Path, **edits: Any) -> str:
     path = write_config(tmp_path)
     with open(path, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
-    raw.update(dataset="synthetic", synthetic={"n_draws": 2, "marker": 1}, implants=list(IMPLANTS),
+    raw.update(dataset="synthetic", synthetic={"n_draws": 2, "marker": 1, "scenarios": SCENARIOS}, implants=list(IMPLANTS),
                gt_future_window_stimulations=WINDOW)
     raw["scores"] = {**raw["scores"], "expected_quantiles": N_QUANTILES}
     raw.update(edits)
@@ -110,7 +128,7 @@ def run_synthetic(cfg: df_mod.DriftForecastConfig, log: list[tuple[Any, ...]], *
 @pytest.fixture(scope="module")
 def synth_run(tmp_path_factory: pytest.TempPathFactory) -> tuple[df_mod.DriftForecastConfig, dict[str, pd.DataFrame]]:
     mp = pytest.MonkeyPatch()
-    mp.setattr(df_mod, "synthetic_module", lambda: types.SimpleNamespace(COHORT=FAKE_COHORT))
+    mp.setattr(df_mod, "synthetic_module", lambda: types.SimpleNamespace(**STUB_GENERATOR))
     try:
         cfg = df_mod.load_drift_forecast_config(write_synthetic_config(tmp_path_factory.mktemp("synth_run")))
         run_synthetic(cfg, [])
@@ -122,7 +140,7 @@ def synth_run(tmp_path_factory: pytest.TempPathFactory) -> tuple[df_mod.DriftFor
 # ------------------------------------------------------------------------------------------------------ config
 def test_synthetic_config_keys_and_dataset_rules(tmp_path: Path) -> None:
     cfg = df_mod.load_drift_forecast_config(write_synthetic_config(tmp_path))
-    assert cfg.dataset == "synthetic" and cfg.run_dir == str(tmp_path / "out" / "synthetic" / "baseline")
+    assert cfg.dataset == "synthetic" and cfg.run_dir == str(tmp_path / "out" / "baseline")
     base = yaml.safe_load(Path(write_synthetic_config(tmp_path)).read_text(encoding="utf-8"))
 
     def load(raw: dict[str, Any]) -> None:
@@ -166,11 +184,17 @@ def test_synthetic_identity_has_a_hashed_cohort_and_truth_scores(tmp_path: Path)
     ch = df_mod.build_channels(synthetic_sessions()[IMPLANTS[0]], ["draw00"], WINDOW)
     versions = {m: fake_version(m, cfg.raw["models"][m]) for m in cfg.model_keys}
     ident = df_mod.enumerate_cells(cfg, ch, versions)[0].identity
-    cohort = df_mod.data_cohort("synthetic", cfg.raw["synthetic"])
+    cohort = df_mod.data_cohort("synthetic", cfg.raw["synthetic"], IMPLANTS[0])
     assert ident["data_cohort"] == cohort and cohort.startswith(FAKE_COHORT + ":") and len(cohort.split(":")[1]) == 12
     assert ident["truth_scores"] == {"expected_quantiles": N_QUANTILES}
-    # any change of the synthetic block, and of the quadrature size, makes a different cell; table-only settings do not
-    assert df_mod.data_cohort("synthetic", {**cfg.raw["synthetic"], "marker": 2}) != cohort
+    # any change the implant's scenario depends on, and of the quadrature size, makes a different cell; table-only
+    # settings and the OTHER scenarios do not (per-scenario stamp, 2026-12-08)
+    assert df_mod.data_cohort("synthetic", {**cfg.raw["synthetic"], "marker": 2}, IMPLANTS[0]) != cohort
+    other = {**SCENARIOS, "null": {"type": "null", "edited": 1}}
+    assert df_mod.data_cohort("synthetic", {**cfg.raw["synthetic"], "scenarios": other}, IMPLANTS[0]) == cohort
+    assert df_mod.data_cohort("synthetic", {**cfg.raw["synthetic"], "scenarios": other}, IMPLANTS[1]) != \
+        df_mod.data_cohort("synthetic", cfg.raw["synthetic"], IMPLANTS[1])
+    assert df_mod.data_cohort("synthetic", cfg.raw["synthetic"]) != cohort          # the run stamp digests the whole block
     cfg_q = df_mod.load_drift_forecast_config(path, ["scores.expected_quantiles=8"])
     cfg_s = df_mod.load_drift_forecast_config(path, ["synthetic.marker=2"])
     cfg_f = df_mod.load_drift_forecast_config(path, ["gt_future_window_stimulations=3"])
@@ -212,7 +236,7 @@ def test_load_sessions_dispatches_on_the_dataset(monkeypatch: pytest.MonkeyPatch
         seen.append((block, seed))
         return built
 
-    monkeypatch.setattr(df_mod, "synthetic_module", lambda: types.SimpleNamespace(COHORT=FAKE_COHORT, build_sessions=build_sessions))
+    monkeypatch.setattr(df_mod, "synthetic_module", lambda: types.SimpleNamespace(**STUB_GENERATOR, build_sessions=build_sessions))
     cfg = df_mod.load_drift_forecast_config(write_synthetic_config(tmp_path))
     out = df_mod.load_sessions(cfg.raw)
     assert set(out) == set(IMPLANTS) and seen == [(cfg.raw["synthetic"], cfg.seed)]
@@ -294,7 +318,7 @@ def test_synthetic_cells_live_under_their_own_dataset_and_rerun_from_the_cache(t
     cfg2 = df_mod.load_drift_forecast_config(path, ["synthetic.marker=2"])
     run_synthetic(cfg2, log)
     assert {c[1] for c in log if c[0] == "fit"} == set(DRIFT_MODEL_KEYS)        # a changed block never reuses a cell
-    with open(tmp_path / "out" / "synthetic" / "baseline" / "config.yaml", encoding="utf-8") as fh:
+    with open(tmp_path / "out" / "baseline" / "config.yaml", encoding="utf-8") as fh:
         resolved = yaml.safe_load(fh)
     assert resolved["resolved"]["data_cohort"] == df_mod.data_cohort("synthetic", cfg2.raw["synthetic"])
 
@@ -365,7 +389,7 @@ def _files(root: Path) -> list[str]:
     return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
 
 
-def test_synthetic_replot_writes_the_audit_tables_and_the_three_figures(
+def test_synthetic_replot_writes_the_audit_tables_the_figures_and_illustrations(
     synth_run: tuple[df_mod.DriftForecastConfig, dict[str, pd.DataFrame]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pfns4neurostim.experiments.drift_forecast_figures import replot
@@ -380,7 +404,12 @@ def test_synthetic_replot_writes_the_audit_tables_and_the_three_figures(
              for n in ("audit_regret", "audit_rank_agreement", "audit_contrasts", "audit_error_by_steps")}
     figures = _files(run_dir / "figures")
     assert {"truth_maps.svg", "regret_by_ground_truth.svg", "mean_error_by_steps_ahead.svg"} <= set(figures)
-    assert not any(f.startswith("forecast_illustration") for f in figures)           # no per-channel illustrations
+    # one illustration per channel and x axis, as in vivo (2026-12-08); the candidates table stays spinal only
+    obs = pd.read_csv(run_dir / "tables" / "obs.csv.gz")
+    channels = obs[["implant", "muscle"]].drop_duplicates()
+    illus = [f for f in figures if f.startswith("forecast_illustration/")]
+    assert len(illus) == len(channels) * len(style.DRIFT_ILLUSTRATION_X_AXES)
+    assert not (run_dir / "figures" / "forecast_illustration" / "candidates.csv").exists()
     assert {Path(p).suffix for p in paths} == {".csv", ".svg"} and {Path(f).suffix for f in figures} == {".svg"}
     # the tables of the run itself are never rewritten by a replot
     assert before == {f: (run_dir / "tables" / f).read_bytes() for f in before}

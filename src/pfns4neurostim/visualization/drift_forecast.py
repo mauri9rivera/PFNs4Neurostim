@@ -55,6 +55,10 @@ _HIT_COLUMNS: tuple[str, ...] = ("j", "electrode", "y")
 _TARGET_COLUMNS: tuple[str, ...] = ("model", "origin", "j", "electrode", "mean", "q_lo", "q_hi")
 
 
+#: Panel tag of the synthetic truth map in :func:`_map_row` (not a model key).
+_TRUTH: str = "__truth__"
+
+
 @dataclass(frozen=True)
 class ChannelForecast:
     """Everything the illustration of one EMG channel (implant x muscle) draws.
@@ -86,6 +90,10 @@ class ChannelForecast:
         window: Stimulations per window.
         grid_mean: Per model, predicted mean at every electrode at ``t = T + 1`` of each origin, shape [K, E] (the map
             the pick is the argmax of; the run's ``grid`` table), or None for a run without that table.
+        truth: Exact expected response per stimulation index and electrode, shape [J, E] (synthetic channels only;
+            row ``j`` is stimulation ``j``), or None for a recorded channel.
+        regret_true: Per model, relative regret of the pick against ``truth`` at ``T + 1``, shape [K] (synthetic
+            only, the run's ``regret_true``), or None.
     """
 
     implant: str
@@ -108,10 +116,25 @@ class ChannelForecast:
     hits: pd.DataFrame
     targets: pd.DataFrame
     grid_mean: Mapping[str, np.ndarray] | None = None
+    truth: np.ndarray | None = None
+    regret_true: Mapping[str, np.ndarray] | None = None
 
     def __post_init__(self) -> None:
         n_e, n_s, n_k = self.xy.shape[0], self.windows.size, self.origins.size
         shapes = {"measured": (self.measured, (n_s, n_e)), "gt": (self.gt, (n_s, n_e)), "seen": (self.seen, (n_k, n_e))}
+        if self.truth is not None:
+            n_j = int(self.hits["j"].max()) + 1 if len(self.hits) else 0
+            if self.truth.ndim != 2 or self.truth.shape[1] != n_e or self.truth.shape[0] < n_j:
+                raise ValueError(f"{self.implant}/{self.muscle}: truth has shape {self.truth.shape}, expected "
+                                 f"[J >= {n_j}, {n_e}]")
+            if not np.isfinite(self.truth).all():
+                raise ValueError(f"{self.implant}/{self.muscle}: truth has a non-finite value")
+        if self.regret_true is not None:
+            if set(self.regret_true) != set(self.mean):
+                raise ValueError(f"{self.implant}/{self.muscle}: regret_true models {sorted(self.regret_true)} differ "
+                                 f"from {sorted(self.mean)}")
+            for model, arr in self.regret_true.items():
+                shapes[f"regret_true[{model}]"] = (arr, (n_k,))
         if self.grid_mean is not None:
             if set(self.grid_mean) != set(self.mean):
                 raise ValueError(f"{self.implant}/{self.muscle}: grid_mean models {sorted(self.grid_mean)} differ from "
@@ -171,10 +194,28 @@ def unit_scaled(cf: ChannelForecast) -> ChannelForecast:
         return (np.asarray(a, dtype=float) - lo) / span
 
     return replace(cf, measured=f(cf.measured), gt=f(cf.gt), seen=f(cf.seen),
+                   truth=None if cf.truth is None else f(cf.truth),
                    grid_mean=None if cf.grid_mean is None else {m: f(v) for m, v in cf.grid_mean.items()},
                    mean={m: f(v) for m, v in cf.mean.items()}, lo={m: f(v) for m, v in cf.lo.items()},
                    hi={m: f(v) for m, v in cf.hi.items()}, hits=cf.hits.assign(y=f(cf.hits["y"])),
                    targets=cf.targets.assign(**{c: f(cf.targets[c]) for c in ("mean", "q_lo", "q_hi")}))
+
+
+def truth_by_window(cf: ChannelForecast) -> np.ndarray | None:
+    """Mean exact truth over each window's stimulations, shape [S, E]; None for a recorded channel.
+
+    Args:
+        cf: The channel.
+
+    Returns:
+        Row ``s`` is the mean of ``cf.truth`` over stimulations ``windows[s] * window`` to the window's end (clipped to
+        the session), or None if ``cf.truth`` is None.
+    """
+    if cf.truth is None:
+        return None
+    n_j = cf.truth.shape[0]
+    rows = [cf.truth[int(s) * cf.window:min((int(s) + 1) * cf.window, n_j)] for s in cf.windows]   # each [<= w, E]
+    return np.stack([r.mean(axis=0) if r.size else np.full(cf.truth.shape[1], np.nan) for r in rows])   # [S, E]
 
 
 def _nanmean(values: np.ndarray, axis: int) -> np.ndarray:
@@ -266,7 +307,9 @@ def draw_hit_track(
     hits = cf.hits[cf.hits["electrode"] == electrode].sort_values("j")
     tg = cf.targets[(cf.targets["electrode"] == electrode) & cf.targets["model"].isin(models)].sort_values("j")
     gt = cf.gt[:, electrode]                                                 # [S]
-    shown = np.concatenate([gt, tg["mean"].to_numpy(float), hits["y"].to_numpy(float)])
+    truth = None if cf.truth is None else cf.truth[:, electrode]            # [J]
+    shown = np.concatenate([gt, tg["mean"].to_numpy(float), hits["y"].to_numpy(float),
+                            np.array([]) if truth is None else truth])
     shown = shown[np.isfinite(shown)]
     lo, hi = (float(shown.min()), float(shown.max())) if shown.size else (0.0, 1.0)
     pad = style.DRIFT_ILLUSTRATION_YPAD * (hi - lo if hi > lo else max(abs(hi), 1.0))
@@ -279,6 +322,9 @@ def draw_hit_track(
         ax.plot(d["j"], d["mean"], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.5, label="_nolegend_"))
     edges = np.append(cf.windows, cf.windows[-1] + 1) * cf.window            # [S + 1] window starts, then the end
     ax.stairs(gt, edges, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
+    if truth is not None:
+        ax.plot(np.arange(truth.size), truth, color=style.DRIFT_TRUTH_COLOR, ls=style.DRIFT_TRUTH_LINESTYLE,
+                lw=style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR, zorder=4)
     ax.plot(hits["j"], hits["y"], "o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE * 0.6, zorder=5)
     ax.set_ylim(lo - pad, hi + pad)
     ax.set_xlim(0, float(edges[-1]))
@@ -318,8 +364,11 @@ def draw_forecast_track(
     band_lo = {m: _nanmean(cf.lo[m][:, idx], 1) for m in models}            # [K] mean of the per-electrode bounds
     band_hi = {m: _nanmean(cf.hi[m][:, idx], 1) for m in models}            # [K]
     gt = _nanmean(cf.gt[:, idx], 1)                                          # [S]
+    tw = truth_by_window(cf)                                                 # [S, E] or None
+    truth = None if tw is None else _nanmean(tw[:, idx], 1)                 # [S]
     meas = _nanmean(cf.measured[:, idx], 1)                                  # [S]
-    shown = np.concatenate([gt[np.isfinite(gt)]] + [v[np.isfinite(v)] for v in centre.values()])
+    shown = np.concatenate([gt[np.isfinite(gt)]] + [v[np.isfinite(v)] for v in centre.values()]
+                           + ([] if truth is None else [truth[np.isfinite(truth)]]))
     lo, hi = float(shown.min()), float(shown.max())
     pad = style.DRIFT_ILLUSTRATION_YPAD * (hi - lo if hi > lo else max(abs(hi), 1.0))
     ylo, yhi = lo - pad, hi + pad
@@ -327,6 +376,9 @@ def draw_forecast_track(
         ax.fill_between(x_fc, band_lo[m], band_hi[m], color=style.model_color(m), alpha=style.BAND_ALPHA / 2, lw=0)
         ax.plot(x_fc, centre[m], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.7, label="_nolegend_"))
     ax.plot(cf.windows, gt, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
+    if truth is not None:
+        ax.plot(cf.windows, truth, color=style.DRIFT_TRUTH_COLOR, ls=style.DRIFT_TRUTH_LINESTYLE,
+                lw=style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR, zorder=4)
     inside = np.isfinite(meas) & (meas >= ylo) & (meas <= yhi)
     ax.plot(cf.windows[inside], meas[inside], "o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE, zorder=5)
     above, below = np.isfinite(meas) & (meas > yhi), np.isfinite(meas) & (meas < ylo)
@@ -392,14 +444,32 @@ def _map_row(
         raise ValueError(f"{cf.implant}/{cf.muscle}: the stimulation-index maps need grid_mean (the run's grid table); "
                          "re-assemble the run's tables")
     model_maps = cf.grid_mean if on_index else cf.mean
-    models_panels = [(text["map_model"].format(model=style.model_label(m), regret=cf.regret[m][ki],
-                                               log_score=cf.log_score[m][ki]), model_maps[m][ki], m) for m in models]
+
+    def model_title(m: str) -> str:
+        if cf.regret_true is None:
+            return text["map_model"].format(model=style.model_label(m), regret=cf.regret[m][ki],
+                                            log_score=cf.log_score[m][ki])
+        return text["map_model_true"].format(model=style.model_label(m), regret=cf.regret[m][ki],
+                                             regret_true=cf.regret_true[m][ki], log_score=cf.log_score[m][ki])
+
+    models_panels = [(model_title(m), model_maps[m][ki], m) for m in models]
+    # Synthetic channels: the exact truth next to the window ground truth -- at T + 1 on the stimulation index (the
+    # map each pick is scored against), averaged over the target window otherwise (as the measured and model maps).
+    truth_panels: list[tuple[str, np.ndarray, str | None]] = []
+    if cf.truth is not None:
+        if on_index:
+            truth_row = cf.truth[min(centre, cf.truth.shape[0] - 1)]                                 # [E]
+            truth_panels = [(text["map_truth_stimulation"].format(t1=centre), truth_row, _TRUTH)]
+        else:
+            truth_panels = [(text["map_truth_window"].format(window=k + 1), truth_by_window(cf)[ti], _TRUTH)]
     panels: list[tuple[str, np.ndarray, str | None]]
     if on_index:
-        panels = [(text["map_seen_stimulation"].format(t=centre - 1), cf.seen[ki], None), gt_panel, *models_panels]
+        panels = [(text["map_seen_stimulation"].format(t=centre - 1), cf.seen[ki], None), gt_panel, *truth_panels,
+                  *models_panels]
     else:
         panels = [(text["map_measured"].format(window=k + 1, n=int(np.isfinite(cf.measured[ti]).sum())),
-                   cf.measured[ti], None), gt_panel, *models_panels, (text["map_seen"].format(k=k), cf.seen[ki], None)]
+                   cf.measured[ti], None), gt_panel, *truth_panels, *models_panels,
+                  (text["map_seen"].format(k=k), cf.seen[ki], None)]
     outline = [patheffects.withStroke(linewidth=style.LINE_WIDTH * 3.0, foreground=style.OUTLINE_COLOR)]
     width, height = (int(v) + 1 for v in cf.xy.max(axis=0))
     mesh = None
@@ -407,7 +477,13 @@ def _map_row(
         mesh = ax.pcolormesh(np.arange(width + 1) - 0.5, np.arange(height + 1) - 0.5, _grid_image(values, cf.xy),
                              cmap=cmap, norm=norm)
         ax.set_box_aspect(height / width)
-        if star is not None:
+        if model == _TRUTH:                                                  # the truth map marks its own best
+            best = int(np.argmax(values))
+            ax.scatter([cf.xy[best, 0]], [cf.xy[best, 1]], marker=style.DRIFT_MAP_TRUE_BEST_MARKER,
+                       s=style.DRIFT_MAP_TRUE_BEST_SIZE, facecolors="white", edgecolors=style.OUTLINE_COLOR,
+                       linewidths=style.REFERENCE_LINE_WIDTH, zorder=4)
+            model = None
+        elif star is not None:
             ax.scatter([cf.xy[star, 0]], [cf.xy[star, 1]], marker="*", s=style.DRIFT_MAP_STAR_SIZE,
                        facecolors="white", edgecolors=style.OUTLINE_COLOR, linewidths=style.REFERENCE_LINE_WIDTH,
                        zorder=4)
@@ -487,11 +563,12 @@ def plot_channel_illustration(
                                 vmax=float(np.percentile(finite_gt, style.DRIFT_ILLUSTRATION_VMAX_PERCENTILE)))
 
     on_index = x_axis == "stimulation"
-    n_cols = (2 if on_index else 3) + len(drawn)
+    n_cols = (2 if on_index else 3) + len(drawn) + (cf.truth is not None)
     style.apply_style()
     w = style.FIG_WIDTHS[style.DRIFT_ILLUSTRATION_WIDTH]
     panel_w = w * (1 - style.DRIFT_ILLUSTRATION_COLORBAR_WIDTH) / n_cols
     footer = style.DRIFT_ILLUSTRATION_LEGEND_FOOTER_HEIGHT if on_index else style.DRIFT_ILLUSTRATION_FOOTER_HEIGHT
+    footer += style.DRIFT_ILLUSTRATION_TRUTH_FOOTER_EXTRA if cf.truth is not None else 0.0
     heights = [a * panel_w for a in style.DRIFT_ILLUSTRATION_ROW_ASPECTS[:1]] + \
               [style.DRIFT_ILLUSTRATION_ROW_ASPECTS[1] * panel_w] * len(rows) + [footer]
     fig = plt.figure(figsize=(w, sum(heights) + style.DECORATION_HEIGHT), layout=style.LAYOUT_ENGINE)
@@ -515,6 +592,10 @@ def plot_channel_illustration(
         _legend_handle("line", text["gt"].format(h=cf.gt_half_width), color=style.CALIBRATION_TARGET_COLOR,
                        lw=style.LINE_WIDTH, ls="--"),
     ]
+    if cf.truth is not None:
+        handles.append(_legend_handle("line", text["truth"], color=style.DRIFT_TRUTH_COLOR,
+                                      lw=style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR,
+                                      ls=style.DRIFT_TRUTH_LINESTYLE))
     off_lo, off_hi = style.DRIFT_OFFSCALE_MARKERS
     handles += [
         _legend_handle("marker", text["measured"], marker="o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE * 0.6),
@@ -530,6 +611,10 @@ def plot_channel_illustration(
         _legend_handle("marker", text["ring"], marker="o", markerfacecolor="none",
                        markeredgecolor=style.NEUTRAL_GREY, ms=style.MARKER_SIZE * 2.2),
     ]
+    if cf.truth is not None:
+        handles.append(_legend_handle("marker", text["diamond"], marker=style.DRIFT_MAP_TRUE_BEST_MARKER,
+                                      markerfacecolor="white", markeredgecolor=style.OUTLINE_COLOR,
+                                      ms=style.MARKER_SIZE * 1.6))
     foot = fig.add_subplot(outer[-1, :])
     foot.axis("off")
     # Legend and caption sit inside the footer without taking part in the layout (their size would collapse the axes).
@@ -539,7 +624,9 @@ def plot_channel_illustration(
         top_note = style.DRIFT_ILLUSTRATION_TOP_NOTE[x_axis].format(w=cf.window)
         caption = textwrap.fill(style.DRIFT_ILLUSTRATION_CAPTION.format(
             top=top_note, h=cf.gt_half_width, w=cf.window, c=100.0 * cf.coverage,
-            scale=style.DRIFT_RESPONSE_SCALE_NOTE[unit_scale]), width=style.DRIFT_CAPTION_WRAP_CHARS)
+            scale=style.DRIFT_RESPONSE_SCALE_NOTE[unit_scale])
+            + ("" if cf.truth is None else " " + style.DRIFT_ILLUSTRATION_TRUTH_NOTE),
+            width=style.DRIFT_CAPTION_WRAP_CHARS)
         foot.text(0.0, 0.0, caption, transform=foot.transAxes, ha="left", va="bottom",
                   fontsize=style.FONT_SIZES["annotation"], in_layout=False)
     fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["illustration"].format(implant=implant_label(cf.implant),
@@ -613,31 +700,78 @@ def plot_forecast_scores(
     *,
     models: Sequence[str] | None = None,
     nominal_coverage: float,
+    groups: Sequence[tuple[str, Sequence[str]]] | None = None,
 ) -> mpl.figure.Figure:
     """Per-model strips of every channel's score (the package's ``fig_forecast``): a dot per channel, a bar per model.
 
     Panels (:data:`style.DRIFT_SCORE_PANELS`): the mean causal-bin log score, the mean relative regret of the picked
-    electrode and the central PIT coverage. The bar is the mean over channels. CRPS is drawn in
+    electrode and the central PIT coverage. The bar is the mean over the row's channels. CRPS is drawn in
     :func:`plot_crps_over_session`.
 
     Args:
         channel_scores: ``channel_scores`` table.
         models: Models in row order; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
         nominal_coverage: Nominal central coverage of the PIT panel (the config's ``scores.pit_coverage``).
+        groups: One row of panels per ``(name, implants)``, its bars the mean over those implants' channels; default
+            one unnamed row of every implant. Synthetic runs put the no-drift scenario in a row of its own.
 
     Returns:
         The figure.
+
+    Raises:
+        ValueError: If a group names no implant of the run.
     """
     table = channel_scores
     order = _ordered_models(list(dict.fromkeys(table["model"])), models)
-    implants = list(dict.fromkeys(table["implant"]))
-    colors = style.implant_colors(implants)
+    all_implants = list(dict.fromkeys(table["implant"]))
+    colors = style.implant_colors(all_implants)
+    rows = [("", all_implants)] if groups is None else [(n, [i for i in all_implants if i in set(m)]) for n, m in groups]
+    empty = [n for n, m in rows if not m]
+    if empty:
+        raise ValueError(f"score groups {empty} name no implant of the run ({all_implants})")
     panels = style.DRIFT_SCORE_PANELS
     width = style.FIG_WIDTHS["wide"]
     aspect = len(order) * style.DRIFT_STRIP_ROW_HEIGHT / (width / len(panels))
-    fig, axes = style.figure("wide", nrows=1, ncols=len(panels), panel_aspect=aspect, sharey=True,
-                             layout=style.LAYOUT_ENGINE, squeeze=False)
-    for ax, (col, key, ref_value) in zip(axes[0], panels):
+    fig, axes = style.figure("wide", nrows=len(rows), ncols=len(panels), panel_aspect=aspect, sharey=True,
+                             sharex="col", layout=style.LAYOUT_ENGINE, squeeze=False)
+    for r, (name, implants) in enumerate(rows):
+        _score_row(axes[r], table[table["implant"].isin(implants)], order, implants, colors, nominal_coverage,
+                   xlabels=r == len(rows) - 1)
+        if name:
+            axes[r, 0].set_title(name, loc="left")
+    handles = [mpl.lines.Line2D([], [], ls="", marker="o", color=colors[i], ms=style.MARKER_SIZE) for i in all_implants]
+    labels = [implant_label(i) for i in all_implants]
+    handles.append(mpl.lines.Line2D([], [], color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH * 3))
+    labels.append(style.DRIFT_MEAN_BAR_LABEL)
+    fig.legend(handles, labels, loc="outside lower center", ncol=len(labels), frameon=False,
+               fontsize=style.FONT_SIZES["legend"])
+    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["scores"])
+    return fig
+
+
+def _score_row(
+    axes: Sequence[mpl.axes.Axes],
+    table: pd.DataFrame,
+    order: Sequence[str],
+    implants: Sequence[str],
+    colors: Mapping[str, str],
+    nominal_coverage: float,
+    *,
+    xlabels: bool,
+) -> None:
+    """One row of :func:`plot_forecast_scores`: the score panels over ``table``'s channels.
+
+    Args:
+        axes: One axes per :data:`style.DRIFT_SCORE_PANELS` entry.
+        table: The row's ``channel_scores`` rows.
+        order: Models, top to bottom.
+        implants: The row's implants (dot offsets within a model's row).
+        colors: Implant -> dot colour (shared by every row).
+        nominal_coverage: Nominal central coverage of the PIT panel.
+        xlabels: Write the x-axis labels (the bottom row only).
+    """
+    panels = style.DRIFT_SCORE_PANELS
+    for ax, (col, key, ref_value) in zip(axes, panels):
         for i, model in enumerate(order):
             d = table[table["model"] == model]
             for j, implant in enumerate(implants):
@@ -657,20 +791,13 @@ def plot_forecast_scores(
             ax.axvline(ref_value, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
         if col == "pit_coverage":
             ax.axvline(nominal_coverage, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
-        label = style.axis_label(key)
-        ax.set_xlabel(label.format(coverage=nominal_coverage) if "{" in label else label)
+        if xlabels:
+            label = style.axis_label(key)
+            ax.set_xlabel(label.format(coverage=nominal_coverage) if "{" in label else label)
         for edge in range(len(order) - 1):
             ax.axhline(edge + 0.5, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, alpha=0.4)
-    axes[0, 0].set_yticks(range(len(order)), [style.model_label(m) for m in order])
-    axes[0, 0].set_ylim(len(order) - 0.5, -0.5)
-    handles = [mpl.lines.Line2D([], [], ls="", marker="o", color=colors[i], ms=style.MARKER_SIZE) for i in implants]
-    labels = [implant_label(i) for i in implants]
-    handles.append(mpl.lines.Line2D([], [], color=style.NEUTRAL_GREY, lw=style.LINE_WIDTH * 3))
-    labels.append(style.DRIFT_MEAN_BAR_LABEL)
-    fig.legend(handles, labels, loc="outside lower center", ncol=len(labels), frameon=False,
-               fontsize=style.FONT_SIZES["legend"])
-    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["scores"])
-    return fig
+    axes[0].set_yticks(range(len(order)), [style.model_label(m) for m in order])
+    axes[0].set_ylim(len(order) - 0.5, -0.5)
 
 
 def _crps_panels(
@@ -836,6 +963,9 @@ def plot_cumulative_regret(
     x_axis: str = "window",
     models: Sequence[str] | None = None,
     pooled_min_fraction: float = style.DRIFT_POOLED_MIN_FRACTION,
+    regret_col: str = "regret_rel",
+    pooled: tuple[str, Sequence[str]] | None = None,
+    groups: Sequence[tuple[str, Sequence[str]]] | None = None,
 ) -> mpl.figure.Figure:
     """Cumulative relative regret of the picked electrode over the forecast windows: one panel per implant, then all.
 
@@ -859,60 +989,84 @@ def plot_cumulative_regret(
         x_axis: ``'window'`` or ``'stimulation'`` (the keys of :data:`style.DRIFT_ILLUSTRATION_X_AXES`).
         models: Models drawn; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
         pooled_min_fraction: Smallest fraction of channels that must reach a forecast number for the pooled panel.
+        regret_col: The ``origins`` column summed: ``'regret_rel'`` (the window ground truth) or, on synthetic runs,
+            ``'regret_true'`` (the exact truth at ``T + 1``; 2026-12-08), which also switches the title and y label.
+        pooled: ``(name, implants)`` pooled in the last panel; default every implant, unnamed. Synthetic runs pool the
+            drift scenarios only, so the no-drift scenario is reported apart.
+        groups: ``[(name, implants), ...]``: draw only pooled panels, one per group, in this order, and no per-implant
+            panel (``pooled`` is then ignored). The synthetic true-regret figure pools every drift scenario in one panel
+            and the no-drift scenario in another (user, 2026-12-08).
 
     Returns:
         The figure.
 
     Raises:
-        ValueError: If ``pooled_min_fraction`` is not in (0, 1], or on an unknown ``x_axis``.
+        ValueError: If ``pooled_min_fraction`` is not in (0, 1], on an unknown ``x_axis``, if ``regret_col`` is not a
+            column of ``origins``, or if ``pooled`` or a group names no implant of ``origins``.
     """
     if not 0.0 < pooled_min_fraction <= 1.0:
         raise ValueError(f"pooled_min_fraction must be in (0, 1], got {pooled_min_fraction}")
+    if regret_col not in origins.columns:
+        raise ValueError(f"origins has no column {regret_col!r}")
+    view, y_key = ("regret", "cum_regret_rel") if regret_col == "regret_rel" else ("regret_true", "cum_regret_true")
     scale = _x_scale(x_axis, window)
     on_window = x_axis == "window"
     order = _ordered_models(list(dict.fromkeys(origins["model"])), models)
     implants = list(dict.fromkeys(origins["implant"]))
-    n_panels = len(implants) + 1
+    per_implant = [] if groups is not None else implants
+    pools: list[tuple[str | None, Sequence[str]]] = (list(groups) if groups is not None
+                                                     else [(None, implants) if pooled is None else pooled])
+    n_panels = len(per_implant) + len(pools)
     fig, axes = style.figure(style.DRIFT_REGRET_WIDTH, nrows=1, ncols=n_panels,
                              panel_aspect=style.DRIFT_REGRET_PANEL_ASPECT, layout=style.LAYOUT_ENGINE, squeeze=False)
     d_all = origins[origins["model"].isin(order)].assign(channel=lambda f: f["implant"] + "|" + f["muscle"])
-    for ax, implant in zip(axes[0], implants):
+    for ax, implant in zip(axes[0], per_implant):
         d = d_all[d_all["implant"] == implant]
         for model in order:
-            piv = d[d["model"] == model].pivot(index="origin", columns="muscle", values="regret_rel").sort_index()
+            piv = d[d["model"] == model].pivot(index="origin", columns="muscle", values=regret_col).sort_index()
             cum = piv.fillna(style.DRIFT_REGRET_UNDEFINED_VALUE).cumsum()      # [K, channels]
             _regret_line(ax, cum, (piv.index.to_numpy() + 1) * scale, model, style.model_label(model))
         ax.set_title(f"{implant_label(implant)} ({d['muscle'].nunique()} channels)")
         ax.set_xlabel(style.axis_label("forecast_window" if on_window else "forecast_stimulation"))
         style.set_integer_xaxis(ax)
-        _undefined_note(ax, d)
-    ax = axes[0, -1]
-    n_channels = d_all["channel"].nunique()
-    for model in order:
-        dm = d_all[d_all["model"] == model].sort_values("origin")
-        dm = dm.assign(k=dm.groupby("channel").cumcount() + 1 if on_window else (dm["origin"] + 1) * scale,
-                       cum=dm["regret_rel"].fillna(style.DRIFT_REGRET_UNDEFINED_VALUE).groupby(dm["channel"]).cumsum())
-        piv = dm.pivot(index="k", columns="channel", values="cum").sort_index()  # [k, channels], NaN past a channel's end
-        keep = piv.notna().sum(axis=1) >= pooled_min_fraction * n_channels
-        _regret_line(ax, piv[keep], piv.index.to_numpy()[keep.to_numpy()], model, None)
-    ax.set_title((style.DRIFT_POOLED_TITLE if on_window else style.DRIFT_POOLED_TITLE_STIMULATION).format(n=n_channels))
-    ax.set_xlabel(style.axis_label("forecast_number" if on_window else "forecast_stimulation_pooled").format(
-        pct=100.0 * pooled_min_fraction))
-    style.set_integer_xaxis(ax)
-    _undefined_note(ax, d_all)
-    axes[0, 0].set_ylabel(style.axis_label("cum_regret_rel"))
+        _undefined_note(ax, d, regret_col)
+    for ax, (name, members) in zip(axes[0, len(per_implant):], pools):
+        d_pool = d_all[d_all["implant"].isin(list(members))]
+        if d_pool.empty:
+            raise ValueError(f"pooled implants {list(members)} are not in origins ({implants})")
+        n_channels = d_pool["channel"].nunique()
+        for model in order:
+            dm = d_pool[d_pool["model"] == model].sort_values("origin")
+            dm = dm.assign(k=dm.groupby("channel").cumcount() + 1 if on_window else (dm["origin"] + 1) * scale,
+                           cum=dm[regret_col].fillna(style.DRIFT_REGRET_UNDEFINED_VALUE).groupby(dm["channel"]).cumsum())
+            piv = dm.pivot(index="k", columns="channel", values="cum").sort_index()  # [k, channels], NaN past its end
+            keep = piv.notna().sum(axis=1) >= pooled_min_fraction * n_channels
+            _regret_line(ax, piv[keep], piv.index.to_numpy()[keep.to_numpy()], model,
+                         style.model_label(model) if not per_implant and ax is axes[0, 0] else None)
+        if name is None:
+            title = (style.DRIFT_POOLED_TITLE if on_window else style.DRIFT_POOLED_TITLE_STIMULATION).format(
+                n=n_channels)
+        else:
+            title = (style.DRIFT_POOLED_GROUP_TITLE if on_window else style.DRIFT_POOLED_GROUP_TITLE_STIMULATION).format(
+                name=name, n=n_channels)
+        ax.set_title(title)
+        ax.set_xlabel(style.axis_label("forecast_number" if on_window else "forecast_stimulation_pooled").format(
+            pct=100.0 * pooled_min_fraction))
+        style.set_integer_xaxis(ax)
+        _undefined_note(ax, d_pool, regret_col)
+    axes[0, 0].set_ylabel(style.axis_label(y_key))
     handles, labels = axes[0, 0].get_legend_handles_labels()
     handles.append(mpl.patches.Patch(color=style.NEUTRAL_GREY, alpha=style.BAND_ALPHA))
     labels.append(style.DRIFT_SE_BAND_LABEL)
     fig.legend(handles, labels, loc="outside lower center", ncol=min(len(labels), style.DRIFT_LEGEND_MAX_COLUMNS),
                frameon=False, fontsize=style.FONT_SIZES["legend"])
-    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["regret"])
+    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES[view])
     return fig
 
 
-def _undefined_note(ax: mpl.axes.Axes, d: pd.DataFrame) -> None:
-    """Count the picks without a ground truth (NaN regret) in the panel's corner, if any."""
-    n_undefined = int(d["regret_rel"].isna().sum())
+def _undefined_note(ax: mpl.axes.Axes, d: pd.DataFrame, regret_col: str = "regret_rel") -> None:
+    """Count the picks without a ground truth (NaN ``regret_col``) in the panel's corner, if any."""
+    n_undefined = int(d[regret_col].isna().sum())
     if n_undefined:
         ax.text(0.02, 0.96, style.DRIFT_REGRET_UNDEFINED_NOTE.format(n=n_undefined), transform=ax.transAxes,
                 ha="left", va="top", fontsize=style.FONT_SIZES["annotation"], in_layout=False)

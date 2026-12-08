@@ -69,7 +69,7 @@ experiment: drift_synthetic_noise
 implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
 response: evoked
 data_root: ./data
-output_root: output/drift_synthetic
+output_root: output/neural-drift/drift-synthetic
 tag: a3_noise
 seed: 42
 use_fitted_noise: false     # true = refit from the in-vivo channels in this run (see the amendment)
@@ -85,7 +85,8 @@ estimator:
 pass_rule:
   synthetic_quantiles: [0.05, 0.95]
 synthetic:
-  n_draws: 20
+  n_draws: 20              # draws KEPT per scenario (user, 2026-12-08), whatever the number dropped
+  max_draws: 60            # draw indices a scenario may try before it fails loudly
   session_length: 960        # one rat1 / rat2 session (15 hits per electrode); every in-vivo session is <= this long except rat3
   n_electrodes_side: 8       # the spinal 8 x 8 array
   protocols: [sweeps, shuffle]
@@ -129,18 +130,27 @@ synthetic:
     migration:
       type: migration
       t_jump: 480            # stimulations
-      target_correlation: 0.8          # Pearson correlation of the post-jump map with the j = 0 map over the electrodes
-      correlation_tolerance: 0.02      # the correlation jumps when an electrode changes territory: accept within this of the target
-      direction_tries: 16              # directions drawn in turn until one lands within the tolerance; none -> the draw is dropped
-      bisect_iterations: 40
+      # Jump magnitude in electrodes, r ~ LogNormal(jump_log_mean, jump_log_sd) per draw (2026-12-08; replaces the
+      # target map correlation 0.8, which gave median 1.0-electrode moves). Fitted (scipy lognorm, loc 0) to the A2
+      # best-electrode displacements of the 32 full-span in-vivo channels that moved >= 1 electrode
+      # (drift-diagnostics/spinal/baseline/tables/drift_magnitude.csv, 192-stimulation blocks): median 2.4, 90th pct 5.1.
+      jump_log_mean: 0.871
+      jump_log_sd: 0.592
+      direction_tries: 16    # directions drawn in turn until one leaves room for the jump; none -> the draw is replaced
       walk_step: 0.1         # electrodes per move
       walk_every: 64         # stimulations between moves
       margin: 0.5            # electrodes; parent centres stay this far inside the array
+      min_effect_electrodes: 1.0   # declared minimum effect (2026-12-08): the true best electrode moves >= 1 electrode
+                                   # between the first and last stimulation, else the draw is replaced
     swap_fast:
       type: swap
       t_cross: 480
       width: 64              # about one window
+      min_effect_electrodes: 1.0   # declared minimum effect (2026-12-08): the true best electrode moves >= 1 electrode
+                                   # between the first and last stimulation, else the draw is replaced
     swap_slow:
       type: swap
       t_cross: 480
       width: 480
+      min_effect_electrodes: 1.0   # declared minimum effect (2026-12-08): the true best electrode moves >= 1 electrode
+                                   # between the first and last stimulation, else the draw is replaced

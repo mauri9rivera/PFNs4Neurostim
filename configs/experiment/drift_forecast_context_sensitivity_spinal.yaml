@@ -18,7 +18,7 @@
 # a model is fitted on the kept stimulations of windows <= k only. Everything scored is unchanged from the baseline run:
 # the target is EVERY stimulation of window k + 1, the electrode choice is the argmax over all 64 electrodes, and the
 # ground truth is the +-128-stimulation hit mean. So summed CRPS, regret and PIT are directly comparable across n, and
-# include_full_array adds the whole-array cells (n = 64; the same cell identities as output/drift/spinal/baseline, so
+# include_full_array adds the whole-array cells (n = 64; the same cell identities as output/neural-drift/spinal-drift/baseline, so
 # they are cache hits, not refits).
 #
 # Draws. n_draws Sobol draws per n: the draw-to-draw spread is real sampling variance here (unlike the whole-array run,
@@ -44,7 +44,7 @@ implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
 muscles: null
 response: evoked
 data_root: ./data
-output_root: output/drift
+output_root: output/neural-drift/spinal-drift
 cells_root: output/cells
 tag: context_sensitivity
 seed: 42

@@ -427,7 +427,8 @@ def run(cfg: DriftNoiseConfig, sessions: Mapping[str, Any] | None = None) -> dic
     null_keys = [f"synth_{name}_{protocol}" for name in _null_scenarios(block) for protocol in block["protocols"]]
     declared = dict(block["noise"])
     n_extreme = int(est["n_extreme"])
-    # The whole block is built, so the null channels are the draws that survive every scenario's feasibility check.
+    # The whole block is built; each scenario keeps n_draws draws (a dropped draw is replaced in its scenario only,
+    # 2026-12-08), so the null channels are draws 0 .. n_draws - 1.
     first = sd.build_sessions(block, seed)
     fit = fit_noise_block(invivo, floor_electrode_level({k: first[k] for k in null_keys}, n_extreme))
     invivo_median_snr = float(invivo.loc[invivo["status"] == "ok", "snr_db"].median())
@@ -449,7 +450,8 @@ def run(cfg: DriftNoiseConfig, sessions: Mapping[str, Any] | None = None) -> dic
         "sigma_fit": fit_detail,
         "noise_used": noise_used, "noise_declared": declared,
         "declared_matches_fit": all(math.isclose(float(declared[k]), fit[k], rel_tol=1e-3) for k in fit),
-        "cohort": sd.COHORT, "n_draws_kept": len(kept), "draws_dropped": {str(k): v for k, v in dropped.items()},
+        "cohort": sd.COHORT, "n_draws_kept": {name: len(v) for name, v in kept.items()},
+        "draws_dropped": {name: {str(k): v for k, v in d.items()} for name, d in dropped.items()},
         "invivo_trial_counts": {name: {"n_stim": int(g["n_stim"].iloc[0]), "hits_median": float(g["hits_median"].median())}
                                 for name, g in invivo.groupby("implant", sort=False)},
     }
