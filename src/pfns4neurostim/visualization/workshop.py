@@ -632,7 +632,7 @@ def compute_task_maps(cfg: dict[str, Any]) -> str:
         out[f"mean_{model}"] = np.asarray(traj["y_pred"], dtype=float)                                # [N]
         out[f"queried_{model}"] = np.asarray(traj["observed_indices"], dtype=int)                     # [t]
         out[f"r2_{model}"] = float(res.row["r2"])
-        out[f"version_{model}"] = model_version(model)
+        out[f"version_{model}"] = model_version(model, bench["model_params"].get(model, {}))
         out[f"acq_{model}"] = str(acq["type"])
     path = str(cfg["cache"])
     os.makedirs(os.path.dirname(path), exist_ok=True)

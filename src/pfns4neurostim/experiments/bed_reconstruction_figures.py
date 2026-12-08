@@ -555,7 +555,7 @@ def _checked_recons(run_dir: str, raw: Mapping[str, Any], run_meta: Mapping[str,
     run_recons = [r for r in raw["reconstructors"] if r in set(cells["reconstructor"])]
     recons = [r for r in run_recons if wanted is None or r in wanted]
     recorded = run_meta.get("model_versions", {})
-    changed = [r for r in recons if r in recorded and recorded[r] != _version(r)]
+    changed = [r for r in recons if r in recorded and recorded[r] != _version(raw, r)]
     if changed:
         raise RuntimeError(f"{run_dir}: reconstructor version(s) changed since the run ({changed}); the refit would not "
                            "reproduce the stored scores (G2). Rerun the reconstruction first.")
@@ -661,7 +661,7 @@ def _elpd_task(job: dict[str, Any]) -> list[dict[str, Any]]:
                         "lpd_mean": float(lpd.mean()), "lpd_sum": float(lpd.sum()), "n_trials": int(lpd.size),
                         "n_floored": scored.n_floored, "n_neginf": scored.n_neginf,
                         "floor_nats": float(job["floor_nats"]), "density_rule": DENSITY_RULE,
-                        "model_version": _version(c["reconstructor"]), "seq_hash": _sequence_fingerprint(rows)})
+                        "model_version": _version(cfg.raw, c["reconstructor"]), "seq_hash": _sequence_fingerprint(rows)})
     print(f"[bed_reconstruction] elpd {task_id}: {len(out)} row(s)", flush=True)
     return out
 
@@ -711,7 +711,7 @@ def write_elpd(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, An
              and set(table["floor_nats"].astype(float)) == {floor}
              and set(table["density_rule"].astype(str)) == {DENSITY_RULE}
              and sorted(table["frac"].unique().tolist()) == fracs
-             and all(_version(r) == v for r, v in table[["reconstructor", "model_version"]].drop_duplicates()
+             and all(_version(raw, r) == v for r, v in table[["reconstructor", "model_version"]].drop_duplicates()
                      .itertuples(index=False))
              and len(table) == len(want) * len(fracs)
              and {(str(r.task_id), int(r.rep), str(r.design_label), str(r.reconstructor), str(r.seq_hash))
@@ -823,12 +823,12 @@ def _waveform_task(job: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict
     return errors, maps
 
 
-def _waveform_fingerprint(sel: pd.DataFrame, seqs: pd.DataFrame, block: Mapping[str, Any]) -> str:
+def _waveform_fingerprint(sel: pd.DataFrame, seqs: pd.DataFrame, block: Mapping[str, Any], raw: Mapping[str, Any]) -> str:
     """Hash of what the waveform tables depend on: the selected cells and their sequences, model versions, the block."""
     from .bed_reconstruction import _version  # noqa: PLC0415
 
     parts = sorted(
-        f"{c.task_id}|{int(c.rep)}|{c.design_label}|{c.reconstructor}|{_version(c.reconstructor)}|"
+        f"{c.task_id}|{int(c.rep)}|{c.design_label}|{c.reconstructor}|{_version(raw, c.reconstructor)}|"
         + _sequence_fingerprint(seqs[(seqs["task_id"] == c.task_id) & (seqs["rep"] == c.rep)
                                      & (seqs["design_label"] == c.design_label)])
         for c in sel.itertuples())
@@ -896,7 +896,7 @@ def write_waveform_curves(run_dir: str, resolved: Mapping[str, Any], block: Mapp
     pick = dict(zip(best["reconstructor"].astype(str), best["design_label"].astype(str)))
     keep = [pick.get(str(r)) == str(lab) for r, lab in zip(cells["reconstructor"], cells["design_label"])]
     sel = cells[keep][["task_id", "rep", "design_label", "reconstructor"]].drop_duplicates()
-    fp = _waveform_fingerprint(sel, tables["sequences"], block)
+    fp = _waveform_fingerprint(sel, tables["sequences"], block, raw)
     paths = {k: os.path.join(tdir, f) for k, f in (("errors", WAVEFORM_ERRORS_TABLE), ("maps", WAVEFORM_MAPS_TABLE),
                                                    ("fp", WAVEFORM_FINGERPRINT))}
     fresh = all(os.path.isfile(p) for p in paths.values())

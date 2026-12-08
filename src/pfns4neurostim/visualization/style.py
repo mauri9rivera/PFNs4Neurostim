@@ -472,6 +472,7 @@ MODEL_ORDER: tuple[str, ...] = (
     "mitra",
     "tabpfn_v2_5_t",  # drift forecasters (Hyp E, 2026-11-25): appended after the PFN members so no colour moves
     "tabpfn_recency",
+    "tabpfn_v2_5_rcft",  # TabPFN-2.5 finetuned on the recruitment-curve prior (2026-12-07): after the PFN members, so no colour moves
     "random",
     "persistence",
     "boltzmann",  # parametric comparator of the NINDS TMS reconstruction (Hyp D, 2026-11-26); grey, moves no colour
@@ -505,6 +506,8 @@ _MODEL_SPECS: dict[str, tuple[str, Linestyle, str, str, int]] = {
     # without time / with an additive time term / with a forgetting kernel; the per-electrode recent mean (grey).
     "tabpfn_v2_5_t": ("TabPFN-2.5 + t", "-", "o", "pfn", 5),
     "tabpfn_recency": ("TabPFN-recency", "-", "v", "pfn", 3),
+    # TabPFN-2.5 finetuned on the synthetic recruitment-curve prior (Hyp D exploratory arm, ``models/pfn/finetune``).
+    "tabpfn_v2_5_rcft": ("TabPFN-2.5-RC", "-", "8", "pfn", 4),
     "gp_static": ("GP static", "--", "s", "gp", 4),
     "gp_drift": ("GP drift", (0, (5, 1.5, 1, 1.5)), "D", "gp", 4),
     "gp_forget": ("GP forget", (0, (1, 1)), "^", "gp", 4),

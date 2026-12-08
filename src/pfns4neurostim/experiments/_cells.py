@@ -10,7 +10,7 @@ from ..data.channels import ChannelData
 from ..data.ground_truth import ground_truth_instances, split_half_reliability
 from ..evaluation.results import TidyRow
 from ..models.pfn.bar_acquisition import BAR_ACQUISITIONS, DEFAULT_ACQUISITION_FORM
-from ..models.registry import MODEL_REGISTRY, model_version
+from ..models.registry import MODEL_REGISTRY, identity_params, model_version
 from ..seeding import rng_for
 
 __all__ = ["cell_identity", "row_from_payload", "count_channels", "gt_instances", "RETIRED_ROW_FIELDS"]
@@ -83,7 +83,8 @@ def cell_identity(
         "emg": channel.emg,
         "model": model,
         "model_version": model_version(model, cfg.model_params.get(model)),
-        "model_params": {k: v for k, v in cfg.model_params.get(model, {}).items() if k != "acquisition_form"},
+        "model_params": {k: v for k, v in identity_params(model, cfg.model_params.get(model, {})).items()
+                         if k != "acquisition_form"},
         "device": cfg.device,
         "acq_type": acq.type,
         "acq_params_resolved": {

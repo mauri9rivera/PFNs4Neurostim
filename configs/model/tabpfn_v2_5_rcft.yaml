@@ -7,3 +7,5 @@ params:
   device: null       # per-model override of the experiment `device`
   n_estimators: 1
   checkpoint: null   # REQUIRED: path of the finetuned checkpoint (set with --set model_params.tabpfn_v2_5_rcft.checkpoint=<path>)
+  forgetting_probe: false   # the guard: inputs with more than one feature raise. Only the forgetting check (plan Step 9) sets true;
+                            # it changes nothing for one-dimensional inputs, so it stays out of model_version but in the cell identity

@@ -134,10 +134,12 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   deviation; the loop only clips standardised query targets to the bar support. Checkpoints are TabPFN's own file
   format plus `model_version` (12-hex weights hash) and run metadata; registry row `tabpfn_v2_5_rcft` takes
   `checkpoint:` and its `model_version(name, params)` carries the hash. Real-checkpoint GPU smoke: about 0.3 s per
-  training task. Still to wire before Step 8: `bed_reconstruction.py` and `workshop.py` call `model_version(key)`
-  without params (they raise for this row), `style.py` has no entry for it, and the plan risk 3 guard (refuse more
-  than one input feature unless `forgetting_probe: true`) is not implemented. On GPU a step the gradient scaler
-  skips (inf gradient) is logged with `step_skipped = 1`.*
+  training task. On GPU a step the gradient scaler skips (inf gradient) is logged with `step_skipped = 1`.
+  Wired before Step 8 (2026-12-08): `bed_reconstruction.py`, its figures and `workshop.py` pass the model params to
+  `model_version`; cache identities drop the checkpoint path and keep the weights hash; `style.py` entry
+  `TabPFN-2.5-RC` (solid, PFN-family derived colour, kept by the user); the plan risk 3 guard
+  (`OneDimensionalTabPFNSurrogate`) refuses more than one input feature unless `forgetting_probe: true`, which is
+  in the cell identity but not in `model_version`.*
   - A custom meta-training loop over many small tasks. `FinetunedTabPFNRegressor.fit` takes one (X, y) and chunks it at
     random, so it cannot be used.
   - Reuses from TabPFN 6.3.2:

@@ -136,3 +136,11 @@ def test_knob_wording() -> None:
     assert style.knob_x_label("k6_failure", "level").startswith("Failed electrodes")
     assert style.KNOB_X_AXIS["k2_global"] == style.KNOB_X_AXIS["k2_channel"] == "achieved_snr_db"
     assert style.knob_x_label("k2_channel", "achieved_snr_db") == style.axis_label("achieved_snr_db")
+
+
+def test_finetuned_row_has_a_derived_pfn_style() -> None:
+    """The finetuned TabPFN-2.5 row is a derived PFN colour (never a literal), solid, with a compact code-like label."""
+    st = style.MODEL_STYLES["tabpfn_v2_5_rcft"]
+    assert st.family == "pfn" and st.label == "TabPFN-2.5-RC" and st.linestyle == "-"
+    assert st.color != style.model_color("tabpfn_v2_5")
+    assert style.perceptual_distance(st.color, style.model_color("tabpfn_v2_5")) >= MIN_ANCHOR_DELTA_E

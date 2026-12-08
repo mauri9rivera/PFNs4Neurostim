@@ -36,7 +36,7 @@ import importlib
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -52,7 +52,7 @@ from ..evaluation import shards as _shards
 from ..evaluation.bed_logging import BED_LOG_MODES, configure_bed_logging, device_banner
 from ..evaluation.cache import CellStore, cell_key
 from ..models.fantasy import GP_CLOSED_FORM_ESTIMATOR, GP_CLOSED_FORM_UNUSED_PARAMS, uses_gp_closed_form
-from ..models.registry import MODEL_REGISTRY, build_surrogate, model_version
+from ..models.registry import MODEL_REGISTRY, build_surrogate, identity_params, model_version
 from ..seeding import rng_for, set_seed
 
 __all__ = ["TASK_BUILDERS", "BedReconstructionConfig", "DesignCell", "load_bed_reconstruction_config", "build_tasks",
@@ -311,10 +311,15 @@ def select_tasks(tasks: Sequence[ReconTask], select: dict[str, Any], max_tasks: 
 # ---------------------------------------------------------------------------
 # Cells
 # ---------------------------------------------------------------------------
+def _raw_model_params(raw: Mapping[str, Any], model: str) -> dict[str, Any]:
+    """Constructor params of a registry model in a resolved config: its group's ``params``, then ``model_params``."""
+    group = dict(_load_group("model", model).get("params") or {})
+    return {**group, **dict((raw["model_params"] or {}).get(model) or {})}
+
+
 def _model_params(cfg: BedReconstructionConfig, model: str) -> dict[str, Any]:
     """Constructor params of a registry model: its config group's ``params``, then ``model_params`` overrides."""
-    group = dict(_load_group("model", model).get("params") or {})
-    return {**group, **dict((cfg.raw["model_params"] or {}).get(model) or {})}
+    return _raw_model_params(cfg.raw, model)
 
 
 def _build(cfg: BedReconstructionConfig, key: str) -> Any:
@@ -326,8 +331,19 @@ def _build(cfg: BedReconstructionConfig, key: str) -> Any:
     return build_surrogate(key, device=device, **params)
 
 
-def _version(key: str) -> str:
-    return rc.BASELINE_RECONSTRUCTORS[key][0] if key in rc.BASELINE_RECONSTRUCTORS else model_version(key)
+def _version(raw: Mapping[str, Any], key: str) -> str:
+    """Version string of a reconstructor or design model, from a resolved config (``cfg.raw`` or the run's config.yaml).
+
+    A file-versioned row (the finetuned checkpoint) reads its params, so its string carries the weights hash.
+    """
+    if key in rc.BASELINE_RECONSTRUCTORS:
+        return rc.BASELINE_RECONSTRUCTORS[key][0]
+    return model_version(key, _raw_model_params(raw, key))
+
+
+def _identity_params(key: str, params: dict[str, Any]) -> dict[str, Any]:
+    """The params of a cache identity: everything that can change a result, without ``device`` (kept in its own key)."""
+    return {k: v for k, v in identity_params(key, params).items() if k != "device"}
 
 
 @dataclass(frozen=True)
@@ -382,8 +398,8 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
     if d["kind"] == "level_greedy":
         params = _model_params(cfg, cell.model)
         identity.update({"rule": dict(d["rule"]), "design_model": cell.model,
-                         "design_model_version": model_version(cell.model),
-                         "design_model_params": {k: v for k, v in params.items() if k != "device"},
+                         "design_model_version": model_version(cell.model, params),
+                         "design_model_params": _identity_params(cell.model, params),
                          "device": params.get("device") or str(cfg.raw["device"]),
                          "online_y_scaler": cfg.raw["online_y_scaler"]})
         return identity
@@ -391,8 +407,8 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
                      "n_init": int(cfg.raw["n_init"]), "rep": int(cell.rep), "design_model": cell.model})
     if cell.model is not None:
         params = _model_params(cfg, cell.model)
-        identity.update({"design_model_version": model_version(cell.model),
-                         "design_model_params": {k: v for k, v in params.items() if k != "device"},
+        identity.update({"design_model_version": model_version(cell.model, params),
+                         "design_model_params": _identity_params(cell.model, params),
                          "device": params.get("device") or str(cfg.raw["device"]),
                          "online_y_scaler": cfg.raw["online_y_scaler"]})
     return identity
@@ -401,12 +417,12 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
 def _recon_identity(cfg: BedReconstructionConfig, design_identity: dict[str, Any], recon: str) -> dict[str, Any]:
     """Everything that can change a reconstruction cell's readouts."""
     identity = {**design_identity, "experiment": _RECON_EXPERIMENT, "design_key": cell_key(design_identity),
-                "reconstructor": recon, "reconstructor_version": _version(recon),
+                "reconstructor": recon, "reconstructor_version": _version(cfg.raw, recon),
                 "recon_online_y_scaler": cfg.raw["online_y_scaler"],
                 "readouts": list(cfg.raw["readouts"]["names"]), "min_sites": int(cfg.raw["readouts"]["min_sites"])}
     if recon in MODEL_REGISTRY:
         params = _model_params(cfg, recon)
-        identity["reconstructor_params"] = {k: v for k, v in params.items() if k != "device"}
+        identity["reconstructor_params"] = _identity_params(recon, params)
         identity["recon_device"] = params.get("device") or str(cfg.raw["device"])
     return identity
 
@@ -454,8 +470,8 @@ def _cell_columns(task: ReconTask, split: rc.TaskSplit, cell: DesignCell, recon:
     return {"task_id": task.task_id, "dataset": task.dataset, **{k: v for k, v in task.meta.items()},
             "rep": -1 if cell.rep is None else int(cell.rep), "design": d["name"], "design_kind": d["kind"],
             "design_label": cell.label, "acq_type": acq, "design_model": cell.model,
-            "design_model_version": model_version(cell.model) if cell.model else None,
-            "reconstructor": recon, "reconstructor_version": _version(recon),
+            "design_model_version": _version(cfg.raw, cell.model) if cell.model else None,
+            "reconstructor": recon, "reconstructor_version": _version(cfg.raw, recon),
             "online_y_scaler": cfg.raw["online_y_scaler"], "requery": bool(cfg.raw["requery"]),
             "n_heldout": int(split.held_out.size), "n_pool": int(split.pool.size)}
 
@@ -594,7 +610,7 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
     resolved = copy.deepcopy(cfg.raw)
     resolved["resolved"] = {
         "n_tasks": len(tasks), "task_ids": [t.task_id for t in tasks],
-        "model_versions": {k: _version(k) for k in sorted({*cfg.raw["reconstructors"],
+        "model_versions": {k: _version(cfg.raw, k) for k in sorted({*cfg.raw["reconstructors"],
                                                            *(m for d in cfg.designs() if d["kind"] in ("active", "level_greedy")
                                                              for m in (d["models"] or []))})},
         "acquisitions": {d["name"]: _acquisition_block(d) for d in cfg.designs() if d["kind"] == "active"},

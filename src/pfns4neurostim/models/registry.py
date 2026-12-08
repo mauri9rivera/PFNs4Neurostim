@@ -20,6 +20,7 @@ __all__ = [
     "MODEL_REGISTRY",
     "build_surrogate",
     "model_version",
+    "identity_params",
     "available_models",
     "STRESS_COMPARATORS",
 ]
@@ -113,7 +114,7 @@ def _rcft_version(params: Mapping[str, Any]) -> str:
 
 
 def _build_tabpfn_v2_5_rcft(device: str = "cpu", n_estimators: int = 1, acquisition_form: str = "bars",
-                            checkpoint: Optional[str] = None, **kwargs: Any) -> Any:
+                            checkpoint: Optional[str] = None, forgetting_probe: bool = False, **kwargs: Any) -> Any:
     """Construct the TabPFN v2.5 surrogate carrying the recruitment-curve finetuned weights.
 
     Built by :func:`_build_tabpfn_v2_5` on the checkpoint (``n_estimators`` 1 at prediction, same acquisition form),
@@ -124,18 +125,24 @@ def _build_tabpfn_v2_5_rcft(device: str = "cpu", n_estimators: int = 1, acquisit
         n_estimators: Ensemble members; 1 as for the off-the-shelf row.
         acquisition_form: ``'bars'`` or ``'moments'``.
         checkpoint: Path of a checkpoint written by ``save_checkpoint`` (required; ``None`` raises).
+        forgetting_probe: Lift the one-feature guard (finetuning plan, Risk 3). Only the forgetting check (Step 9) sets it;
+            it changes nothing numerically for one-dimensional inputs, and is required to run at all on more.
         **kwargs: Forwarded to ``TabPFNRegressor``.
 
     Returns:
-        A ``TabPFNSurrogate`` wrapping a ``TabPFNRegressor`` that loads the checkpoint.
+        A ``OneDimensionalTabPFNSurrogate`` (a ``TabPFNSurrogate`` that refuses multi-feature inputs unless
+        ``forgetting_probe``) wrapping a ``TabPFNRegressor`` that loads the checkpoint.
     """
     from .pfn.finetune.checkpoint import checkpoint_hash  # noqa: PLC0415 - heavy import, load on demand
+    from .pfn.finetune.surrogate import OneDimensionalTabPFNSurrogate  # noqa: PLC0415 - heavy import, load on demand
 
     path = _rcft_checkpoint({"checkpoint": checkpoint})
     checkpoint_hash(path, verify=True)  # raises if the file's weights no longer match the hash it stores
     kwargs.setdefault("inference_config", dict(FINETUNED_INFERENCE_CONFIG))
-    return _build_tabpfn_v2_5(device=device, n_estimators=n_estimators, acquisition_form=acquisition_form,
-                              model_path=path, **kwargs)
+    built = _build_tabpfn_v2_5(device=device, n_estimators=n_estimators, acquisition_form=acquisition_form,
+                               model_path=path, **kwargs)
+    return OneDimensionalTabPFNSurrogate(built._model, acquisition_form=built.acquisition_form,
+                                         forgetting_probe=forgetting_probe)
 
 
 def _build_gp_mll(
@@ -597,6 +604,24 @@ def model_version(name: str, params: Optional[Mapping[str, Any]] = None) -> str:
         raise ValueError(f"The version of {name!r} depends on its model params (its checkpoint): "
                          f"call model_version({name!r}, params).")
     return spec.version_fn(params)
+
+
+def identity_params(name: str, params: Mapping[str, Any]) -> dict[str, Any]:
+    """The model params that belong in a cache identity: the ones that can change a result.
+
+    A row whose version depends on its params (``ModelSpec.version_fn``) already carries the checkpoint's weights hash
+    in ``model_version``, so the checkpoint *path* is dropped: the same weights on another machine keep their cached
+    cells, and different weights never share one.
+
+    Args:
+        name: Canonical model key.
+        params: The model's config parameters.
+
+    Returns:
+        A copy of ``params`` without the ``checkpoint`` path of a versioned-by-file row.
+    """
+    drop = ("checkpoint",) if name in MODEL_REGISTRY and MODEL_REGISTRY[name].version_fn is not None else ()
+    return {k: v for k, v in params.items() if k not in drop}
 
 
 def available_models() -> list[str]:
