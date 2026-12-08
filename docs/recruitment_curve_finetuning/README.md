@@ -16,7 +16,7 @@ This folder is the map for everything this branch adds. Start here, then read th
 | What to build, in what order, and when to stop | [plan.md](plan.md): steps, the minimal first version, gates |
 | How the synthetic recruitment curves are drawn | [generator_spec.md](generator_spec.md): every generator axis, its proposed range and its switch |
 | How design choices will be ranked by epiplexity | [generator_spec.md § Epiplexity hooks](generator_spec.md#epiplexity-hooks) and [plan.md, Stage 3](plan.md#stage-3--epiplexity-ablations-of-the-generator) |
-| Why a setting is what it is (who decided what, when) | [decisions_2026-12-07.md](decisions_2026-12-07.md): the three question sessions, verbatim answers |
+| Why a setting is what it is (who decided what, when) | [decisions_2026-12-07.md](decisions_2026-12-07.md): the three question sessions, verbatim answers; [decisions_2026-12-08.md](decisions_2026-12-08.md): the Step 7 test set, metrics and the no-margin decision |
 | Where each new file will live | [Module map](#module-map-planned), below |
 | The original idea, evidence tables and literature | `.research_assistant/docs/ideas/tfm-finetuning-recruitment-curves.md` (main checkout; gitignored) |
 

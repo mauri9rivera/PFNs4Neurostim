@@ -1,21 +1,28 @@
-"""Finetune TabPFN-2.5 on the synthetic recruitment-curve prior (finetuning plan Step 6; Hyp D exploratory arm).
+"""Finetune TabPFN-2.5 on the synthetic recruitment-curve prior and score it on a held-out test set (plan Steps 6-7).
 
-Two subcommands, each with ``--config`` and dotted ``--set`` overrides (one-line commands)::
+Three subcommands, each with ``--config`` and dotted ``--set`` overrides (one-line commands)::
 
     python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml
     python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetune_recruitment_mvp.yaml --set finetune.learning_rate=3.0e-7
+    python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetune_recruitment_mvp.yaml --set evaluate.checkpoint=<path>
 
-``generate`` writes the train and validation shards of the generator named by ``generator_config:`` (a plain YAML read
-by path, never composed and never reachable by ``--set``) to ``<shard_root>/<generator_id>/``. ``finetune`` trains on
-those shards (:func:`pfns4neurostim.models.pfn.finetune.loop.finetune`) and writes its logs, the best and the final
-checkpoint to the run directory ``<output_root>/<generator_id>/<tag>/`` next to the resolved config (``config.yaml``:
-generator id, base model and its ``model_version``, and for ``finetune`` the paths and weight hashes of the result).
-Nothing is overwritten unless ``--overwrite`` is given, and ``finetune`` refuses shards whose generator id differs from
-the one computed from ``generator_config``.
+``generate`` writes the train and validation shards of the generator named by ``generator_config:`` to
+``<shard_root>/<generator_id>/`` and the test shards of the generator named by ``test_generator_config:`` to its own
+``<shard_root>/<test_generator_id>/`` (both plain YAMLs read by path, never composed and never reachable by ``--set``).
+``finetune`` trains on the train shards (:func:`pfns4neurostim.models.pfn.finetune.loop.finetune`) and writes its logs,
+the best and the final checkpoint to the run directory ``<output_root>/<generator_id>/<tag>/`` next to the resolved
+config (``config.yaml``: generator id, base model and its ``model_version``, and the paths and weight hashes of the
+result). ``evaluate`` scores every model of ``evaluate.models`` on the test shards with
+:func:`pfns4neurostim.evaluation.recruitment_test.score_task` and writes ``tidy.csv`` (one row per task and model, every
+metric) and ``summary.csv`` (per model, context size and metric: mean and percentile-bootstrap CI over tasks, with the
+number of tasks excluded from a metric) to ``<run_dir>/evaluate/``. No pass/fail margin: the table is the output.
+Nothing is overwritten unless ``--overwrite`` is given, and ``finetune`` and ``evaluate`` refuse shards whose generator
+id differs from the one computed from their generator config.
 
-Config keys: ``experiment`` (``finetune_recruitment``), ``tag``, ``generator_config``, ``shard_root``, ``output_root``,
-``base_model``, ``shards`` (``n_train``, ``n_validation``, ``shard_size``) and the ``finetune`` block, one key per
-:class:`~pfns4neurostim.models.pfn.finetune.loop.FinetuneConfig` field (``learning_rate`` has no default anywhere).
+Config keys: ``experiment`` (``finetune_recruitment``), ``tag``, ``generator_config``, ``test_generator_config``,
+``shard_root``, ``output_root``, ``base_model``, ``shards`` (``n_train``, ``n_validation``, ``n_test``, ``shard_size``),
+the ``finetune`` block (one key per :class:`~pfns4neurostim.models.pfn.finetune.loop.FinetuneConfig` field;
+``learning_rate`` has no default anywhere) and the ``evaluate`` block (:class:`EvaluateConfig`).
 """
 from __future__ import annotations
 
@@ -23,43 +30,97 @@ import argparse
 import dataclasses
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
+import numpy as np
+import pandas as pd
 import yaml
 
-from pfns4neurostim.config import apply_overrides
+from pfns4neurostim.config import _load_group, apply_overrides
+from pfns4neurostim.data.preprocessing import ONLINE_Y_MODES
 from pfns4neurostim.data.recruitment_prior.generator import generator_id
-from pfns4neurostim.data.recruitment_prior.shards import COMPLETE_NAME, CONFIG_NAME, write_shards
+from pfns4neurostim.data.recruitment_prior.placement import FIXED_REGIME
+from pfns4neurostim.data.recruitment_prior.shards import COMPLETE_NAME, CONFIG_NAME, read_shards, write_shards
+from pfns4neurostim.evaluation import recruitment_test as rt
+from pfns4neurostim.evaluation.robustness import bootstrap_ci
+from pfns4neurostim.models.pfn.finetune.checkpoint import checkpoint_hash
 from pfns4neurostim.models.pfn.finetune.loop import (
     BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME, TRAIN_LOG_NAME, VALIDATION_LOG_NAME, FinetuneConfig, FinetuneResult,
     Y_TRANSFORMS_OFF, finetune, validate_config,
 )
-from pfns4neurostim.models.registry import model_version
-from pfns4neurostim.seeding import set_seed
+from pfns4neurostim.models.registry import build_surrogate, model_version
+from pfns4neurostim.seeding import rng_for, set_seed
 
-__all__ = ["FinetuneRecruitmentConfig", "load_finetune_recruitment_config", "run_generate", "run_finetune", "main",
-           "build_base_regressor", "RegressorFactory"]
+__all__ = ["FinetuneRecruitmentConfig", "EvaluateConfig", "load_finetune_recruitment_config", "run_generate",
+           "run_finetune", "run_evaluate", "summarise", "main", "build_base_regressor", "RegressorFactory",
+           "SurrogateFactory"]
 
 EXPERIMENT = "finetune_recruitment"
 #: Registry rows that can serve as the base of the finetuning (the default TabPFN-2.5 checkpoint).
 BASE_MODELS: tuple[str, ...] = ("tabpfn_v2_5",)
 RESOLVED_CONFIG_NAME = "config.yaml"
-
+#: Files and folder of the evaluation output (``<run_dir>/evaluate/``).
+EVALUATE_DIR, TIDY_NAME, SUMMARY_NAME = "evaluate", "tidy.csv", "summary.csv"
+#: ``context_size`` value of the summary rows that pool every size.
+ALL_SIZES = "all"
 #: Top-level keys the run adds to its resolved ``config.yaml``; the loader skips them, so that file reloads as a config.
 _RUN_RECORD_KEYS: frozenset[str] = frozenset({"command", "resolved"})
 #: Files of a finished run; ``--overwrite`` removes them before training, so a crash never leaves the old run's files.
 _RUN_OUTPUTS: tuple[str, ...] = (BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME, TRAIN_LOG_NAME, VALIDATION_LOG_NAME)
+#: The test task's knob columns copied next to the metrics of every tidy row.
+_TASK_COLUMNS: tuple[str, ...] = ("family", "moment_case", "placement", "snr_db_achieved", "flat_context_flag")
+
+
+@dataclass(frozen=True)
+class EvaluateConfig:
+    """The ``evaluate:`` block, typed.
+
+    Attributes:
+        checkpoint: Finetuned checkpoint given to every model whose params have ``checkpoint: null``; ``None`` means
+            ``<run_dir>/best.ckpt``.
+        models: Registry keys scored side by side (adding ``gp_mll`` is a config change only).
+        model_params: Per-model constructor overrides on top of the model's config group (``configs/model/<name>.yaml``).
+        online_y_scaler: Affine y scaler fitted on each task's context (``none | minmax | zscore``); Step 8's setting.
+        floor_nats: Per-observation log-density floor, nats on the range-normalised scale (Step 8: -20).
+        half_max_fraction: Level fraction of the half-maximal intensity (0.5).
+        n_boot: Bootstrap resamples of the summary CIs.
+        ci_level: Confidence level of the summary CIs.
+        seed: Seed of the run (``set_seed``) and of the bootstrap streams.
+        device: Torch device of the surrogates (a model's own ``device`` param overrides it).
+        max_tasks: Score only the first ``max_tasks`` test tasks (``None`` = all; the strata stay equal only when it is a
+            multiple of the number of context sizes).
+        log_every_tasks: Print a progress line every this many tasks.
+    """
+
+    checkpoint: Optional[str]
+    models: list[str]
+    model_params: dict[str, dict[str, Any]]
+    online_y_scaler: str
+    floor_nats: float
+    half_max_fraction: float
+    n_boot: int
+    ci_level: float
+    seed: int
+    device: str
+    max_tasks: Optional[int]
+    log_every_tasks: int
+
 
 #: Allowed keys per scope (every key is required: there are no defaults in code).
 _KEYS: dict[str, set[str]] = {
-    "": {"experiment", "tag", "generator_config", "shard_root", "output_root", "base_model", "shards", "finetune"},
-    "shards": {"n_train", "n_validation", "shard_size"},
+    "": {"experiment", "tag", "generator_config", "test_generator_config", "shard_root", "output_root", "base_model",
+         "shards", "finetune", "evaluate"},
+    "shards": {"n_train", "n_validation", "n_test", "shard_size"},
     "finetune": {f.name for f in dataclasses.fields(FinetuneConfig)},
+    "evaluate": {f.name for f in dataclasses.fields(EvaluateConfig)},
 }
 
 #: ``regressor_factory(config) -> TabPFNRegressor``: the seam that lets a test inject a tiny stand-in.
 RegressorFactory = Callable[[FinetuneConfig], Any]
+#: ``surrogate_factory(name, params, device) -> surrogate``: the seam that lets a test inject a stand-in model.
+SurrogateFactory = Callable[[str, dict[str, Any], str], Any]
 
 
 @dataclass(frozen=True)
@@ -68,11 +129,13 @@ class FinetuneRecruitmentConfig:
 
     Attributes:
         raw: The resolved mapping (YAML after overrides).
-        generator: The generator config read from ``generator_config`` (plain dict).
+        generator: The training generator config read from ``generator_config`` (plain dict).
+        test_generator: The test generator config read from ``test_generator_config`` (plain dict).
     """
 
     raw: dict[str, Any]
     generator: dict[str, Any]
+    test_generator: dict[str, Any]
 
     @property
     def generator_id(self) -> str:
@@ -80,14 +143,29 @@ class FinetuneRecruitmentConfig:
         return generator_id(self.generator)
 
     @property
+    def test_generator_id(self) -> str:
+        """Hash of the test generator config (names the test shard folder)."""
+        return generator_id(self.test_generator)
+
+    @property
     def shard_dir(self) -> str:
-        """``<shard_root>/<generator_id>``, where ``write_shards`` puts the splits."""
+        """``<shard_root>/<generator_id>``, where ``write_shards`` puts the train and validation splits."""
         return os.path.join(str(self.raw["shard_root"]), self.generator_id)
+
+    @property
+    def test_shard_dir(self) -> str:
+        """``<shard_root>/<test_generator_id>``, where the test split lives."""
+        return os.path.join(str(self.raw["shard_root"]), self.test_generator_id)
 
     @property
     def run_dir(self) -> str:
         """``<output_root>/<generator_id>/<tag>``."""
         return os.path.join(str(self.raw["output_root"]), self.generator_id, str(self.raw["tag"]))
+
+    @property
+    def evaluate_dir(self) -> str:
+        """``<run_dir>/evaluate``."""
+        return os.path.join(self.run_dir, EVALUATE_DIR)
 
     def finetune_config(self) -> FinetuneConfig:
         """The loop's settings, typed from the ``finetune:`` block (``--set`` values such as ``3e-7`` are YAML strings)."""
@@ -95,11 +173,31 @@ class FinetuneRecruitmentConfig:
         types = {f.name: str(f.type) for f in dataclasses.fields(FinetuneConfig)}
         return FinetuneConfig(**{name: _typed(f"finetune.{name}", value, types[name]) for name, value in block.items()})
 
+    def evaluate_config(self) -> EvaluateConfig:
+        """The ``evaluate:`` block, typed (``--set`` values such as ``-20`` or ``3e-7`` need an explicit cast)."""
+        block = self.raw["evaluate"]
+        checkpoint, max_tasks = block["checkpoint"], block["max_tasks"]
+        return EvaluateConfig(
+            checkpoint=None if checkpoint is None else str(checkpoint), models=[str(m) for m in block["models"]],
+            model_params={str(k): dict(v or {}) for k, v in (block["model_params"] or {}).items()},
+            online_y_scaler=str(block["online_y_scaler"]),
+            floor_nats=_typed("evaluate.floor_nats", block["floor_nats"], "float"),
+            half_max_fraction=_typed("evaluate.half_max_fraction", block["half_max_fraction"], "float"),
+            n_boot=_typed("evaluate.n_boot", block["n_boot"], "int"),
+            ci_level=_typed("evaluate.ci_level", block["ci_level"], "float"),
+            seed=_typed("evaluate.seed", block["seed"], "int"), device=str(block["device"]),
+            max_tasks=None if max_tasks is None else _typed("evaluate.max_tasks", max_tasks, "int"),
+            log_every_tasks=_typed("evaluate.log_every_tasks", block["log_every_tasks"], "int"))
+
     def split_counts(self) -> dict[str, int]:
-        """Number of tasks per split."""
+        """Number of tasks per split of the training generator."""
         shards = self.raw["shards"]
         return {"train": _typed("shards.n_train", shards["n_train"], "int"),
                 "validation": _typed("shards.n_validation", shards["n_validation"], "int")}
+
+    def test_counts(self) -> dict[str, int]:
+        """Number of tasks of the test split (of the test generator)."""
+        return {"test": _typed("shards.n_test", self.raw["shards"]["n_test"], "int")}
 
 
 def _typed(key: str, value: Any, kind: str) -> Any:
@@ -149,22 +247,67 @@ def _check_keys(raw: dict[str, Any], path: str) -> None:
             raise ValueError(f"{path}: missing key(s) {sorted(missing)} under {scope or 'top level'!r}.")
 
 
+def _check_test_set(cfg: FinetuneRecruitmentConfig, path: str) -> None:
+    """The test generator must be its own config with fixed context sizes, and ``n_test`` an equal split of them.
+
+    Raises:
+        ValueError: Same generator id as the training one, no ``fixed`` context sizes, or ``n_test`` not a multiple of
+            the number of sizes (the strata would not have equal counts).
+    """
+    if cfg.test_generator_id == cfg.generator_id:
+        raise ValueError(f"{path}: test_generator_config has the generator id of generator_config ({cfg.generator_id}).")
+    sizes = cfg.test_generator.get("context_size", {}).get(FIXED_REGIME)
+    if not sizes:
+        raise ValueError(f"{path}: the test generator needs context_size.{FIXED_REGIME} (stratified sizes).")
+    n_test = cfg.test_counts()["test"]
+    if n_test % len(sizes):
+        raise ValueError(f"{path}: shards.n_test ({n_test}) must be a multiple of the {len(sizes)} context sizes "
+                         f"{list(sizes)} for equal counts per size.")
+
+
+def _check_evaluate(cfg: FinetuneRecruitmentConfig, path: str) -> None:
+    """Validate the ``evaluate:`` block's values.
+
+    Raises:
+        ValueError: An empty or repeated model list, ``model_params`` for a model not listed, a non-affine y scaler, a
+            floor that is not finite, a level fraction or confidence level outside (0, 1), a non-positive count, or
+            ``max_tasks`` outside ``[1, n_test]``.
+    """
+    ev = cfg.evaluate_config()
+    if not ev.models or len(set(ev.models)) != len(ev.models):
+        raise ValueError(f"{path}: evaluate.models must be a non-empty list without repeats, got {ev.models}.")
+    unknown = sorted(set(ev.model_params) - set(ev.models))
+    if unknown:
+        raise ValueError(f"{path}: evaluate.model_params names model(s) {unknown} that are not in evaluate.models.")
+    if ev.online_y_scaler not in ONLINE_Y_MODES:
+        raise ValueError(f"{path}: evaluate.online_y_scaler must be one of {list(ONLINE_Y_MODES)}, got {ev.online_y_scaler!r}.")
+    if not np.isfinite(ev.floor_nats):
+        raise ValueError(f"{path}: evaluate.floor_nats must be finite.")
+    if not (0.0 < ev.half_max_fraction < 1.0 and 0.0 < ev.ci_level < 1.0):
+        raise ValueError(f"{path}: evaluate.half_max_fraction and evaluate.ci_level must lie in (0, 1).")
+    if ev.n_boot < 1 or ev.log_every_tasks < 1:
+        raise ValueError(f"{path}: evaluate.n_boot and evaluate.log_every_tasks must be >= 1.")
+    if ev.max_tasks is not None and not 1 <= ev.max_tasks <= cfg.test_counts()["test"]:
+        raise ValueError(f"{path}: evaluate.max_tasks must be in [1, shards.n_test], got {ev.max_tasks}.")
+
+
 def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str]] = None) -> FinetuneRecruitmentConfig:
-    """Load, override and validate a finetuning config, and read the generator config it names.
+    """Load, override and validate a finetuning config, and read the two generator configs it names.
 
     Args:
         path: Experiment YAML.
-        overrides: Dotted ``key=value`` overrides (never invent keys; the generator file's contents are not reachable).
+        overrides: Dotted ``key=value`` overrides (never invent keys; the generator files' contents are not reachable).
 
     Returns:
         The resolved config.
 
     Raises:
         ValueError: On a missing or unknown key, a wrong ``experiment``, an unknown base model, a non-positive or
-            non-integral count, a non-numeric value, a learning rate that is not finite and positive, or
-            ``finetune.n_validation_tasks`` above ``shards.n_validation``.
+            non-integral count, a non-numeric value, a learning rate that is not finite and positive, an invalid
+            ``evaluate`` value, ``finetune.n_validation_tasks`` above ``shards.n_validation``, or a test generator that is
+            not a fixed, equally stratified context-size set with an id of its own.
         KeyError: If an override names a key that does not exist.
-        FileNotFoundError: If ``generator_config`` does not exist.
+        FileNotFoundError: If ``generator_config`` or ``test_generator_config`` does not exist.
     """
     with open(path, "r", encoding="utf-8") as handle:
         raw = yaml.safe_load(handle) or {}
@@ -181,7 +324,11 @@ def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str
             raise ValueError(f"{path}: shards.{key} must be >= 1, got {value!r}.")
     with open(str(raw["generator_config"]), "r", encoding="utf-8") as handle:
         generator = yaml.safe_load(handle)
-    cfg = FinetuneRecruitmentConfig(raw=raw, generator=generator)
+    with open(str(raw["test_generator_config"]), "r", encoding="utf-8") as handle:
+        test_generator = yaml.safe_load(handle)
+    cfg = FinetuneRecruitmentConfig(raw=raw, generator=generator, test_generator=test_generator)
+    _check_test_set(cfg, path)
+    _check_evaluate(cfg, path)
     settings = cfg.finetune_config()
     validate_config(settings)  # the loop's own checks, before any model is built or file written
     if settings.learning_rate <= 0:
@@ -192,69 +339,89 @@ def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str
     return cfg
 
 
-def _write_resolved(cfg: FinetuneRecruitmentConfig, command: str, extra: dict[str, Any]) -> str:
-    """Dump the resolved config with the generator id, the base model and its ``model_version`` to the run dir."""
-    os.makedirs(cfg.run_dir, exist_ok=True)
+def _write_resolved(cfg: FinetuneRecruitmentConfig, command: str, extra: dict[str, Any],
+                    directory: Optional[str] = None) -> str:
+    """Dump the resolved config with the generator ids, the base model and its ``model_version``.
+
+    Args:
+        cfg: Resolved config.
+        command: Subcommand name.
+        extra: Entries added to the ``resolved`` block.
+        directory: Where to write ``config.yaml`` (default the run dir; ``evaluate`` uses ``<run_dir>/evaluate``).
+
+    Returns:
+        Path of the written file.
+    """
+    directory = cfg.run_dir if directory is None else directory
+    os.makedirs(directory, exist_ok=True)
     resolved = dict(cfg.raw)
     resolved["command"] = command
     resolved["resolved"] = {
         "generator_id": cfg.generator_id, "generator_config": cfg.generator, "shard_dir": cfg.shard_dir,
-        "run_dir": cfg.run_dir, "base_model": cfg.raw["base_model"],
+        "test_generator_id": cfg.test_generator_id, "test_generator_config": cfg.test_generator,
+        "test_shard_dir": cfg.test_shard_dir, "run_dir": cfg.run_dir, "base_model": cfg.raw["base_model"],
         "base_model_version": model_version(str(cfg.raw["base_model"])), **extra}
-    path = os.path.join(cfg.run_dir, RESOLVED_CONFIG_NAME)
+    path = os.path.join(directory, RESOLVED_CONFIG_NAME)
     with open(path, "w", encoding="utf-8") as handle:
         yaml.safe_dump(resolved, handle, sort_keys=False, allow_unicode=True)
     return path
 
 
 def run_generate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False) -> str:
-    """Write the train and validation shards of the generator config.
+    """Write the train and validation shards of the generator config and the test shards of the test generator config.
 
     Args:
         cfg: Resolved config.
         overwrite: Replace existing splits instead of refusing.
 
     Returns:
-        The shard directory ``<shard_root>/<generator_id>``.
+        The training shard directory ``<shard_root>/<generator_id>`` (the test split is in ``cfg.test_shard_dir``).
 
     Raises:
         FileExistsError: A split exists and ``overwrite`` is False (nothing is written for that split).
     """
     set_seed(int(cfg.generator["seed"]))
-    for split, n_tasks in cfg.split_counts().items():
-        directory = write_shards(cfg.generator, str(cfg.raw["shard_root"]), split, n_tasks,
-                                 int(cfg.raw["shards"]["shard_size"]), overwrite=overwrite)
-        print(f"[finetune_recruitment] wrote {n_tasks} {split} tasks to {directory}", flush=True)
+    shard_size, root = int(cfg.raw["shards"]["shard_size"]), str(cfg.raw["shard_root"])
+    for generator, counts in ((cfg.generator, cfg.split_counts()), (cfg.test_generator, cfg.test_counts())):
+        for split, n_tasks in counts.items():
+            directory = write_shards(generator, root, split, n_tasks, shard_size, overwrite=overwrite)
+            print(f"[finetune_recruitment] wrote {n_tasks} {split} tasks to {directory}", flush=True)
     _write_resolved(cfg, "generate", {})
     return cfg.shard_dir
 
 
-def _check_shards(cfg: FinetuneRecruitmentConfig) -> None:
+def _check_shards(shard_dir: str, generator: dict[str, Any], generator_path: str, counts: dict[str, int]) -> None:
     """Fail fast unless the shard directory is the one of this generator config and holds the declared counts.
+
+    Args:
+        shard_dir: ``<shard_root>/<generator_id>``.
+        generator: The generator config the directory must belong to.
+        generator_path: Its path, for the error messages.
+        counts: Split name -> declared number of tasks.
 
     Raises:
         FileNotFoundError: No shard directory for this generator id (run ``generate``) or a split marker is absent.
-        ValueError: The directory's recorded generator id or config differs from the one computed from
-            ``generator_config``, or a split holds a different number of tasks than the config declares.
+        ValueError: The directory's recorded generator id or config differs from the one computed from the generator
+            config, or a split holds a different number of tasks than the config declares.
     """
-    record_path = os.path.join(cfg.shard_dir, CONFIG_NAME)
+    gid = generator_id(generator)
+    record_path = os.path.join(shard_dir, CONFIG_NAME)
     if not os.path.exists(record_path):
-        raise FileNotFoundError(f"no shards for generator id {cfg.generator_id} under {cfg.shard_dir}; run the "
-                                "generate subcommand first.")
+        raise FileNotFoundError(f"no shards for generator id {gid} under {shard_dir}; run the generate subcommand first.")
     with open(record_path, "r", encoding="utf-8") as handle:
         record = yaml.safe_load(handle)
-    if record.get("generator_id") != cfg.generator_id or record.get("generator_config") != cfg.generator:
+    if record.get("generator_id") != gid or record.get("generator_config") != generator:
         raise ValueError(f"{record_path} records generator id {record.get('generator_id')!r}, but generator_config "
-                         f"{cfg.raw['generator_config']} has id {cfg.generator_id}: the shards are stale or foreign.")
-    for split, n_tasks in cfg.split_counts().items():
-        marker_path = os.path.join(cfg.shard_dir, split, COMPLETE_NAME)
+                         f"{generator_path} has id {gid}: the shards are stale or foreign.")
+    for split, n_tasks in counts.items():
+        marker_path = os.path.join(shard_dir, split, COMPLETE_NAME)
         if not os.path.exists(marker_path):
-            raise FileNotFoundError(f"split {split!r} of {cfg.shard_dir} is missing or incomplete; run generate.")
+            raise FileNotFoundError(f"split {split!r} of {shard_dir} is missing or incomplete; run generate.")
         with open(marker_path, "r", encoding="utf-8") as handle:
             marker = json.load(handle)
-        if marker["generator_id"] != cfg.generator_id or marker["n_tasks"] != n_tasks:
-            raise ValueError(f"split {split!r} of {cfg.shard_dir} holds {marker['n_tasks']} tasks of generator "
-                             f"{marker['generator_id']}, the config declares {n_tasks} of {cfg.generator_id}.")
+        if marker["generator_id"] != gid or marker["n_tasks"] != n_tasks:
+            raise ValueError(f"split {split!r} of {shard_dir} holds {marker['n_tasks']} tasks of generator "
+                             f"{marker['generator_id']}, the config declares {n_tasks} of {gid}.")
 
 
 def build_base_regressor(config: FinetuneConfig) -> Any:
@@ -298,7 +465,7 @@ def run_finetune(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
     settings = cfg.finetune_config()
     validate_config(settings)  # again here: a config built in code skips the loader
     set_seed(settings.seed)
-    _check_shards(cfg)
+    _check_shards(cfg.shard_dir, cfg.generator, str(cfg.raw["generator_config"]), cfg.split_counts())
     finished = [name for name in (BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME)
                 if os.path.exists(os.path.join(cfg.run_dir, name))]
     if finished and not overwrite:
@@ -313,26 +480,167 @@ def run_finetune(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
     return result
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+# evaluate
+# ----------------------------------------------------------------------------------------------------------------------
+def _default_surrogate_factory(name: str, params: dict[str, Any], device: str) -> Any:
+    """``build_surrogate`` exactly as ``bed_reconstruction`` builds a model: registry row, params from its config group."""
+    return build_surrogate(name, device=device, **params)
+
+
+def _model_params(ev: EvaluateConfig, name: str, checkpoint: str) -> dict[str, Any]:
+    """Constructor params of one model: its config group's ``params``, then ``evaluate.model_params`` overrides.
+
+    A ``checkpoint`` still ``null`` after that (the finetuned row) is set to ``checkpoint``.
+    """
+    group = dict(_load_group("model", name).get("params") or {})
+    params = {**group, **ev.model_params.get(name, {})}
+    if "checkpoint" in params and params["checkpoint"] is None:
+        params["checkpoint"] = checkpoint
+    return params
+
+
+def summarise(tidy: pd.DataFrame, *, n_boot: int, ci_level: float, seed: int) -> pd.DataFrame:
+    """Per model, context size and metric: the mean over tasks with a percentile-bootstrap CI, and the exclusions.
+
+    One extra block of rows, ``context_size = 'all'``, pools every size. A metric of :data:`rt.EXCLUDABLE_METRICS` is
+    NaN for a task whose curve has no crossing: that task is left out of the mean and counted in ``n_excluded``. Any
+    other NaN raises.
+
+    Args:
+        tidy: One row per task and model (the columns of :func:`run_evaluate`'s ``tidy.csv``).
+        n_boot: Bootstrap resamples.
+        ci_level: Confidence level.
+        seed: Base seed of the bootstrap streams (one stream per model, size and metric).
+
+    Returns:
+        Columns ``model, model_version, context_size, metric, n_tasks, n_valid, n_excluded, mean, ci_lo, ci_hi``.
+
+    Raises:
+        ValueError: On a NaN in a metric that cannot be excluded.
+    """
+    rows: list[dict[str, Any]] = []
+    sizes = sorted(int(s) for s in tidy["context_size"].unique())
+    for (model, version), frame in tidy.groupby(["model", "model_version"], sort=False):
+        for size in [*sizes, ALL_SIZES]:
+            part = frame if size == ALL_SIZES else frame[frame["context_size"] == size]
+            if part.empty:
+                continue
+            for metric in rt.METRICS:
+                values = part[metric].to_numpy(dtype=np.float64)
+                finite = np.isfinite(values)
+                if not finite.all() and metric not in rt.EXCLUDABLE_METRICS:
+                    raise ValueError(f"{model}: {int((~finite).sum())} non-finite {metric} value(s) at context size {size}.")
+                valid = values[finite]
+                lo, hi = bootstrap_ci(valid, n_boot=n_boot, level=ci_level,
+                                      rng=rng_for("finetune_recruitment_evaluate", model, size, metric, base_seed=seed))
+                rows.append({"model": model, "model_version": version, "context_size": size, "metric": metric,
+                             "n_tasks": int(values.size), "n_valid": int(valid.size),
+                             "n_excluded": int(values.size - valid.size),
+                             "mean": float(valid.mean()) if valid.size else float("nan"), "ci_lo": lo, "ci_hi": hi})
+    return pd.DataFrame(rows)
+
+
+def run_evaluate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
+                 surrogate_factory: Optional["SurrogateFactory"] = None) -> pd.DataFrame:
+    """Score every model of ``evaluate.models`` on the test shards and write ``<run_dir>/evaluate/``.
+
+    Each task is scored independently by :func:`~pfns4neurostim.evaluation.recruitment_test.score_task`: the surrogate
+    is refitted on the task's context only and read at the context, query and grid intensities (the surrogate protocol
+    has no batched fit, so tasks are scored one by one; one surrogate per model is reused across tasks).
+
+    Args:
+        cfg: Resolved config.
+        overwrite: Replace an existing ``evaluate`` output instead of refusing.
+        surrogate_factory: ``(name, params, device) -> surrogate`` (default: ``build_surrogate``); the seam a test uses.
+
+    Returns:
+        The summary table written to ``summary.csv`` (see :func:`summarise`).
+
+    Raises:
+        FileExistsError: ``tidy.csv`` exists and ``overwrite`` is False.
+        FileNotFoundError: The checkpoint of a finetuned model, or the test shards, are missing.
+        ValueError: The test shards are stale or foreign, or a test task is not rectified-logistic or has a flat truth.
+    """
+    ev = cfg.evaluate_config()
+    factory = _default_surrogate_factory if surrogate_factory is None else surrogate_factory
+    set_seed(ev.seed)
+    _check_shards(cfg.test_shard_dir, cfg.test_generator, str(cfg.raw["test_generator_config"]), cfg.test_counts())
+    tidy_path = os.path.join(cfg.evaluate_dir, TIDY_NAME)
+    if os.path.exists(tidy_path) and not overwrite:
+        raise FileExistsError(f"{tidy_path} exists; pass --overwrite to replace the evaluation.")
+    checkpoint = ev.checkpoint if ev.checkpoint is not None else os.path.join(cfg.run_dir, BEST_CHECKPOINT_NAME)
+    params = {name: _model_params(ev, name, checkpoint) for name in ev.models}
+    for name, p in params.items():
+        if p.get("checkpoint") is not None and not os.path.exists(str(p["checkpoint"])):
+            raise FileNotFoundError(f"{name}: checkpoint {p['checkpoint']} does not exist; finetune first or set "
+                                    "evaluate.checkpoint.")
+    versions = {name: model_version(name, p) for name, p in params.items()}
+    threshold_fraction = float(cfg.test_generator["steepness"]["rise_fractions"][0])
+    tasks = [t for t in read_shards(cfg.test_shard_dir, "test")]
+    if ev.max_tasks is not None:
+        tasks = tasks[: ev.max_tasks]
+    _write_resolved(cfg, "evaluate", {
+        "status": "started", "checkpoint": checkpoint,
+        "checkpoint_hash": checkpoint_hash(checkpoint) if os.path.exists(checkpoint) else None,
+        "model_versions": versions, "threshold_fraction": threshold_fraction, "n_tasks_scored": len(tasks)},
+        directory=cfg.evaluate_dir)
+
+    rows: list[dict[str, Any]] = []
+    start = time.perf_counter()
+    for name in ev.models:
+        model_params = dict(params[name])
+        device = str(model_params.pop("device", None) or ev.device)
+        surrogate = factory(name, model_params, device)
+        for done, task in enumerate(tasks, start=1):
+            scores = rt.score_task(task, surrogate, online_y=ev.online_y_scaler, floor_nats=ev.floor_nats,
+                                   threshold_fraction=threshold_fraction, half_max_fraction=ev.half_max_fraction)
+            rows.append({"task_index": task.index, "model": name, "model_version": versions[name],
+                         "context_size": int(task.knobs["n_context"]), "n_query": int(task.x_query.size),
+                         **{col: task.knobs.get(col) for col in _TASK_COLUMNS}, **scores})
+            if done % ev.log_every_tasks == 0 or done == len(tasks):
+                print(f"[finetune_recruitment] evaluate {name}: {done}/{len(tasks)} tasks, "
+                      f"{time.perf_counter() - start:.0f} s", flush=True)
+    tidy = pd.DataFrame(rows)
+    summary = summarise(tidy, n_boot=ev.n_boot, ci_level=ev.ci_level, seed=ev.seed)
+    tidy.to_csv(tidy_path, index=False)
+    summary.to_csv(os.path.join(cfg.evaluate_dir, SUMMARY_NAME), index=False)
+    excluded = summary[(summary["context_size"] == ALL_SIZES) & (summary["n_excluded"] > 0)]
+    _write_resolved(cfg, "evaluate", {
+        "status": "finished", "checkpoint": checkpoint,
+        "checkpoint_hash": checkpoint_hash(checkpoint) if os.path.exists(checkpoint) else None,
+        "model_versions": versions, "threshold_fraction": threshold_fraction, "n_tasks_scored": len(tasks),
+        "excluded": {f"{r.model}/{r.metric}": int(r.n_excluded) for r in excluded.itertuples()}},
+        directory=cfg.evaluate_dir)
+    return summary
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------------------------------------------------------
 def _parser() -> argparse.ArgumentParser:
-    """Argument parser: ``generate`` and ``finetune``, each with ``--config``, ``--set`` and ``--overwrite``."""
+    """Argument parser: ``generate``, ``finetune`` and ``evaluate``, each with ``--config``, ``--set`` and ``--overwrite``."""
     parser = argparse.ArgumentParser(prog="pfns4neurostim finetune_recruitment", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, text in (("generate", "write the train and validation shards of the generator config"),
-                       ("finetune", "finetune TabPFN-2.5 on those shards")):
+    for name, text in (("generate", "write the train, validation and test shards of the generator configs"),
+                       ("finetune", "finetune TabPFN-2.5 on the train shards"),
+                       ("evaluate", "score the models on the held-out test shards")):
         p = sub.add_parser(name, help=text, description=text)
         p.add_argument("--config", required=True, help="experiment YAML")
         p.add_argument("--set", nargs="*", default=[], help="dotted key=value overrides (never invent keys)")
         p.add_argument("--overwrite", action="store_true",
-                       help="replace existing shards (generate) or an existing run's checkpoints (finetune)")
+                       help="replace existing shards (generate), checkpoints (finetune) or evaluation output (evaluate)")
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFactory = build_base_regressor) -> int:
-    """CLI entry point (``python -m pfns4neurostim finetune_recruitment <generate|finetune>``).
+def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFactory = build_base_regressor,
+         surrogate_factory: Optional[SurrogateFactory] = None) -> int:
+    """CLI entry point (``python -m pfns4neurostim finetune_recruitment <generate|finetune|evaluate>``).
 
     Args:
         argv: Arguments after the experiment name.
         regressor_factory: Seam for tests (see :func:`run_finetune`).
+        surrogate_factory: Seam for tests (see :func:`run_evaluate`).
 
     Returns:
         Exit code.
@@ -341,10 +649,11 @@ def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFa
     cfg = load_finetune_recruitment_config(args.config, args.set)
     if args.command == "generate":
         print(run_generate(cfg, overwrite=args.overwrite))
-    else:
+    elif args.command == "finetune":
         result = run_finetune(cfg, overwrite=args.overwrite, regressor_factory=regressor_factory)
         print(result.best_checkpoint)
         print(result.final_checkpoint)
+    else:
+        run_evaluate(cfg, overwrite=args.overwrite, surrogate_factory=surrogate_factory)
+        print(cfg.evaluate_dir)
     return 0
-
-

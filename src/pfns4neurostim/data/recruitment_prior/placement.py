@@ -29,6 +29,7 @@ import numpy as np
 from pfns4neurostim.data.recruitment_prior.sampling import draw_option
 
 __all__ = [
+    "FIXED_REGIME",
     "nested_indices",
     "sample_context_size",
     "place_context",
@@ -61,16 +62,41 @@ def nested_indices(n_total: int, n_pick: int) -> np.ndarray:
     return (2 * i * (n_total - 1) + (n_pick - 1)) // (2 * (n_pick - 1))    # [n_pick]
 
 
-def sample_context_size(cfg_context_size: dict[str, Any], rng: np.random.Generator) -> tuple[str, int]:
-    """Draw the context-size regime by weight, then ``n`` uniformly (integer, inclusive) within it (Axis 7).
+#: Regime name recorded for a fixed, stratified context size.
+FIXED_REGIME = "fixed"
+
+
+def sample_context_size(cfg_context_size: dict[str, Any], rng: np.random.Generator,
+                        index: int | None = None) -> tuple[str, int]:
+    """The context size of one task (Axis 7): random by regime weight, or fixed and stratified by task index.
+
+    Random mode (``weights`` plus one ``[low, high]`` per regime): draw the regime by weight, then ``n`` uniformly
+    (integer, inclusive) within it. Fixed mode (``fixed: [n_0, n_1, ...]``, the test set of plan Step 7): task ``i``
+    gets ``fixed[i % len(fixed)]``, so equal counts per size and nothing is drawn from ``rng``.
 
     Args:
-        cfg_context_size: The ``context_size`` block (``weights`` plus one ``[low, high]`` per regime).
-        rng: Random generator.
+        cfg_context_size: The ``context_size`` block: ``weights`` + regimes, or ``fixed``, never both.
+        rng: Random generator (untouched in fixed mode).
+        index: Task index within its split (required in fixed mode).
 
     Returns:
-        ``(regime, n)``.
+        ``(regime, n)``; the regime of a fixed size is :data:`FIXED_REGIME`.
+
+    Raises:
+        ValueError: If the block has both or neither of ``weights`` and ``fixed``, a fixed size is not a positive
+            integer, a fixed block is used without ``index``, or a regime range is invalid.
     """
+    has_weights, has_fixed = "weights" in cfg_context_size, FIXED_REGIME in cfg_context_size
+    if has_weights == has_fixed:
+        raise ValueError("sample_context_size: the context_size block needs exactly one of 'weights' and 'fixed', "
+                         f"got keys {sorted(cfg_context_size)}.")
+    if has_fixed:
+        sizes = cfg_context_size[FIXED_REGIME]
+        if not sizes or any(isinstance(n, bool) or int(n) != n or int(n) < 1 for n in sizes):
+            raise ValueError(f"sample_context_size: fixed sizes must be a non-empty list of positive integers, got {sizes!r}.")
+        if index is None:
+            raise ValueError("sample_context_size: a fixed context size is chosen by task index; pass index.")
+        return FIXED_REGIME, int(sizes[int(index) % len(sizes)])
     regime = draw_option(cfg_context_size["weights"], rng)
     low, high = (int(v) for v in cfg_context_size[regime])
     if not 1 <= low <= high:

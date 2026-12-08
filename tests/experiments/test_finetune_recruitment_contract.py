@@ -35,8 +35,10 @@ from pfns4neurostim.models.pfn.finetune.loop import (  # noqa: E402
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _MVP = os.path.join(_ROOT, "configs", "experiment", "finetune_recruitment_mvp.yaml")
 _GENERATOR = os.path.join(_ROOT, "configs", "generator", "recruitment_prior_mvp.yaml")
+_TEST_GENERATOR = os.path.join(_ROOT, "configs", "generator", "recruitment_prior_mvp_test.yaml")
 _CONFTEST = os.path.join(_ROOT, "tests", "models", "pfn", "finetune", "conftest.py")
 N_TRAIN, N_VALIDATION, SHARD_SIZE = 12, 3, 6
+N_TEST = 6   # one task per fixed context size
 TASKS_PER_STEP = 4
 FIELDS = [f.name for f in dataclasses.fields(FinetuneConfig)]
 
@@ -85,9 +87,10 @@ def raw_config(tmp_path: Any) -> dict[str, Any]:
     with open(_MVP, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
     raw["generator_config"] = _GENERATOR
+    raw["test_generator_config"] = _TEST_GENERATOR
     raw["shard_root"] = str(tmp_path / "shards")
     raw["output_root"] = str(tmp_path / "runs")
-    raw["shards"] = {"n_train": N_TRAIN, "n_validation": N_VALIDATION, "shard_size": SHARD_SIZE}
+    raw["shards"] = {"n_train": N_TRAIN, "n_validation": N_VALIDATION, "n_test": N_TEST, "shard_size": SHARD_SIZE}
     raw["finetune"].update(learning_rate=1.0e-4, tasks_per_step=TASKS_PER_STEP, validation_interval_steps=1,
                            n_validation_tasks=N_VALIDATION, device="cpu")
     return raw
@@ -297,7 +300,7 @@ def test_invalid_settings_are_refused_by_run_finetune(config_path: str, token: s
     bad = copy.deepcopy(cfg.raw)
     bad["finetune"][key.split(".")[1]] = yaml.safe_load(value)  # as the YAML would hold it
     with pytest.raises(ValueError):
-        run_finetune(ft.FinetuneRecruitmentConfig(raw=bad, generator=cfg.generator),
+        run_finetune(ft.FinetuneRecruitmentConfig(raw=bad, generator=cfg.generator, test_generator=cfg.test_generator),
                      regressor_factory=_tiny_regressor_factory())
 
 
@@ -313,7 +316,7 @@ def test_bad_learning_rate_builds_nothing_and_writes_nothing(config_path: str) -
     run_generate(good)
     bad = copy.deepcopy(good.raw)
     bad["finetune"]["learning_rate"] = float("nan")
-    cfg = ft.FinetuneRecruitmentConfig(raw=bad, generator=good.generator)
+    cfg = ft.FinetuneRecruitmentConfig(raw=bad, generator=good.generator, test_generator=good.test_generator)
     built: list[Any] = []
 
     def factory(config: Any) -> Any:

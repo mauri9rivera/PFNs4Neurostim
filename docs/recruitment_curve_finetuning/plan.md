@@ -198,6 +198,15 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     Gaussian-process draws: the model should learn to shrink its uncertainty where it has observed. The minimal first
     version has no Gaussian-process family, so this measurement is its logistic-only baseline for generator version 2.
   - Training on GPU (Mila or Narval; the user submits every job).
+  - *Built 2026-12-08, not yet run; settings in [decisions_2026-12-08.md](decisions_2026-12-08.md).* A held-out test
+    set of 10,002 rectified-logistic tasks (1,667 at each context size 5, 8, 10, 12, 20, 30; no beyond-range curves;
+    own generator file, seed 44). Headline metrics on the noisy query observations, as Step 8 scores real data: R²,
+    normalised RMSE (Step 8's normaliser: range of the true mean curve) and expected log predictive density. Secondary:
+    error against the true curve, and threshold and half-max errors read at the true curve's offset + 10 % / 50 % of
+    its rise. **No pre-declared margin:** the output is a table with bootstrap CIs; the decisive comparison is TOST
+    against a population-based hierarchical prior on the BED datasets. Code: `evaluation/recruitment_test.py`, the
+    `evaluate` subcommand, the `test` shard split; jobs: `bash scripts/submit_recruitment_step7.sh` (generate, then
+    one finetune per learning rate, then evaluate; about 9 h and 95 min per learning rate).
 - [ ] **Step 8: Real-data replay.**
   - Run `bed_reconstruction` with the new model name added to the four configs `bed_reconstruction_{hbmep_monopolar,
     hbmep_bipolar,ninds_apb,ninds_adm}.yaml`, random design.

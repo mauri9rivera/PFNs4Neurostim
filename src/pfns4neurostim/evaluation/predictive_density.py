@@ -29,6 +29,7 @@ reconstructors on the same task are (the unit cancels). The figure therefore rea
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -38,8 +39,8 @@ from ..data.bed_tasks import ReconTask
 from ..data.preprocessing import OnlineYScaler
 from . import reconstruction as rc
 
-__all__ = ["DENSITY_RULE", "FlooredDensity", "heldout_trials", "raw_log_density_heldout", "floor_log_density",
-           "log_density_heldout"]
+__all__ = ["DENSITY_RULE", "FlooredDensity", "heldout_trials", "raw_log_density", "raw_log_density_heldout",
+           "floor_log_density_span", "floor_log_density", "log_density_heldout"]
 
 #: Version of the scoring rule, stored with every ELPD row: a cached table scored under another rule is stale.
 DENSITY_RULE: str = "lpd-2026-12-05: bars | own log_density (raw y) | Gaussian; range-normalised constant floor"
@@ -97,6 +98,44 @@ def _bar_log_density(surrogate: Any, scaler: Any, X: np.ndarray, y_raw: np.ndarr
     return lpd
 
 
+def raw_log_density(surrogate: Any, scaler: Any, X: np.ndarray, y: np.ndarray, label: str, t: int = 0) -> np.ndarray:
+    """Unfloored raw-scale log density of ``y`` at ``X`` under an already fitted surrogate (the one scoring rule).
+
+    Dispatches on what the surrogate offers: its own bar density (TabPFN), its own ``log_density`` (raw-y model), else
+    the Gaussian of its raw-scale marginal. Shared by the BED held-out score and the synthetic test-set evaluation.
+
+    Args:
+        surrogate: A fitted reconstructor (``predict_marginals``; ``predict_bars`` / ``log_density`` when it has them).
+        scaler: The y scaler the surrogate was fitted under (:func:`~.reconstruction.fit_prefix` returns it).
+        X: Coordinates in the fit's unit space, shape [N, D].
+        y: Raw responses, shape [N].
+        label: Name of the task, for error messages.
+        t: Number of fitted observations, for error messages.
+
+    Returns:
+        Log predictive density (nats, raw response units), shape [N]; may hold ``-inf``, never NaN or ``+inf``.
+
+    Raises:
+        RuntimeError: On a NaN or ``+inf`` log density or a non-finite prediction.
+        ValueError: If a model offering ``log_density`` was fitted on scaled y.
+    """
+    inner = getattr(surrogate, "_model", surrogate)                                  # the adapter's wrapped model
+    if callable(getattr(inner, "predict_bars", None)):                               # TabPFN: its own bar density
+        lpd = _bar_log_density(inner, scaler, X, y)
+    elif callable(getattr(inner, "log_density", None)):                              # its own likelihood, raw y
+        if scaler.active:
+            raise ValueError(f"{label}: log_density is accepted only from a raw-y model (no y scaler).")
+        lpd = np.asarray(inner.log_density(X, y), dtype=np.float64)                  # [N]
+    else:                                                                            # Gaussian marginal, raw units
+        mean, std = rc.predict_raw(SimpleNamespace(task_id=label), surrogate, scaler, X, t)   # [N], [N]
+        lpd = stats.norm.logpdf(y, loc=mean, scale=std)                              # [N]
+    lpd = np.asarray(lpd, dtype=np.float64)
+    if np.isnan(lpd).any() or np.isposinf(lpd).any():
+        raise RuntimeError(f"{label} t={t}: {int((np.isnan(lpd) | np.isposinf(lpd)).sum())} NaN / +inf "
+                           "log density value(s).")
+    return lpd
+
+
 def raw_log_density_heldout(task: ReconTask, seq: rc.QuerySequence, t: int, surrogate: Any, online_y: str
                             ) -> np.ndarray:
     """Refit ``surrogate`` on the first ``t`` queries and return the unfloored log density of every out-of-sample trial.
@@ -120,21 +159,36 @@ def raw_log_density_heldout(task: ReconTask, seq: rc.QuerySequence, t: int, surr
     sites, y = heldout_trials(task, seq, t)                                          # [N], [N]
     scaler = rc.fit_prefix(task, seq, t, surrogate, online_y)
     X = rc.unit_sites(task)[sites]                                                   # [N, D]
-    inner = getattr(surrogate, "_model", surrogate)                                  # the adapter's wrapped model
-    if callable(getattr(inner, "predict_bars", None)):                               # TabPFN: its own bar density
-        lpd = _bar_log_density(inner, scaler, X, y)
-    elif callable(getattr(inner, "log_density", None)):                              # its own likelihood, raw y
-        if scaler.active:
-            raise ValueError(f"{task.task_id}: log_density is accepted only from a raw-y model (no y scaler).")
-        lpd = np.asarray(inner.log_density(X, y), dtype=np.float64)                  # [N]
-    else:                                                                            # Gaussian marginal, raw units
-        mean, std = rc.predict_raw(task, surrogate, scaler, X, t)                    # [N], [N]
-        lpd = stats.norm.logpdf(y, loc=mean, scale=std)                              # [N]
-    lpd = np.asarray(lpd, dtype=np.float64)
+    return raw_log_density(surrogate, scaler, X, y, task.task_id, t)
+
+
+def floor_log_density_span(lpd: np.ndarray, span: float, floor_nats: float, label: str) -> FlooredDensity:
+    """Apply the declared constant floor given the range that normalises the scale (module docstring).
+
+    Args:
+        lpd: Unfloored per-trial log density in raw units, shape [N] (``-inf`` allowed).
+        span: The range the floor is expressed against (the task's target range), > 0.
+        floor_nats: Floor in nats on the range-normalised scale (finite).
+        label: Name of the task, for error messages.
+
+    Returns:
+        The floored densities and the counts.
+
+    Raises:
+        ValueError: If ``floor_nats`` is not finite or ``span`` is not positive.
+        RuntimeError: On a NaN or ``+inf`` input.
+    """
+    if not np.isfinite(floor_nats):
+        raise ValueError(f"floor_nats must be finite, got {floor_nats}.")
+    if not span > 0.0:
+        raise ValueError(f"{label}: the targets have zero range; the floor has no scale.")
+    lpd = np.asarray(lpd, dtype=np.float64)                                          # [N]
     if np.isnan(lpd).any() or np.isposinf(lpd).any():
-        raise RuntimeError(f"{task.task_id} t={t}: {int((np.isnan(lpd) | np.isposinf(lpd)).sum())} NaN / +inf "
-                           "log density value(s).")
-    return lpd
+        raise RuntimeError(f"{label}: NaN / +inf log density before the floor.")
+    floor_raw = float(floor_nats) - float(np.log(span))
+    below = lpd < floor_raw                                                          # [N]
+    return FlooredDensity(lpd=np.where(below, floor_raw, lpd), n_floored=int(below.sum()),
+                          n_neginf=int(np.isneginf(lpd).sum()))
 
 
 def floor_log_density(lpd: np.ndarray, task: ReconTask, floor_nats: float) -> FlooredDensity:
@@ -152,18 +206,7 @@ def floor_log_density(lpd: np.ndarray, task: ReconTask, floor_nats: float) -> Fl
         ValueError: If ``floor_nats`` is not finite or the task's targets have zero range.
         RuntimeError: On a NaN or ``+inf`` input.
     """
-    if not np.isfinite(floor_nats):
-        raise ValueError(f"floor_nats must be finite, got {floor_nats}.")
-    span = float(np.ptp(task.targets()))
-    if not span > 0.0:
-        raise ValueError(f"{task.task_id}: the targets have zero range; the floor has no scale.")
-    lpd = np.asarray(lpd, dtype=np.float64)                                          # [N]
-    if np.isnan(lpd).any() or np.isposinf(lpd).any():
-        raise RuntimeError(f"{task.task_id}: NaN / +inf log density before the floor.")
-    floor_raw = float(floor_nats) - float(np.log(span))
-    below = lpd < floor_raw                                                          # [N]
-    return FlooredDensity(lpd=np.where(below, floor_raw, lpd), n_floored=int(below.sum()),
-                          n_neginf=int(np.isneginf(lpd).sum()))
+    return floor_log_density_span(lpd, float(np.ptp(task.targets())), floor_nats, task.task_id)
 
 
 def log_density_heldout(task: ReconTask, seq: rc.QuerySequence, t: int, surrogate: Any, online_y: str,

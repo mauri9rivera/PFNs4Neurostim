@@ -1,7 +1,8 @@
-"""Finetuning CLI of the recruitment-curve prior (plan Step 6, ``experiments/finetune_recruitment.py``).
+"""Finetuning CLI of the recruitment-curve prior (plan Steps 6 and 7, ``experiments/finetune_recruitment.py``).
 
 ``finetune`` runs on the tiny random TabPFN stand-in of ``tests/models/pfn/finetune/conftest.py`` (CPU), injected through
-the ``regressor_factory`` seam; nothing here loads TabPFN-2.5.
+the ``regressor_factory`` seam; ``evaluate`` runs on model-agnostic fakes (the ``surrogate_factory`` seam) and, once, on
+the registered ``tabpfn_v2_5_rcft`` row loading a tiny checkpoint. Nothing here loads TabPFN-2.5.
 """
 from __future__ import annotations
 
@@ -10,31 +11,43 @@ import importlib.util
 import os
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import pytest
 import yaml
 
 os.environ.setdefault("TABPFN_DISABLE_TELEMETRY", "1")
 
+from pfns4neurostim import config as config_module  # noqa: E402
 from pfns4neurostim.data.recruitment_prior.shards import COMPLETE_NAME, CONFIG_NAME  # noqa: E402
 from pfns4neurostim.experiments import finetune_recruitment as ft  # noqa: E402
 from pfns4neurostim.experiments.finetune_recruitment import (  # noqa: E402
-    load_finetune_recruitment_config, main, run_finetune, run_generate,
+    load_finetune_recruitment_config, main, run_evaluate, run_finetune, run_generate, summarise,
 )
+from pfns4neurostim.evaluation import recruitment_test as rt  # noqa: E402
+from pfns4neurostim.models.pfn.finetune.checkpoint import save_checkpoint  # noqa: E402
 from pfns4neurostim.models.pfn.finetune.loop import BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME  # noqa: E402
 from pfns4neurostim.models.registry import model_version  # noqa: E402
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _MVP = os.path.join(_ROOT, "configs", "experiment", "finetune_recruitment_mvp.yaml")
 _GENERATOR = os.path.join(_ROOT, "configs", "generator", "recruitment_prior_mvp.yaml")
+_TEST_GENERATOR = os.path.join(_ROOT, "configs", "generator", "recruitment_prior_mvp_test.yaml")
 _CONFTEST = os.path.join(_ROOT, "tests", "models", "pfn", "finetune", "conftest.py")
-N_TRAIN, N_VALIDATION = 12, 3
+N_TRAIN, N_VALIDATION, N_TEST = 12, 3, 12   # N_TEST = 2 tasks at each of the 6 fixed context sizes
 
 
-def _tiny_regressor_factory() -> Any:
-    """``regressor_factory`` that builds the tiny stand-in with the loop's settings (conftest loaded by path)."""
+def _conftest() -> Any:
+    """The finetune tests' conftest, loaded by path (its fixtures are not visible from this directory)."""
     spec = importlib.util.spec_from_file_location("finetune_conftest", _CONFTEST)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def _tiny_regressor_factory() -> Any:
+    """``regressor_factory`` that builds the tiny stand-in with the loop's settings."""
+    module = _conftest()
 
     def factory(config: Any) -> Any:
         return module.build_tiny_regressor(
@@ -51,14 +64,17 @@ def config_path(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> str:
     with open(_MVP, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
     raw["generator_config"] = _GENERATOR
+    raw["test_generator_config"] = _TEST_GENERATOR
     raw["shard_root"] = str(tmp_path / "shards")
     raw["output_root"] = str(tmp_path / "runs")
-    raw["shards"] = {"n_train": N_TRAIN, "n_validation": N_VALIDATION, "shard_size": 6}
+    raw["shards"] = {"n_train": N_TRAIN, "n_validation": N_VALIDATION, "n_test": N_TEST, "shard_size": 6}
     raw["finetune"].update(learning_rate=1.0e-4, tasks_per_step=4, validation_interval_steps=1,
                            n_validation_tasks=N_VALIDATION, device="cpu")
+    raw["evaluate"].update(models=["tabpfn_v2_5_rcft"], device="cpu", n_boot=50, log_every_tasks=5)
     path = tmp_path / "experiment.yaml"
     path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_module, "CONFIG_ROOT", os.path.join(_ROOT, "configs"))   # model groups, from any cwd
     return str(path)
 
 
@@ -159,3 +175,144 @@ def test_finetune_end_to_end_writes_run_directory(config_path: str) -> None:
     with pytest.raises(FileExistsError):
         main(["finetune", "--config", config_path], regressor_factory=factory)
     assert main(["finetune", "--config", config_path, "--overwrite"], regressor_factory=factory) == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# test split and evaluate (plan Step 7)
+# ---------------------------------------------------------------------------------------------------------------------
+class _Flat:
+    """A stand-in that predicts a constant, so it never has a threshold or a half-maximal intensity."""
+
+    raw_y = False
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> None:
+        self.level = float(np.mean(y))
+
+    def predict_marginals(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return np.full(X.shape[0], self.level), np.ones(X.shape[0])
+
+
+def _fake_factory(name: str, params: dict[str, Any], device: str) -> Any:
+    """Any registry name maps to the weight-free stand-in: a model-agnostic run is a config change only."""
+    assert name in ("gp_mll", "tabpfn_v2_5")
+    return _Flat()
+
+
+def test_generate_also_writes_the_test_split_under_its_own_generator_id(config_path: str) -> None:
+    cfg = load_finetune_recruitment_config(config_path)
+    run_generate(cfg)
+    assert cfg.test_generator_id != cfg.generator_id and cfg.test_shard_dir != cfg.shard_dir
+    assert os.path.exists(os.path.join(cfg.test_shard_dir, "test", COMPLETE_NAME))
+    assert not os.path.exists(os.path.join(cfg.shard_dir, "test"))
+    with open(os.path.join(cfg.run_dir, ft.RESOLVED_CONFIG_NAME), encoding="utf-8") as fh:
+        resolved = yaml.safe_load(fh)["resolved"]
+    assert resolved["test_generator_id"] == cfg.test_generator_id
+    with pytest.raises(FileExistsError):
+        run_generate(cfg)
+
+
+def test_test_set_and_evaluate_validation(config_path: str) -> None:
+    with pytest.raises(ValueError, match="multiple of the 6 context sizes"):
+        load_finetune_recruitment_config(config_path, ["shards.n_test=13"])
+    with pytest.raises(ValueError, match="generator id of generator_config"):
+        load_finetune_recruitment_config(config_path, [f"test_generator_config={_GENERATOR}"])
+    with pytest.raises(KeyError):
+        load_finetune_recruitment_config(config_path, ["evaluate.flor_nats=-20"])
+    with pytest.raises(ValueError, match="online_y_scaler"):
+        load_finetune_recruitment_config(config_path, ["evaluate.online_y_scaler=log"])
+    with pytest.raises(ValueError, match="max_tasks"):
+        load_finetune_recruitment_config(config_path, [f"evaluate.max_tasks={N_TEST + 1}"])
+    cfg = load_finetune_recruitment_config(config_path, ["evaluate.floor_nats=-20", "evaluate.n_boot=7"])
+    assert cfg.evaluate_config().floor_nats == -20.0 and cfg.evaluate_config().n_boot == 7
+
+
+def test_evaluate_refuses_missing_or_foreign_test_shards(config_path: str) -> None:
+    cfg = load_finetune_recruitment_config(config_path, ["evaluate.models=[gp_mll]"])
+    with pytest.raises(FileNotFoundError, match="generate"):
+        run_evaluate(cfg, surrogate_factory=_fake_factory)
+    run_generate(cfg)
+    record_path = os.path.join(cfg.test_shard_dir, CONFIG_NAME)
+    with open(record_path, encoding="utf-8") as fh:
+        record = yaml.safe_load(fh)
+    record["generator_config"]["test_seed"] = 99
+    with open(record_path, "w", encoding="utf-8") as fh:
+        yaml.safe_dump(record, fh)
+    with pytest.raises(ValueError, match="stale or foreign"):
+        run_evaluate(cfg, surrogate_factory=_fake_factory)
+
+
+def test_evaluate_writes_tidy_and_summary_for_any_model_list(config_path: str) -> None:
+    cfg = load_finetune_recruitment_config(config_path, ["evaluate.models=[gp_mll, tabpfn_v2_5]"])
+    run_generate(cfg)
+    summary = run_evaluate(cfg, surrogate_factory=_fake_factory)
+    tidy = pd.read_csv(os.path.join(cfg.evaluate_dir, ft.TIDY_NAME))
+    assert len(tidy) == 2 * N_TEST and set(tidy["model"]) == {"gp_mll", "tabpfn_v2_5"}
+    assert set(tidy["context_size"]) == {5, 8, 10, 12, 20, 30} and set(tidy["family"]) == {"rectified_logistic"}
+    assert set(tidy["moment_case"]) <= {"in_range", "late", "early"}
+    assert set(rt.METRICS) <= set(tidy.columns) and {"task_index", "model_version", "n_query"} <= set(tidy.columns)
+    assert (tidy["n_query"] == 128).all()
+    on_disk = pd.read_csv(os.path.join(cfg.evaluate_dir, ft.SUMMARY_NAME))
+    assert len(on_disk) == len(summary)
+    # one row per model x (6 sizes + the pooled one) x metric; the flat models have no crossing anywhere
+    assert len(summary) == 2 * 7 * len(rt.METRICS)
+    pooled = summary[(summary["context_size"] == ft.ALL_SIZES) & (summary["model"] == "gp_mll")].set_index("metric")
+    assert pooled.loc["threshold_err", "n_excluded"] == N_TEST and pooled.loc["half_max_err", "n_excluded"] == N_TEST
+    assert pooled.loc["r2", "n_excluded"] == 0 and pooled.loc["r2", "n_tasks"] == N_TEST
+    assert np.isnan(pooled.loc["threshold_err", "mean"])
+    with open(os.path.join(cfg.evaluate_dir, ft.RESOLVED_CONFIG_NAME), encoding="utf-8") as fh:
+        resolved = yaml.safe_load(fh)["resolved"]
+    assert resolved["status"] == "finished" and resolved["excluded"]["gp_mll/threshold_err"] == N_TEST
+    with pytest.raises(FileExistsError):
+        run_evaluate(cfg, surrogate_factory=_fake_factory)
+    run_evaluate(cfg, overwrite=True, surrogate_factory=_fake_factory)
+
+
+def test_evaluate_max_tasks_scores_a_prefix(config_path: str) -> None:
+    cfg = load_finetune_recruitment_config(config_path, ["evaluate.models=[gp_mll]", "evaluate.max_tasks=6"])
+    run_generate(cfg)
+    run_evaluate(cfg, surrogate_factory=_fake_factory)
+    tidy = pd.read_csv(os.path.join(cfg.evaluate_dir, ft.TIDY_NAME))
+    assert list(tidy["task_index"]) == list(range(6)) and sorted(tidy["context_size"]) == [5, 8, 10, 12, 20, 30]
+
+
+def test_evaluate_with_the_registered_finetuned_row_end_to_end(config_path: str, tmp_path: Any) -> None:
+    """The real path: build_surrogate(tabpfn_v2_5_rcft, checkpoint=...) on a tiny checkpoint, bar density and all."""
+    checkpoint = str(tmp_path / "tiny.ckpt")
+    save_checkpoint(_conftest().build_tiny_regressor(), checkpoint, {"step": 1})
+    cfg = load_finetune_recruitment_config(config_path, [f"evaluate.checkpoint={checkpoint}", "evaluate.max_tasks=6"])
+    assert main(["generate", "--config", config_path]) == 0
+    assert main(["evaluate", "--config", config_path, "--set", f"evaluate.checkpoint={checkpoint}",
+                 "evaluate.max_tasks=6"]) == 0
+    tidy = pd.read_csv(os.path.join(cfg.evaluate_dir, ft.TIDY_NAME))
+    assert len(tidy) == 6 and set(tidy["model"]) == {"tabpfn_v2_5_rcft"}
+    assert (tidy["model_version"].str.len() > 12).all()                      # the version string carries the weights hash
+    numeric = tidy[[m for m in rt.METRICS if m not in rt.EXCLUDABLE_METRICS]]
+    assert np.isfinite(numeric.to_numpy()).all() and (tidy["sd_context"] > 0).all()
+    with open(os.path.join(cfg.evaluate_dir, ft.RESOLVED_CONFIG_NAME), encoding="utf-8") as fh:
+        resolved = yaml.safe_load(fh)["resolved"]
+    assert resolved["checkpoint"] == checkpoint and len(resolved["checkpoint_hash"]) == 12
+    with pytest.raises(FileNotFoundError, match="checkpoint"):
+        run_evaluate(load_finetune_recruitment_config(config_path), overwrite=True)   # run_dir/best.ckpt does not exist
+
+
+def test_summarise_hand_values_and_exclusion_counts() -> None:
+    rows = []
+    for size, values in ((5, [1.0, 3.0]), (8, [2.0, 4.0])):
+        for i, v in enumerate(values):
+            row = {"model": "m", "model_version": "v1", "context_size": size}
+            row.update({metric: 0.5 for metric in rt.METRICS})
+            row["r2"] = v
+            row["threshold_err"] = np.nan if (size == 5 and i == 0) else 0.1
+            rows.append(row)
+    summary = summarise(pd.DataFrame(rows), n_boot=200, ci_level=0.9, seed=1).set_index(["context_size", "metric"])
+    assert summary.loc[(5, "r2"), "mean"] == pytest.approx(2.0) and summary.loc[(8, "r2"), "mean"] == pytest.approx(3.0)
+    assert summary.loc[("all", "r2"), "mean"] == pytest.approx(2.5) and summary.loc[("all", "r2"), "n_tasks"] == 4
+    low, high = summary.loc[(5, "r2"), ["ci_lo", "ci_hi"]]
+    assert 1.0 <= low <= 2.0 <= high <= 3.0                                # a bootstrap of {1, 3}
+    cell = summary.loc[(5, "threshold_err")]
+    assert (cell["n_tasks"], cell["n_valid"], cell["n_excluded"]) == (2, 1, 1) and cell["mean"] == pytest.approx(0.1)
+    assert summary.loc[("all", "threshold_err"), "n_excluded"] == 1
+    bad = pd.DataFrame(rows)
+    bad.loc[0, "r2"] = np.nan
+    with pytest.raises(ValueError, match="non-finite r2"):
+        summarise(bad, n_boot=10, ci_level=0.9, seed=1)

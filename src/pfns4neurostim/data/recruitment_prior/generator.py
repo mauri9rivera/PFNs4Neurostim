@@ -39,7 +39,7 @@ __all__ = ["CurveTask", "KnobValue", "SPLITS", "generator_id", "task_rng", "samp
 #: A manifest cell: every knob is a number, a string or a flag; a knob that does not exist for a task is absent.
 KnobValue = Union[float, int, str, bool]
 #: Task splits and the config key of their base seed (disjoint seed streams).
-SPLITS: dict[str, str] = {"train": "seed", "validation": "validation_seed"}
+SPLITS: dict[str, str] = {"train": "seed", "validation": "validation_seed", "test": "test_seed"}
 
 #: Length of :func:`generator_id` in hex characters (same convention as ``config._environment_hash``).
 _ID_HEX_CHARS = 12
@@ -53,7 +53,7 @@ class CurveTask:
 
     Attributes:
         index: Task index within its split.
-        split: ``'train'`` or ``'validation'`` (a key of :data:`SPLITS`).
+        split: ``'train'``, ``'validation'`` or ``'test'`` (a key of :data:`SPLITS`).
         x_context: Context intensities in [0, 1], shape [n_context].
         y_context: Context responses (positive, finite), shape [n_context].
         x_query: Query intensities in [0, 1], shape [n_query].
@@ -104,7 +104,7 @@ def task_rng(cfg: Mapping[str, Any], split: str, index: int) -> np.random.Genera
 
     Args:
         cfg: The resolved generator config.
-        split: ``'train'`` or ``'validation'``.
+        split: ``'train'``, ``'validation'`` or ``'test'``.
         index: Task index within the split.
 
     Returns:
@@ -176,13 +176,13 @@ def sample_curve_task(cfg: Mapping[str, Any], rng: np.random.Generator, index: i
 
     Order (generator_spec "Sampling order for one task"): visible curve (family, recruitment moment, steepness,
     magnitude, outliers; flat draws are redrawn within family and case), noise knobs and their solve on the store
-    grid, context size, context placement, query intensities, then the responses (context first, then query).
+    grid, context size (random by regime, or fixed by task index in the test config), context placement, query intensities, then the responses (context first, then query).
 
     Args:
         cfg: The resolved generator config (``configs/generator/recruitment_prior_mvp.yaml``).
         rng: Random generator, normally :func:`task_rng` of ``(cfg, split, index)``.
         index: Task index within the split (recorded, and named in errors).
-        split: ``'train'`` or ``'validation'``.
+        split: ``'train'``, ``'validation'`` or ``'test'``.
 
     Returns:
         The task; arrays are float64.
@@ -205,7 +205,7 @@ def sample_curve_task(cfg: Mapping[str, Any], rng: np.random.Generator, index: i
     knobs_noise = noise.sample_noise_knobs(cfg["noise"], params.moment_case, rng)
     solved = noise.solve_noise(mu_grid, params.offset, knobs_noise, cfg["noise"])
 
-    regime, n_context = placement.sample_context_size(cfg["context_size"], rng)
+    regime, n_context = placement.sample_context_size(cfg["context_size"], rng, index)
     x_context, placement_record = placement.place_context(cfg["placement"], n_context, rng)   # [n_context]
     x_query, query_record = placement.sample_query(cfg["query"], rng)                          # [n_query]
 

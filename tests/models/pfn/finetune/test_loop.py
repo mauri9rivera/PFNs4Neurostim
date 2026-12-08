@@ -167,8 +167,8 @@ def fake_shard_dir(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setattr(shards, "task_rng", lambda cfg, split, i: np.random.default_rng([3, i, 0 if split == "train" else 1]))
     monkeypatch.setattr(shards, "_code_version", lambda: None)
     root = str(tmp_path / "shards")
-    directory = write_shards({"seed": 1}, root, "train", N_FAKE, 4)
-    write_shards({"seed": 1}, root, "validation", N_VALIDATION, N_VALIDATION)
+    directory = write_shards({"seed": 1, "validation_seed": 2}, root, "train", N_FAKE, 4)
+    write_shards({"seed": 1, "validation_seed": 2}, root, "validation", N_VALIDATION, N_VALIDATION)
     return directory
 
 

@@ -5,7 +5,7 @@ a folder)::
 
     <root>/<generator_id>/
         config.yaml                  # generator_config, generator_id, code_version (written once)
-        <split>/                     # 'train' | 'validation'
+        <split>/                     # 'train' | 'validation' | 'test'
             shard_00000.npz ...      # tasks k*shard_size .. (k+1)*shard_size - 1, in index order
             manifest.csv             # one row per task
             _COMPLETE                # written last; a split without it is an interrupted write
@@ -297,7 +297,9 @@ def write_shards(
     Args:
         cfg: Resolved generator config.
         root: Directory that holds one folder per generator id (a caller argument; the CLI default is Step 6's job).
-        split: ``'train'`` or ``'validation'`` (a key of ``SPLITS``).
+        split: A key of ``SPLITS``: ``'train'``, ``'validation'`` or ``'test'``. The seed of the split is the config key
+            ``SPLITS[split]`` (``seed`` / ``validation_seed`` / ``test_seed``); a config without it is refused. The test
+            split usually comes from its own generator config, so it lands under its own ``<generator_id>`` folder.
         n_tasks: Number of tasks in the split.
         shard_size: Tasks per shard; the last shard may hold fewer.
         overwrite: Replace an existing, complete or interrupted, ``<split>`` folder instead of refusing.
@@ -306,12 +308,15 @@ def write_shards(
         Path of ``<root>/<generator_id>/``.
 
     Raises:
-        ValueError: Unknown split, non-positive sizes, a non-finite task value (naming the task index and its knobs),
-            or an existing ``config.yaml`` of a different config.
+        ValueError: Unknown split, a config without the split's seed key, non-positive sizes, a non-finite task value
+            (naming the task index and its knobs), or an existing ``config.yaml`` of a different config.
         FileExistsError: The split folder exists and ``overwrite`` is False.
     """
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; expected one of {sorted(SPLITS)}")
+    if SPLITS[split] not in cfg:
+        raise ValueError(f"the generator config has no {SPLITS[split]!r} key, which seeds the {split!r} split; add it "
+                         f"to the generator YAML (a different value from the other splits' seeds)")
     if n_tasks < 1 or shard_size < 1:
         raise ValueError(f"n_tasks ({n_tasks}) and shard_size ({shard_size}) must be positive")
     gid = generator_id(cfg)

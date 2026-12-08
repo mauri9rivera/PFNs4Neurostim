@@ -6,6 +6,7 @@ so the file format, determinism, completion and fail-fast behaviour are pinned i
 """
 from __future__ import annotations
 
+import copy
 import filecmp
 import hashlib
 import json
@@ -18,7 +19,7 @@ import pytest
 import yaml
 
 from pfns4neurostim.data.recruitment_prior import shards
-from pfns4neurostim.data.recruitment_prior.generator import CurveTask, generator_id, sample_curve_task, task_rng
+from pfns4neurostim.data.recruitment_prior.generator import SPLITS, CurveTask, generator_id, sample_curve_task, task_rng
 from pfns4neurostim.data.recruitment_prior.shards import load_manifest, read_shards, write_shards
 
 _CFG_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "configs", "generator", "recruitment_prior_mvp.yaml")
@@ -276,7 +277,7 @@ def test_nonfinite_fields_rejected(fake: dict[str, Any], tmp_path: Any, monkeypa
 
 def test_bad_knobs_and_arguments(fake: dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="unknown split"):
-        write_shards(fake, str(tmp_path), "test", 2, 2)
+        write_shards(fake, str(tmp_path), "bogus", 2, 2)
     with pytest.raises(ValueError, match="positive"):
         write_shards(fake, str(tmp_path), "train", 0, 2)
     for bad in ({"x": float("nan")}, {"x": "12"}, {"x": ""}, {"shard": 1}):
@@ -354,3 +355,97 @@ def test_real_generator_shards_finite_and_padded(real_cfg: dict[str, Any], tmp_p
             assert (data["x_context"][j, n[j]:] == 0.0).all()
     df = load_manifest(directory, "train")
     assert isinstance(df, pd.DataFrame) and df["task_index"].is_monotonic_increasing
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# test split (plan Step 7): seeded by the config's ``test_seed``, usually from its own generator config
+# ----------------------------------------------------------------------------------------------------------------------
+TRAINING_GENERATOR_ID = "759e57389c38"  # the declared MVP prior; adding a key to its YAML would move it
+TEST_SEED = 44
+
+
+@pytest.fixture
+def split_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make sure ``SPLITS`` knows the test split (the generator module owns the dict; setitem is a no-op once it does)."""
+    monkeypatch.setitem(SPLITS, "test", "test_seed")
+
+
+@pytest.fixture
+def seeded_cfg(real_cfg: dict[str, Any]) -> dict[str, Any]:
+    """A generator config with a test seed (a different config, hence a different id, than ``real_cfg``)."""
+    cfg = copy.deepcopy(real_cfg)
+    cfg["test_seed"] = TEST_SEED
+    return cfg
+
+
+def _key(task: CurveTask) -> tuple[bytes, bytes, bytes]:
+    return task.x_query.tobytes(), task.y_query.tobytes(), task.y_context.tobytes()
+
+
+def test_training_generator_id_is_unchanged(real_cfg: dict[str, Any]) -> None:
+    assert generator_id(real_cfg) == TRAINING_GENERATOR_ID
+    assert "test_seed" not in real_cfg
+
+
+def test_test_split_round_trip_and_byte_identical(split_enabled: None, seeded_cfg: dict[str, Any], tmp_path: Any) -> None:
+    a = write_shards(seeded_cfg, str(tmp_path / "a"), "test", 7, 3)
+    b = write_shards(seeded_cfg, str(tmp_path / "b"), "test", 7, 3)
+    assert sorted(_files(os.path.join(a, "test"))) == ["_COMPLETE", "manifest.csv", "shard_00000.npz", "shard_00001.npz",
+                                                       "shard_00002.npz"]
+    for rel in _files(a):
+        assert filecmp.cmp(os.path.join(a, rel), os.path.join(b, rel), shallow=False), rel
+    got = list(read_shards(a, "test"))
+    assert [t.split for t in got] == ["test"] * 7
+    for i, task in enumerate(got):
+        _assert_task_equal(task, sample_curve_task(seeded_cfg, task_rng(seeded_cfg, "test", i), index=i, split="test"))
+    assert len(load_manifest(a, "test")) == 7
+
+
+def test_test_split_has_no_overlap_with_train_and_validation(split_enabled: None, seeded_cfg: dict[str, Any], tmp_path: Any) -> None:
+    n = 6
+    directory = write_shards(seeded_cfg, str(tmp_path), "train", n, n)
+    write_shards(seeded_cfg, str(tmp_path), "validation", n, n)
+    assert write_shards(seeded_cfg, str(tmp_path), "test", n, n) == directory  # same generator: same folder, own split
+    keys = {split: [_key(t) for t in read_shards(directory, split)] for split in ("train", "validation", "test")}
+    for split, ks in keys.items():
+        assert len(set(ks)) == n, split
+    assert not set(keys["train"]) & set(keys["test"])
+    assert not set(keys["validation"]) & set(keys["test"])
+    assert not set(keys["train"]) & set(keys["validation"])
+    # same index, different draw
+    assert not np.array_equal(next(read_shards(directory, "test")).y_query, next(read_shards(directory, "train")).y_query)
+
+
+def test_test_seed_changes_the_test_tasks_only(split_enabled: None, seeded_cfg: dict[str, Any], tmp_path: Any) -> None:
+    other = dict(seeded_cfg, test_seed=TEST_SEED + 1)
+    a = write_shards(seeded_cfg, str(tmp_path / "a"), "test", 3, 3)
+    b = write_shards(other, str(tmp_path / "b"), "test", 3, 3)
+    assert not any(np.array_equal(x.y_query, y.y_query) for x, y in zip(read_shards(a, "test"), read_shards(b, "test")))
+    # train under the two configs differs only because the generator id (part of the task stream key) differs: both are
+    # valid, distinct priors; the point is that each id has its own folder.
+    assert os.path.basename(a) != os.path.basename(b)
+
+
+def test_missing_test_seed_raises_a_clear_error(split_enabled: None, real_cfg: dict[str, Any], tmp_path: Any) -> None:
+    with pytest.raises(ValueError, match="test_seed"):
+        write_shards(real_cfg, str(tmp_path), "test", 2, 2)
+    assert not os.listdir(str(tmp_path))  # nothing was created
+    # train and validation of the same config still work
+    write_shards(real_cfg, str(tmp_path), "train", 2, 2)
+    write_shards(real_cfg, str(tmp_path), "validation", 2, 2)
+    with pytest.raises(FileNotFoundError):
+        read_shards(os.path.join(str(tmp_path), generator_id(real_cfg)), "test")
+
+
+def test_test_split_from_its_own_generator_config(split_enabled: None, real_cfg: dict[str, Any], seeded_cfg: dict[str, Any],
+                                                  tmp_path: Any) -> None:
+    """The usual case: train/validation from the full prior, test from a rectified-logistic-only config."""
+    test_only = copy.deepcopy(seeded_cfg)
+    test_only["family"]["weights"] = {"rectified_logistic": 1.0, "logistic5": 0.0, "gp_warp": 0.0}
+    train_dir = write_shards(real_cfg, str(tmp_path), "train", 2, 2)
+    test_dir = write_shards(test_only, str(tmp_path), "test", 12, 6)
+    assert train_dir != test_dir and os.path.basename(test_dir) == generator_id(test_only)
+    assert sorted(os.listdir(train_dir)) == ["config.yaml", "train"]      # the test split did not land in the train folder
+    assert sorted(os.listdir(test_dir)) == ["config.yaml", "test"]
+    families = {t.knobs["family"] for t in read_shards(test_dir, "test")}
+    assert families == {"rectified_logistic"}

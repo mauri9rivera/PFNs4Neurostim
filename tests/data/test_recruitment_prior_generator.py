@@ -118,13 +118,13 @@ def test_train_and_validation_streams_differ_for_every_index(cfg: dict[str, Any]
 
 
 def test_task_rng_is_the_documented_stream_and_rejects_unknown_split(cfg: dict[str, Any]) -> None:
-    assert SPLITS == {"train": "seed", "validation": "validation_seed"}
+    assert SPLITS == {"train": "seed", "validation": "validation_seed", "test": "test_seed"}
     assert task_rng(cfg, "train", 5).random() == task_rng(cfg, "train", 5).random()
     assert task_rng(cfg, "train", 5).random() != task_rng(cfg, "validation", 5).random()
     with pytest.raises(ValueError, match="split"):
-        task_rng(cfg, "test", 0)
+        task_rng(cfg, "bogus", 0)
     with pytest.raises(ValueError, match="split"):
-        sample_curve_task(cfg, task_rng(cfg, "train", 0), 0, "test")
+        sample_curve_task(cfg, task_rng(cfg, "train", 0), 0, "bogus")
 
 
 def test_generator_id_stable_under_key_order_and_sensitive_to_values(cfg: dict[str, Any]) -> None:

@@ -1,15 +1,23 @@
-# Finetune TabPFN-2.5 on the synthetic recruitment-curve prior: minimal first version (plan Step 6, written 2026-12-08).
+# Finetune TabPFN-2.5 on the synthetic recruitment-curve prior: minimal first version (plan Step 6, written 2026-12-08;
+# test set and evaluate block added for plan Step 7, 2026-12-08).
 # Hyp D exploratory arm; plan: docs/recruitment_curve_finetuning/plan.md (Steps 3, 5, 6, 7); settings: Step 5, "Settled
 # before the build" (decisions_2026-12-07.md, "Step 5").
 #
 # Commands (one line each; --set takes dotted keys and refuses to invent one):
 #   python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml
 #   python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetune_recruitment_mvp.yaml --set finetune.learning_rate=3.0e-7
-# Add --overwrite to replace existing shards (generate) or an existing run's checkpoints (finetune).
+#   python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetune_recruitment_mvp.yaml --set evaluate.checkpoint=<path to best.ckpt>
+# Add --overwrite to replace existing shards (generate), an existing run's checkpoints (finetune) or an evaluation (evaluate).
 #
 # LEARNING RATE. learning_rate has no default anywhere in code; it is one value per run. 1.0e-6 is the middle of the
 #   sweep: Step 7 runs 3.0e-7 / 1.0e-6 / 1.0e-5 and chooses on held-out SYNTHETIC validation only (seed 43). No real task
 #   is ever used to choose it, or to stop a run.
+#
+# TEST SET AND EVALUATION (user, 2026-12-08): the test split comes from its own generator file
+#   (configs/generator/recruitment_prior_mvp_test.yaml: 10,002 tasks = 1,667 per context size 5 / 8 / 10 / 12 / 20 / 30,
+#   rectified-logistic only, no beyond-range curves, test_seed 44), so its shards sit in their own <generator_id> folder.
+#   `evaluate` scores every model of evaluate.models with the same code (adding gp_mll is a config change only) and writes
+#   tidy.csv + summary.csv under <run_dir>/evaluate/. There is no pass/fail margin: the table is the result.
 #
 # Who chose what:
 #   * user, Step 5 settings 2026-12-07: one pass over about 100,000 tasks, no epochs (n_passes 1); 2 estimators to train
@@ -26,6 +34,7 @@ experiment: finetune_recruitment
 tag: baseline                       # run dir: <output_root>/<generator_id>/<tag>
 
 generator_config: configs/generator/recruitment_prior_mvp.yaml   # plain YAML by path: never composed, never touched by --set
+test_generator_config: configs/generator/recruitment_prior_mvp_test.yaml   # the held-out test set's generator (own id, own shard folder)
 shard_root: data/synthetic-recruitment                           # shards: <shard_root>/<generator_id>/{train,validation}
 output_root: output/recruitment_prior/finetune                   # run dir: <output_root>/<generator_id>/<tag>
 base_model: tabpfn_v2_5             # registry row whose default checkpoint is finetuned; its model_version is recorded
@@ -33,6 +42,7 @@ base_model: tabpfn_v2_5             # registry row whose default checkpoint is f
 shards:
   n_train: 100000                   # one pass over about 100,000 tasks (user, 2026-12-07)
   n_validation: 1000                # held-out synthetic tasks, validation_seed 43
+  n_test: 10002                     # 1,667 per fixed context size x 6 sizes, test_seed 44 (user, 2026-12-08)
   shard_size: 1000                  # tasks per .npz (first principles)
 
 finetune:                           # one key per FinetuneConfig field (models/pfn/finetune/loop.py)
@@ -48,3 +58,17 @@ finetune:                           # one key per FinetuneConfig field (models/p
   n_validation_tasks: 1000          # the whole validation split (first principles)
   seed: 42
   device: cuda
+
+evaluate:                           # `evaluate` subcommand (plan Step 7); see EvaluateConfig in experiments/finetune_recruitment.py
+  checkpoint: null                  # null = <run_dir>/best.ckpt; given to every model whose params have `checkpoint: null`
+  models: [tabpfn_v2_5, tabpfn_v2_5_rcft]   # registry keys, built as bed_reconstruction builds them (user, 2026-12-08)
+  model_params: {}                  # per-model overrides on top of configs/model/<name>.yaml, e.g. {tabpfn_v2_5_rcft: {n_estimators: 2}}
+  online_y_scaler: minmax           # affine y scaler fitted on each task's context; the setting of the BED reconstruction runs (Step 8)
+  floor_nats: -20.0                 # per-observation log-density floor, range-normalised nats (user: the Step 8 floor)
+  half_max_fraction: 0.5            # half-maximal intensity level (user, 2026-12-08); the threshold level is steepness.rise_fractions[0] of the test generator
+  n_boot: 2000                      # bootstrap resamples of the summary CIs (first principles)
+  ci_level: 0.95                    # (first principles)
+  seed: 42
+  device: cuda                      # GPU on Mila or Narval; --set evaluate.device=cpu for a local run
+  max_tasks: null                   # null = all test tasks; a smoke run sets a multiple of 6
+  log_every_tasks: 500              # progress line interval (first principles)
