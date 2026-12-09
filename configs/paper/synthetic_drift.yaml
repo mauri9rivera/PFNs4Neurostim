@@ -13,15 +13,15 @@
 # (c) the example forecast on `draw` of example_scenario: the electrode best at the start, the one best at the end and
 #     the next best by session-mean truth, all ranked on the exact truth; each model's line is its forecast at T + 1 of
 #     every refit (the run's grid table), the band its central interval at the stimulations delivered.
-# The draw (draw00) was CHOSEN FOR DISPLAY (2026-12-09): kept by every scenario of (a), and its migration moves the best
-# electrode from #27 to #4.
+# The draw (draw00) was CHOSEN FOR DISPLAY (2026-12-09): kept by every scenario of (a). Panel (c) shows its fast peak swap
+# (user, 2026-12-09; it showed migration before), which moves the best electrode from #27 to #43.
 kind: synthetic_drift
 forecast_run: output/neural-drift/drift-synthetic/forecast/recalibrated
 protocol: shuffle            # the run's only protocol
 draw: draw00                 # panels (a) and (c)
 map_scenarios: ["null", gain, migration, swap_fast]   # quoted: a bare null is YAML None
 rank_scenarios: [gain, migration, swap_fast]
-example_scenario: migration
+example_scenario: swap_fast   # the peak swap of panel (a)
 example_models: [tabpfn_v2_5_t, gp_static, gp_drift]
 score_models: [tabpfn_v2_5_t, tabpfn_v2_5, gp_static, gp_drift, gp_forget]   # as the spinal figure
 out_dir: output/paper-draft
