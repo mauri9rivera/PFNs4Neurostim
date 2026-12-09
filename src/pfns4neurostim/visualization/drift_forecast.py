@@ -257,6 +257,7 @@ def _top_row(
     n_top: int,
     y_key: str,
     x_axis: str,
+    t1_forecast: bool = False,
 ) -> None:
     """The top-row panels: the ``n_top`` best electrodes one by one (and, per window, their mean).
 
@@ -268,11 +269,14 @@ def _top_row(
         n_top: Number of single electrodes.
         y_key: :func:`style.axis_label` key of the response axis.
         x_axis: ``'stimulation'`` (:func:`draw_hit_track`) or ``'window'`` (:func:`draw_forecast_track`).
+        t1_forecast: Stimulation index only: each model's line is its ``T + 1`` forecast of every refit
+            (:func:`draw_hit_track`).
     """
     titles = [style.DRIFT_ILLUSTRATION_TOP_TITLES[i].format(electrode=int(ranked[i])) for i in range(n_top)]
     if x_axis == "stimulation":
         for i, ax in enumerate(axes):
-            draw_hit_track(ax, cf, models, int(ranked[i]), title=titles[i], y_key=y_key if i == 0 else None)
+            draw_hit_track(ax, cf, models, int(ranked[i]), title=titles[i], y_key=y_key if i == 0 else None,
+                           t1_forecast=t1_forecast)
         return
     groups = [(ranked[[i]], titles[i]) for i in range(n_top)]
     groups.append((ranked[:n_top], style.DRIFT_ILLUSTRATION_MEAN_TITLE.format(n=n_top)))
@@ -288,6 +292,7 @@ def draw_hit_track(
     *,
     title: str | None,
     y_key: str | None,
+    t1_forecast: bool = False,
 ) -> None:
     """One electrode through the session on the stimulation index: its hits, each model's forecasts, the ground truth.
 
@@ -296,6 +301,12 @@ def draw_hit_track(
     thin vertical lines mark where each refit starts forecasting (``(origin + 1) * window``); the window ground truth
     is a dashed step over each window. The y range covers every hit, forecast mean and ground truth.
 
+    With ``t1_forecast`` (synthetic runs, 2026-12-09) each model's line is instead its forecast of this electrode at the
+    first stimulation ``T + 1 = (origin + 1) * window`` of every refit, read from ``cf.grid_mean`` (the map the pick is
+    the argmax of), so the electrode has a forecast for every window, stimulated or not; the band stays the central
+    interval at the stimulations the electrode was actually delivered (the scored targets). A shuffled session hits an
+    electrode at random positions, so the target-only line of the default view stops at the electrode's last hit.
+
     Args:
         ax: Target axes.
         cf: The channel.
@@ -303,13 +314,21 @@ def draw_hit_track(
         electrode: Electrode index.
         title: Panel title, or None.
         y_key: :func:`style.axis_label` key of the response axis, or None for no y label.
+        t1_forecast: Draw each model's line from its ``T + 1`` forecast of every refit (needs ``cf.grid_mean``).
+
+    Raises:
+        ValueError: If ``t1_forecast`` is set on a channel without ``grid_mean``.
     """
+    if t1_forecast and cf.grid_mean is None:
+        raise ValueError(f"{cf.implant}/{cf.muscle}: t1_forecast needs the run's grid table (grid_mean is None)")
     hits = cf.hits[cf.hits["electrode"] == electrode].sort_values("j")
     tg = cf.targets[(cf.targets["electrode"] == electrode) & cf.targets["model"].isin(models)].sort_values("j")
     gt = cf.gt[:, electrode]                                                 # [S]
     truth = None if cf.truth is None else cf.truth[:, electrode]            # [J]
+    t1 = (np.asarray(cf.origins, dtype=float) + 1.0) * cf.window                   # [K] first target stimulation
+    t1_means = {m: np.asarray(cf.grid_mean[m], dtype=float)[:, electrode] for m in models} if t1_forecast else {}   # [K]
     shown = np.concatenate([gt, tg["mean"].to_numpy(float), hits["y"].to_numpy(float),
-                            np.array([]) if truth is None else truth])
+                            np.array([]) if truth is None else truth, *t1_means.values()])
     shown = shown[np.isfinite(shown)]
     lo, hi = (float(shown.min()), float(shown.max())) if shown.size else (0.0, 1.0)
     pad = style.DRIFT_ILLUSTRATION_YPAD * (hi - lo if hi > lo else max(abs(hi), 1.0))
@@ -319,7 +338,10 @@ def draw_hit_track(
     for m in models:
         d = tg[tg["model"] == m]
         ax.fill_between(d["j"], d["q_lo"], d["q_hi"], color=style.model_color(m), alpha=style.BAND_ALPHA / 2, lw=0)
-        ax.plot(d["j"], d["mean"], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.5, label="_nolegend_"))
+        if t1_forecast:
+            ax.plot(t1, t1_means[m], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.5, label="_nolegend_"))
+        else:
+            ax.plot(d["j"], d["mean"], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.5, label="_nolegend_"))
     edges = np.append(cf.windows, cf.windows[-1] + 1) * cf.window            # [S + 1] window starts, then the end
     ax.stairs(gt, edges, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
     if truth is not None:
@@ -511,6 +533,7 @@ def plot_channel_illustration(
     n_top: int = style.DRIFT_ILLUSTRATION_TOP_ELECTRODES,
     unit_scale: bool = style.DRIFT_ILLUSTRATION_UNIT_SCALE,
     x_axis: str = next(iter(style.DRIFT_ILLUSTRATION_X_AXES)),
+    t1_forecast: bool = False,
 ) -> mpl.figure.Figure:
     """How each model forecasts the next window on one EMG channel (the package's ``forecast_illustration.plot``).
 
@@ -531,14 +554,18 @@ def plot_channel_illustration(
         unit_scale: Draw responses on the channel's 0-1 scale (:func:`unit_scaled`) instead of raw EMG.
         x_axis: Top row on the stimulation index (``'stimulation'``) or per window (``'window'``); the keys of
             :data:`style.DRIFT_ILLUSTRATION_X_AXES`.
+        t1_forecast: Stimulation index only: each model's top-row line is its ``T + 1`` forecast of every refit
+            (:func:`draw_hit_track`; synthetic runs).
 
     Returns:
         The figure.
 
     Raises:
-        ValueError: If none of ``models`` is in ``cf``, ``n_top`` or ``x_axis`` is out of range, or a map origin is not
-            an origin.
+        ValueError: If none of ``models`` is in ``cf``, ``n_top`` or ``x_axis`` is out of range, a map origin is not
+            an origin, or ``t1_forecast`` is set on the window axis.
     """
+    if t1_forecast and x_axis != "stimulation":
+        raise ValueError("t1_forecast applies to the stimulation-index view only")
     y_key = "emg_response_unit" if unit_scale else "emg_response"
     if unit_scale:
         cf = unit_scaled(cf)
@@ -576,7 +603,8 @@ def plot_channel_illustration(
                              height_ratios=heights)
     n_panels = n_top + (x_axis == "window")
     top = outer[0, 0].subgridspec(1, n_panels)
-    _top_row([fig.add_subplot(top[0, i]) for i in range(n_panels)], cf, drawn, ranked, n_top, y_key, x_axis)
+    _top_row([fig.add_subplot(top[0, i]) for i in range(n_panels)], cf, drawn, ranked, n_top, y_key, x_axis,
+             t1_forecast=t1_forecast)
     mesh = None
     for r, k in enumerate(rows):
         sub = outer[1 + r, 0].subgridspec(1, n_cols)
@@ -585,7 +613,8 @@ def plot_channel_illustration(
     cb.set_label(style.axis_label(y_key))
 
     text = style.DRIFT_ILLUSTRATION_TEXT
-    handles = [_legend_handle("line", text["forecast"].format(model=style.model_label(m), c=100.0 * cf.coverage),
+    handles = [_legend_handle("line", text["forecast_t1" if t1_forecast else "forecast"].format(
+                                  model=style.model_label(m), c=100.0 * cf.coverage, w=cf.window),
                               **{k: v for k, v in style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.7).items()
                                  if k != "label"}) for m in drawn]
     handles += [
@@ -1132,14 +1161,16 @@ def plot_context_sensitivity(
     *,
     nominal_coverage: float,
     models: Sequence[str] | None = None,
+    groups: Sequence[tuple[str, Sequence[str]]] | None = None,
 ) -> mpl.figure.Figure:
-    """Forecast scores against the stimulations kept per window (context-size sensitivity).
+    """Forecast scores against the stimulations kept per window (context-size sensitivity), one row per channel group.
 
-    Panels (:data:`style.DRIFT_SENSITIVITY_PANELS`), all absolute: the mean CRPS per forecast as a fraction of the
+    Columns (:data:`style.DRIFT_SENSITIVITY_PANELS`), all absolute: the mean CRPS per forecast as a fraction of the
     channel's response range, the mean relative regret of the picked electrode and the central PIT coverage. Each
-    channel's value is first averaged over the Sobol draws; the line is the mean over channels and the band +-1.96 SE
-    over channels (omitted for one channel). Each context size sits at the stimulations it keeps per window
-    (:func:`sensitivity_x`); the whole array is the rightmost point.
+    channel's value is first averaged over the Sobol draws; the line is the mean over the row's channels and the band
+    +-1.96 SE over them (omitted for one channel). Each context size sits at the stimulations it keeps per window, over
+    the row's channels (:func:`sensitivity_x`); the whole array is the rightmost point. The y axis is shared down each
+    column, so the rows compare directly (2026-12-09: the pooled and per-animal figures became one figure).
 
     Args:
         channel_scores: ``channel_scores`` of a context-sampling run.
@@ -1147,41 +1178,58 @@ def plot_context_sensitivity(
         kept: Stimulations kept per window per channel and size (see :func:`sensitivity_x`).
         nominal_coverage: Nominal central coverage of the PIT panel.
         models: Models drawn; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
+        groups: Rows, each ``(name, implants pooled in it)``; default one row of every implant
+            (:data:`style.DRIFT_RANK_POOLED_NAME`).
 
     Returns:
         The figure.
+
+    Raises:
+        ValueError: If a group names no implant of the run.
     """
     table = context_sensitivity_table(channel_scores, ranges)
     order = _ordered_models(list(dict.fromkeys(table["model"])), models)
-    ns, xs = sensitivity_x(table, kept)                                               # [n_sizes], [n_sizes]
+    implants = list(dict.fromkeys(table["implant"]))
+    rows = list(groups) if groups is not None else [(style.DRIFT_RANK_POOLED_NAME, implants)]
     panels = style.DRIFT_SENSITIVITY_PANELS
-    fig, axes = style.figure(style.DRIFT_SENSITIVITY_WIDTH, nrows=1, ncols=len(panels),
-                             panel_aspect=style.DRIFT_REGRET_PANEL_ASPECT, layout=style.LAYOUT_ENGINE, squeeze=False)
-    for ax, (col, key, ref_value) in zip(axes[0], panels):
-        for model in order:
-            d = table[table["model"] == model]
-            piv = d.assign(channel=d["implant"] + "|" + d["muscle"]).pivot(index="n_per_window", columns="channel",
-                                                                             values=col)
-            piv = piv.reindex(ns)                                                    # [n_sizes, channels]
-            if not np.isfinite(piv.to_numpy(dtype=float)).any():
-                continue
-            mu = piv.mean(axis=1)
-            ax.plot(xs, mu.to_numpy(), **style.plot_kwargs(model, label=style.model_label(model)))
-            n_ch = piv.notna().sum(axis=1)
-            if piv.shape[1] > 1:
-                se = style.DRIFT_SE_BAND_MULTIPLE * piv.std(axis=1, ddof=1) / np.sqrt(n_ch)
-                ax.fill_between(xs, (mu - se).to_numpy(), (mu + se).to_numpy(), color=style.model_color(model),
-                                alpha=style.BAND_ALPHA / 2, lw=0)
-        if ref_value is not None:
-            ax.axhline(ref_value, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
-        if col == "pit_coverage":
-            ax.axhline(nominal_coverage, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
-        label = style.axis_label(key)
-        ax.set_ylabel(label.format(coverage=nominal_coverage) if "{" in label else label)
-        ax.set_xlabel(style.axis_label("kept_per_window"))
-        ax.set_xlim(left=0)
+    fig, axes = style.figure(style.DRIFT_SENSITIVITY_WIDTH, nrows=len(rows), ncols=len(panels),
+                             panel_aspect=style.DRIFT_REGRET_PANEL_ASPECT, layout=style.LAYOUT_ENGINE, squeeze=False,
+                             sharex=True, sharey="col")
+    for r, (name, members) in enumerate(rows):
+        sub = table[table["implant"].isin(list(members))]
+        if sub.empty:
+            raise ValueError(f"sensitivity row {name!r}: none of {list(members)} is in the run ({implants})")
+        ns, xs = sensitivity_x(sub, kept)                                             # [n_sizes], [n_sizes]
+        n_channels = len(sub[["implant", "muscle"]].drop_duplicates())
+        for c, (ax, (col, key, ref_value)) in enumerate(zip(axes[r], panels)):
+            for model in order:
+                d = sub[sub["model"] == model]
+                piv = d.assign(channel=d["implant"] + "|" + d["muscle"]).pivot(index="n_per_window", columns="channel",
+                                                                                 values=col)
+                piv = piv.reindex(ns)                                                # [n_sizes, channels]
+                if not np.isfinite(piv.to_numpy(dtype=float)).any():
+                    continue
+                mu = piv.mean(axis=1)
+                ax.plot(xs, mu.to_numpy(), **style.plot_kwargs(model, label=style.model_label(model)))
+                n_ch = piv.notna().sum(axis=1)
+                if piv.shape[1] > 1:
+                    se = style.DRIFT_SE_BAND_MULTIPLE * piv.std(axis=1, ddof=1) / np.sqrt(n_ch)
+                    ax.fill_between(xs, (mu - se).to_numpy(), (mu + se).to_numpy(), color=style.model_color(model),
+                                    alpha=style.BAND_ALPHA / 2, lw=0)
+            if ref_value is not None:
+                ax.axhline(ref_value, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
+            if col == "pit_coverage":
+                ax.axhline(nominal_coverage, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
+            label = style.axis_label(key)
+            ax.set_ylabel(label.format(coverage=nominal_coverage) if "{" in label else label)
+            ax.tick_params(labelleft=True)
+            if r == len(rows) - 1:
+                ax.set_xlabel(style.axis_label("kept_per_window"))
+            ax.set_xlim(left=0)
+            if c == 0:
+                ax.set_title(style.DRIFT_SENSITIVITY_ROW_TITLE.format(name=name, n=n_channels), loc="left")
     handles, labels = [], []
-    for ax in axes[0]:
+    for ax in axes.ravel():
         for h, lab in zip(*ax.get_legend_handles_labels()):
             if lab not in labels:
                 handles.append(h)
@@ -1190,8 +1238,8 @@ def plot_context_sensitivity(
     labels.append(style.DRIFT_SE_BAND_LABEL)
     fig.legend(handles, labels, loc="outside lower center", ncol=min(len(labels), style.DRIFT_LEGEND_MAX_COLUMNS),
                frameon=False, fontsize=style.FONT_SIZES["legend"])
-    implants = ", ".join(implant_label(i) for i in dict.fromkeys(table["implant"]))
     n_draws = int(table.loc[table["sampling"] != "full", "n_draws"].max()) if (table["sampling"] != "full").any() else 0
     fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["sensitivity"].format(
-        implants=implants, n_channels=len(table[["implant", "muscle"]].drop_duplicates()), n_draws=n_draws))
+        implants=", ".join(implant_label(i) for i in implants),
+        n_channels=len(table[["implant", "muscle"]].drop_duplicates()), n_draws=n_draws))
     return fig

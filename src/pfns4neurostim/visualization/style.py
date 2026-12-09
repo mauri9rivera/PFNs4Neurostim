@@ -1731,9 +1731,13 @@ DRIFT_ILLUSTRATION_MEAN_TITLE: str = "mean of the {n} best"
 #: x axis of the illustration's top row -> its subfolder of ``forecast_illustration/`` (user, 2026-11-30): the
 #: stimulation index (every hit at its own stimulation) or one point per window of ``window`` stimulations.
 DRIFT_ILLUSTRATION_X_AXES: dict[str, str] = {"stimulation": "time_sweep", "window": "stimulation_sweep"}
+#: The x axes drawn per dataset (keys of :data:`DRIFT_ILLUSTRATION_X_AXES`); a dataset not listed gets every axis. The
+#: synthetic benchmark is read on the stimulation index only (user, 2026-12-09: its runs write no ``stimulation_sweep/``).
+DRIFT_X_AXES_BY_DATASET: dict[str, tuple[str, ...]] = {"synthetic": ("stimulation",)}
 #: Legend and panel texts of the per-channel illustration.
 DRIFT_ILLUSTRATION_TEXT: dict[str, str] = {
     "forecast": "{model}: forecast mean (band: central {c:.0f} % predictive interval)",
+    "forecast_t1": "{model}: forecast at T + 1 of each refit (band: central {c:.0f} % interval where delivered)",
     "gt": "ground truth: mean of hits within +/-{h} stimulations (not causal)",
     "measured": "measured (one stimulation)",
     "measured_window": "measured (that window)",
@@ -1796,8 +1800,9 @@ DRIFT_RESPONSE_SCALE_NOTE: dict[bool, str] = {
     True: ("Responses are min-max scaled per channel for display (0 and 1 = the lowest and highest measured "
            "sweep x electrode mean of the session); every model is fitted and scored on raw EMG."),
 }
-#: *Within-session drift tracking* (archival-paper figure, ``visualization/drift_tracking.py``).
-DRIFT_TRACKING_TITLE: str = "Within-session drift tracking (rat3 spinal)"
+#: *Spinal drift* (archival-paper figure, ``visualization/drift_tracking.py``; *Within-session drift tracking* until
+#: 2026-12-09).
+DRIFT_TRACKING_TITLE: str = "Spinal drift"
 DRIFT_TRACKING_WIDTH: str = "double"
 #: Row heights (in): (a) sweep means + (b) rank matrix, (c) example forecast; width ratio of (a) to (b).
 DRIFT_TRACKING_ROW_HEIGHTS: tuple[float, float] = (3.0, 1.9)
@@ -1817,6 +1822,22 @@ DRIFT_TRACKING_GT_LABEL: str = "Ground truth (hits within +/-{h} stimulations)"
 DRIFT_TRACKING_BAND_LABEL: str = "Central {c:.0f} % predictive interval"
 DRIFT_TRACKING_LEGEND_COLUMNS: int = 4
 DRIFT_TRACKING_LETTER_OFFSET: tuple[float, float] = (0.0, 6.0)
+#: Gap (pt) between a panel letter and the left edge of a panel without y-axis labels (the synthetic figure's maps).
+DRIFT_TRACKING_MAP_LETTER_GAP: float = 4.0
+#: *Synthetic drift* (archival-paper figure, 2026-12-09; ``drift_tracking.plot_synthetic_drift``): same layout and sizes
+#: as the spinal figure. Panel (a) is a grid of truth maps (rows, columns): the no-drift base, then each drift scenario.
+SYNTHETIC_DRIFT_TITLE: str = "Synthetic drift (exact truth, shuffled delivery)"
+SYNTHETIC_DRIFT_MAP_GRID: tuple[int, int] = (2, 2)
+SYNTHETIC_DRIFT_MAP_TITLE: str = "{scenario}\nstimulation {j}"
+SYNTHETIC_DRIFT_RANK_TITLE: str = "Mean rank, {n} drift channels\n(1 = best of {m})"
+SYNTHETIC_DRIFT_EXAMPLE_TITLE: str = "Example: {scenario}, {draw}"
+SYNTHETIC_DRIFT_EXAMPLE_TITLES: tuple[str, ...] = ("best at the start (#{electrode})", "best at the end (#{electrode})",
+                                                   "next best (#{electrode})")
+SYNTHETIC_DRIFT_STAR_LABEL: str = "Best electrode of the map"
+SYNTHETIC_DRIFT_RING_LABEL: str = "Best electrode at stimulation 0"
+SYNTHETIC_DRIFT_TRUTH_LABEL: str = "True expected response"
+SYNTHETIC_DRIFT_BAND_LABEL: str = "Central {c:.0f} % interval (delivered stimulations)"
+SYNTHETIC_DRIFT_FORECAST_LABEL: str = "{model}: forecast at T + 1"
 DRIFT_PROVISIONAL_MARK: str = "†"
 DRIFT_PROVISIONAL_NOTE: str = ("† provisional: the implant's first 96 stimulations await the experimenter's "
                                "confirmation that stimulation was delivered.")
@@ -1876,6 +1897,8 @@ DRIFT_RANK_COLORBAR_SHRINK: float = 0.85
 #: on a linear axis; the two log-ratio panels were removed. The x axis is the stimulations kept per window (user,
 #: 2026-11-30), not the electrodes queried: a block window repeats electrodes, so n electrodes keep more than n.
 DRIFT_SENSITIVITY_WIDTH: str = "wide"
+#: Row title of the sensitivity figure (one row per channel group: every implant, then one per animal; 2026-12-09).
+DRIFT_SENSITIVITY_ROW_TITLE: str = "{name} ({n} channels)"
 DRIFT_SENSITIVITY_PANELS: tuple[tuple[str, str, float | None], ...] = (
     ("crps_per_range", "crps_per_range", None),
     ("mean_regret_rel", "mean_regret_rel", None),

@@ -577,3 +577,26 @@ def test_cumulative_regret_groups_draw_only_the_pooled_panels() -> None:
     assert fig.legends and fig.legends[0].get_texts()
     with pytest.raises(ValueError, match="pooled implants"):
         viz.plot_cumulative_regret(o, window=64, regret_col="regret_true", groups=[("x", ["nope"])])
+
+
+# ------------------------------------------------------------------------------- T + 1 forecast line (2026-12-09)
+def test_t1_forecast_line_is_grid_mean_at_the_first_stimulation_of_every_refit() -> None:
+    """Every refit gives the electrode a forecast, stimulated or not: the line is grid_mean at (origin + 1) * window."""
+    cf = make_cf(models=("gp_static",))
+    fig, ax = style.figure("single")
+    viz.draw_hit_track(ax, cf, ["gp_static"], 2, title=None, y_key=None, t1_forecast=True)
+    (line,) = [ln for ln in ax.get_lines() if ln.get_color() == style.model_color("gp_static")]
+    np.testing.assert_array_equal(line.get_xdata(), (ORIGINS + 1) * cf.window)
+    np.testing.assert_allclose(line.get_ydata(), cf.grid_mean["gp_static"][:, 2])
+
+
+def test_t1_forecast_needs_the_grid_table_and_the_stimulation_axis() -> None:
+    cf = make_cf()
+    fig, ax = style.figure("single")
+    with pytest.raises(ValueError, match="grid table"):
+        viz.draw_hit_track(ax, replace(cf, grid_mean=None), list(MODELS), 0, title=None, y_key=None, t1_forecast=True)
+    with pytest.raises(ValueError, match="stimulation-index view only"):
+        viz.plot_channel_illustration(cf, x_axis="window", t1_forecast=True)
+    fig = viz.plot_channel_illustration(cf, t1_forecast=True)
+    labels = [t.get_text() for ax in fig.axes if ax.get_legend() for t in ax.get_legend().get_texts()]
+    assert sum("forecast at T + 1" in lab for lab in labels) == len(style.DRIFT_ILLUSTRATION_MODELS)

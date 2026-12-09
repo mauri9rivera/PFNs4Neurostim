@@ -699,9 +699,8 @@ def test_sampled_run_replots_its_sensitivity_figure(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="kept lacks"):
         viz.sensitivity_x(sens, kept[kept["n_per_window"] != 2])
     paths = replot(run_dir, sessions=sessions())
-    # synthA and synthB are two animals ("synthA", "synthB"): the pooled figure, then one per animal
-    assert [os.path.basename(p) for p in paths] == ["context_sensitivity.svg", "context_sensitivity_synthA.svg",
-                                                   "context_sensitivity_synthB.svg"]
+    # synthA and synthB are two animals ("synthA", "synthB"): one figure, the pooled row then one row per animal
+    assert [os.path.basename(p) for p in paths] == ["context_sensitivity.svg"]
     with pytest.raises(ValueError, match="n_per_window"):
         viz.context_sensitivity_table(cs.drop(columns="n_per_window"), ranges)
 

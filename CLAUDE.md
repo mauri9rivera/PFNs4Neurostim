@@ -45,8 +45,8 @@ metrics.
 2026-11-20** (notification 2026-12-02 / 05); its reviews feed the **archival paper** (venue open: JNE, a Nature-family
 journal or an ML conference). Outline: *NHP exploration and reconstruction*, *Multi-PFN benchmark table*, *Spinal and
 rat-cortical exploration and reconstruction*, *NHP stress regimes (in vivo)*, *How TabPFN updates*, and two exploratory
-figures, *Active reconstruction (BED)* (Hyp D) and *Within-session drift tracking* (Hyp E, rat3). **Figures are named by
-title, never by number.** Scope and figure plan in `.research_assistant/research_design.md` §0; the sprint is task-plan
+figures, *Active reconstruction (BED)* (Hyp D) and *Spinal drift* (Hyp E, rat3; *Within-session drift tracking* until
+2026-12-09) with its counterpart *Synthetic drift*. **Figures are named by title, never by number.** Scope and figure plan in `.research_assistant/research_design.md` §0; the sprint is task-plan
 Sprint #6.
 Design decisions are logged one file each in `.research_assistant/research_logs/`; `research_design.md` §4 is their index.
 

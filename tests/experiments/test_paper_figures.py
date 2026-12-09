@@ -21,7 +21,7 @@ from pfns4neurostim.visualization import style  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 #: Paper configs rendered by their own scripts, not by ``paper_figures``.
-_OTHER_SCRIPTS = {"within_session_drift_tracking.yaml", "workshop_items.yaml"}
+_OTHER_SCRIPTS = {"spinal_drift.yaml", "synthetic_drift.yaml", "workshop_items.yaml"}
 _PAPER_CONFIGS = sorted(p for p in glob.glob(str(REPO / "configs" / "paper" / "*.yaml"))
                         if os.path.basename(p) not in _OTHER_SCRIPTS)
 

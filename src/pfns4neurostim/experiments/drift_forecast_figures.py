@@ -13,20 +13,20 @@ and the relative regret recomputed from the loaded ground truth and each model's
 
 Writes ``<run_dir>/figures/``: ``forecast_scores``, ``forecast_ranks``, ``pit_histograms``; ``crps_over_session`` and
 ``cumulative_regret`` once per x axis, in ``time_sweep/`` (stimulation index) and ``stimulation_sweep/`` (window count;
-a synthetic run adds ``cumulative_regret_true``, the regret against the exact truth at T + 1, in two pooled panels, drift
+spinal runs only: a synthetic run is drawn on the stimulation index alone, ``style.DRIFT_X_AXES_BY_DATASET``; it adds ``cumulative_regret_true``, the regret against the exact truth at T + 1, in two pooled panels, drift
 scenarios and no drift; ``cumulative_regret`` pools only its drift scenarios in the last regret panel)
 and, in ``forecast_illustration/``, one figure per EMG channel in each of ``time_sweep/`` (top row on the stimulation
 index) and ``stimulation_sweep/`` (one point per window; a synthetic run draws one per scenario x draw), plus
 ``candidates.csv`` (the sortable gallery index, spinal runs only); a
-context-sampling run writes ``context_sensitivity`` (every channel pooled) and, with several animals,
-``context_sensitivity_<animal>`` per animal. CRPS is drawn as a fraction of each channel's response range
+context-sampling run writes ``context_sensitivity``: every channel pooled, then, with several animals, one row per
+animal. CRPS is drawn as a fraction of each channel's response range
 (absolute; the contrast figure was removed 2026-11-27, ``contrasts.csv`` is still written by the run). SVG unless the
 user asks for another format.
 """
 from __future__ import annotations
 
 import os
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -52,8 +52,12 @@ __all__ = [
     "check_data_cohort",
     "check_consistency",
     "illustration_file",
+    "x_axes_for",
     "context_kept_per_window",
     "replot",
+    "build_drift_tracking",
+    "build_synthetic_drift",
+    "DRIFT_FIGURE_BUILDERS",
 ]
 
 TABLE_NAMES: tuple[str, ...] = ("obs", "origins", "channel_scores", "channel_contrasts", "contrasts", "pit_hist")
@@ -387,7 +391,9 @@ def _sensitivity_figures(
     formats: tuple[str, ...],
     name: str = SENSITIVITY_FIGURE,
 ) -> list[str]:
-    """Context-size sensitivity figures: every channel pooled, then one per animal when the run has several.
+    """The context-size sensitivity figure: every channel pooled, then one row per animal when there are several.
+
+    A single figure since 2026-12-09 (user): the pooled and per-animal figures were separate files.
 
     Args:
         channel_scores: ``channel_scores`` of a context-sampling run.
@@ -396,21 +402,18 @@ def _sensitivity_figures(
         nominal_coverage: Nominal central PIT coverage.
         fdir: ``figures/`` of the run.
         formats: Figure formats.
-        name: Basename of the pooled figure; the per-animal figures append ``_<animal>``.
+        name: Basename of the figure.
 
     Returns:
-        Written paths: ``<name>`` (pooled) and ``<name>_<animal>`` per animal.
+        Written paths.
     """
-    written = style.save_figure(viz.plot_context_sensitivity(channel_scores, ranges, kept,
-                                                             nominal_coverage=nominal_coverage),
-                                fdir, name, formats=formats)
-    animals = channel_scores["implant"].map(rat_of)
-    if animals.nunique() > 1:
-        for animal in dict.fromkeys(animals):
-            fig = viz.plot_context_sensitivity(channel_scores[animals == animal], ranges, kept,
-                                               nominal_coverage=nominal_coverage)
-            written += style.save_figure(fig, fdir, f"{name}_{animal}", formats=formats)
-    return written
+    implants = list(dict.fromkeys(channel_scores["implant"]))
+    groups: list[tuple[str, list[str]]] = [(style.DRIFT_RANK_POOLED_NAME, implants)]
+    animals = list(dict.fromkeys(rat_of(i) for i in implants))
+    if len(animals) > 1:
+        groups += [(a, [i for i in implants if rat_of(i) == a]) for a in animals]
+    fig = viz.plot_context_sensitivity(channel_scores, ranges, kept, nominal_coverage=nominal_coverage, groups=groups)
+    return style.save_figure(fig, fdir, name, formats=formats)
 
 
 def build_context_sensitivity(run_dir: str, out_dir: str, name: str, formats: Sequence[str] = ("svg",),
@@ -423,7 +426,7 @@ def build_context_sensitivity(run_dir: str, out_dir: str, name: str, formats: Se
     Args:
         run_dir: A drift-forecast run with a ``context_sampling`` block.
         out_dir: Destination directory.
-        name: Basename of the pooled figure (per animal: ``<name>_<animal>``).
+        name: Basename of the figure (rows: every channel pooled, then one per animal).
         formats: Figure formats.
         data_root: Overrides the run config's ``data_root``.
 
@@ -519,7 +522,8 @@ def replot(
     # truth at T + 1 (cumulative_regret_true; user, 2026-12-08), drawn as two pooled panels: every drift scenario, then
     # the no-drift scenario.
     pooled = (style.DRIFT_SYNTHETIC_DRIFT_GROUP, drift) if null else None
-    for x_axis, sub in style.DRIFT_ILLUSTRATION_X_AXES.items():
+    x_axes = x_axes_for(dataset)
+    for x_axis, sub in x_axes.items():
         per_origin = {"crps_over_session": lambda: viz.plot_crps_over_session(t["origins"], ranges, window=window,
                                                                               x_axis=x_axis),
                       "cumulative_regret": lambda: viz.plot_cumulative_regret(t["origins"], window=window, x_axis=x_axis,
@@ -530,11 +534,15 @@ def replot(
         for name, make in per_origin.items():
             written += style.save_figure(make(), os.path.join(fdir, sub), name, formats=fmts)
 
-    # One illustration per channel, for both datasets (synthetic: one channel per scenario x draw, 2026-12-08).
-    truth = None if dataset != "synthetic" else {(i, m): arr for i, s in sessions.items() for m, arr in s.truth.items()}
+    # One illustration per channel, for both datasets (synthetic: one channel per scenario x draw, 2026-12-08). A
+    # synthetic channel draws each model's T + 1 forecast of every refit (2026-12-09): a shuffled session hits an
+    # electrode at random positions, so its scored forecasts alone stop at the electrode's last hit.
+    synthetic = dataset == "synthetic"
+    truth = None if not synthetic else {(i, m): arr for i, s in sessions.items() for m, arr in s.truth.items()}
     for cf in build_channel_forecasts(trials, xy, t, half, nominal, window, truth=truth):
-        for x_axis, sub in style.DRIFT_ILLUSTRATION_X_AXES.items():
-            fig = viz.plot_channel_illustration(cf, models=illustration_models, map_origins=map_origins, x_axis=x_axis)
+        for x_axis, sub in x_axes.items():
+            fig = viz.plot_channel_illustration(cf, models=illustration_models, map_origins=map_origins, x_axis=x_axis,
+                                                t1_forecast=synthetic and x_axis == "stimulation")
             written += style.save_figure(fig, os.path.join(idir, sub), illustration_file(cf.implant, cf.muscle),
                                          formats=fmts)
     if dataset == "synthetic":
@@ -554,6 +562,20 @@ def replot(
     cand.to_csv(path, index=False)
     written.append(path)
     return written
+
+
+def x_axes_for(dataset: str) -> dict[str, str]:
+    """The x axes a run of ``dataset`` draws, each with its ``figures/`` subfolder.
+
+    Args:
+        dataset: The run's ``dataset``.
+
+    Returns:
+        The items of :data:`style.DRIFT_ILLUSTRATION_X_AXES` kept by :data:`style.DRIFT_X_AXES_BY_DATASET` (every axis
+        for a dataset it does not list), in that order.
+    """
+    keep = style.DRIFT_X_AXES_BY_DATASET.get(dataset, tuple(style.DRIFT_ILLUSTRATION_X_AXES))
+    return {a: sub for a, sub in style.DRIFT_ILLUSTRATION_X_AXES.items() if a in keep}
 
 
 def synthetic_null_split(cfg: Mapping[str, Any], implants: Sequence[str]) -> tuple[list[str], list[str]]:
@@ -624,13 +646,13 @@ def _replot_synthetic(
 
 
 _TRACKING_KEYS: frozenset[str] = frozenset({
-    "diagnostics_run", "forecast_run", "sweep_mean_implants", "example", "example_models", "example_n_top", "score_models",
+    "kind", "diagnostics_run", "forecast_run", "sweep_mean_implants", "example", "example_models", "example_n_top", "score_models",
     "provisional_implants", "data_root", "out_dir", "name", "formats", "panel_letters"})
 
 
 def build_drift_tracking(config_path: str, *, out_dir: str | None = None,
                          sessions: Mapping[str, DriftSession] | None = None) -> list[str]:
-    """Render the *Within-session drift tracking* figure from a ``configs/paper`` YAML (no model fit).
+    """Render the *Spinal drift* figure (``kind: spinal_drift``) from a ``configs/paper`` YAML (no model fit).
 
     Args:
         config_path: YAML with the run directories, the example channel and the layout switches.
@@ -667,3 +689,82 @@ def build_drift_tracking(config_path: str, *, out_dir: str | None = None,
                               provisional_implants=list(cfg["provisional_implants"]),
                               panel_letters=bool(cfg["panel_letters"]))
     return style.save_figure(fig, out_dir or str(cfg["out_dir"]), str(cfg["name"]), formats=tuple(cfg["formats"]))
+
+
+_SYNTHETIC_KEYS: frozenset[str] = frozenset({
+    "kind", "forecast_run", "protocol", "draw", "map_scenarios", "rank_scenarios", "example_scenario", "example_models",
+    "score_models", "out_dir", "name", "formats", "panel_letters"})
+
+
+def build_synthetic_drift(config_path: str, *, out_dir: str | None = None,
+                          sessions: Mapping[str, DriftSession] | None = None) -> list[str]:
+    """Render the *Synthetic drift* figure (``kind: synthetic_drift``) from a ``configs/paper`` YAML (no model fit).
+
+    Panel (a) draws ``draw`` in every ``map_scenarios`` scenario; a draw index is the same base map in every scenario
+    (``data/synthetic_drift``), which is checked here: the scenarios' truths must agree at the first stimulation.
+    Panel (b) ranks the models over every draw of ``rank_scenarios``; panel (c) is ``draw`` of ``example_scenario``.
+
+    Args:
+        config_path: YAML with the run directory, the draw, the scenarios of each panel and the layout switches.
+        out_dir: Overrides the config's ``out_dir``.
+        sessions: Pre-built sessions (tests).
+
+    Returns:
+        Written paths.
+
+    Raises:
+        ValueError: On an unknown or missing config key, a run that is not synthetic, a scenario or draw the run does
+            not hold, or scenarios whose truths differ at the first stimulation.
+    """
+    from ..visualization.drift_tracking import plot_synthetic_drift  # noqa: PLC0415 - keeps this module's import light
+
+    with open(config_path, encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh) or {}
+    unknown, missing = set(cfg) - _SYNTHETIC_KEYS, _SYNTHETIC_KEYS - set(cfg)
+    if unknown or missing:
+        raise ValueError(f"{config_path}: unknown keys {sorted(unknown)}, missing keys {sorted(missing)}")
+    run_cfg, t = load_run(str(cfg["forecast_run"]))
+    if run_cfg["dataset"] != "synthetic":
+        raise ValueError(f"{config_path}: {cfg['forecast_run']} is a {run_cfg['dataset']!r} run, not synthetic")
+    draw, protocol = str(cfg["draw"]), str(cfg["protocol"])
+
+    def implant(scenario: str) -> str:
+        return f"synth_{scenario}_{protocol}"
+
+    map_implants = [implant(s) for s in cfg["map_scenarios"]]
+    rank_implants = [implant(s) for s in cfg["rank_scenarios"]]
+    example_implant = implant(str(cfg["example_scenario"]))
+    channels = set(zip(t["obs"]["implant"], t["obs"]["muscle"]))
+    absent = [i for i in dict.fromkeys(map_implants + [example_implant]) if (i, draw) not in channels]
+    absent += [i for i in rank_implants if i not in {c[0] for c in channels}]
+    if absent:
+        raise ValueError(f"{config_path}: the run has no {absent} (draw {draw} for the maps and the example)")
+    if sessions is None:
+        check_data_cohort(run_cfg)
+        sessions = load_sessions(run_cfg, list(dict.fromkeys(map_implants + [example_implant])))
+    truths = [np.asarray(sessions[i].truth[draw], dtype=float) for i in map_implants]       # each [J, E]
+    for i, tr in zip(map_implants[1:], truths[1:]):
+        if not np.allclose(tr[0], truths[0][0], rtol=0.0, atol=1e-9):
+            raise ValueError(f"{config_path}: {i} {draw} does not start from the base map of {map_implants[0]}")
+    maps = [(style.DRIFT_SYNTHETIC_SCENARIO_LABELS.get(s, s), tr) for s, tr in zip(cfg["map_scenarios"], truths)]
+
+    half, nominal = int(run_cfg["gt_window_stimulations"]), float(run_cfg["scores"]["pit_coverage"])
+    trials, xy = load_trials(run_cfg, [example_implant], sessions=sessions)
+    one = {name: (df[(df["implant"] == example_implant) & (df["muscle"] == draw)] if "muscle" in df else df)
+           for name, df in t.items()}
+    truth = {(example_implant, draw): np.asarray(sessions[example_implant].truth[draw], dtype=float)}
+    example = next(cf for cf in build_channel_forecasts(trials[trials["muscle"] == draw], xy, one, half, nominal,
+                                                        int(run_cfg["window"]), truth=truth))
+    scores = t["channel_scores"][t["channel_scores"]["implant"].isin(rank_implants)]
+    scenario = str(cfg["example_scenario"])
+    fig = plot_synthetic_drift(maps, xy[example_implant], scores, example, nominal_coverage=nominal,
+                               example_title=style.SYNTHETIC_DRIFT_EXAMPLE_TITLE.format(
+                                   scenario=style.DRIFT_SYNTHETIC_SCENARIO_LABELS.get(scenario, scenario), draw=draw),
+                               example_models=list(cfg["example_models"]), score_models=list(cfg["score_models"]),
+                               panel_letters=bool(cfg["panel_letters"]))
+    return style.save_figure(fig, out_dir or str(cfg["out_dir"]), str(cfg["name"]), formats=tuple(cfg["formats"]))
+
+
+#: ``kind`` of a ``configs/paper`` drift-figure YAML -> its builder (``scripts/drift_tracking_figure.py``).
+DRIFT_FIGURE_BUILDERS: dict[str, Callable[..., list[str]]] = {
+    "spinal_drift": build_drift_tracking, "synthetic_drift": build_synthetic_drift}

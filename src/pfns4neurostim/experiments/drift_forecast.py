@@ -41,7 +41,7 @@ from the mean and SD).
 Writes ``<output_root>/<tag>/`` (``output_root`` already names the dataset, e.g. ``output/neural-drift/spinal-drift``): ``config.yaml`` (resolved, with the loader cohort and model versions) and
 ``tables/`` (``obs.csv.gz``, ``origins.csv``, ``channel_scores.csv``, ``channel_contrasts.csv``, ``contrasts.csv``,
 ``pit_hist.csv``, ``grid.csv.gz``: each cell's predicted mean over the whole electrode grid at ``t = T + 1``). A run writes no figures; ``--replot`` (module ``drift_forecast_figures``) rebuilds ``figures/`` from
-the tables, fitting nothing (the *Within-session drift tracking* figure itself is task-plan Step 7). Nothing here is a
+the tables, fitting nothing (the *Spinal drift* figure itself is task-plan Step 7). Nothing here is a
 test: there is no margin, tie rule or verdict (log 2026-11-25, "pure diagnosis").
 """
 from __future__ import annotations
