@@ -66,6 +66,7 @@ evaluate:                           # `evaluate` subcommand (plan Step 7); see E
   online_y_scaler: minmax           # affine y scaler fitted on each task's context; the setting of the BED reconstruction runs (Step 8)
   floor_nats: -20.0                 # per-observation log-density floor, range-normalised nats (user: the Step 8 floor)
   half_max_fraction: 0.5            # half-maximal intensity level (user, 2026-12-08); the threshold level is steepness.rise_fractions[0] of the test generator
+  flat_signal_tolerance: 1.0e-3     # r2_true excluded (counted) when var(true mean at the queries) <= this x var(y_query) (user, 2026-12-09: 37 of 10,002 test tasks; read r2_true's median)
   n_boot: 2000                      # bootstrap resamples of the summary CIs (first principles)
   ci_level: 0.95                    # (first principles)
   seed: 42

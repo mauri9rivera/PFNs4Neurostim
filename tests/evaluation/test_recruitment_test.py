@@ -1,6 +1,7 @@
 """Scoring of one synthetic test task (plan Step 7, ``evaluation/recruitment_test.py``): hand-computed values."""
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 from typing import Any
@@ -50,7 +51,8 @@ class _Fake:
 
 
 def _score(task: CurveTask, model: _Fake, **kw: Any) -> dict[str, float]:
-    args: dict[str, Any] = dict(online_y="none", floor_nats=-20.0, threshold_fraction=0.1, half_max_fraction=0.5)
+    args: dict[str, Any] = dict(online_y="none", floor_nats=-20.0, threshold_fraction=0.1, half_max_fraction=0.5,
+                                flat_signal_tolerance=1e-6)
     args.update(kw)
     return rt.score_task(task, model, **args)
 
@@ -161,6 +163,31 @@ def test_flat_prediction_excludes_the_crossing_metrics_but_not_the_rest() -> Non
     got = _score(_task(), _Fake(lambda x: np.full_like(x, 0.5), lambda x: np.full_like(x, 0.5)))
     assert math.isnan(got["threshold_err"]) and math.isnan(got["half_max_err"])
     assert all(np.isfinite(got[m]) for m in rt.METRICS if m not in rt.EXCLUDABLE_METRICS)
+
+
+def test_r2_true_is_excluded_when_the_true_curve_is_flat_over_the_queries() -> None:
+    # A late curve: it rises at x = 0.9, above every query point, so the truth is the constant floor at the queries
+    # while the grid (up to 1) still sees the rise (target_range > 0). This is test task 6956 of the Narval run.
+    late = dataclasses.replace(_task(), x_query=np.array([0.0, 0.2, 0.4, 0.6, 0.8]),
+                               knobs=dict(KNOBS, native_a=0.9))
+    late = dataclasses.replace(late, mean_grid=rt.true_mean_at(late, GRID))
+    assert np.ptp(rt.true_mean_at(late, late.x_query)) == 0.0 and np.ptp(late.mean_grid) > 0.0
+    got = _score(late, _Fake(lambda x: np.full_like(x, 0.5), lambda x: np.full_like(x, 0.5)))
+    assert math.isnan(got["r2_true"]) and np.isfinite(got["rmse_true_norm"]) and np.isfinite(got["r2"])
+    assert "r2_true" in rt.EXCLUDABLE_METRICS
+
+
+def test_flat_signal_tolerance_is_relative_to_the_observation_variance() -> None:
+    task = _task()                                        # true mean rises over the queries: share about 0.5
+    share = float(np.var(rt.true_mean_at(task, task.x_query)) / np.var(task.y_query))
+    model = _Fake(_truth, lambda x: np.full_like(x, 0.1))
+    assert np.isfinite(_score(task, model, flat_signal_tolerance=share * 0.99)["r2_true"])
+    assert math.isnan(_score(task, model, flat_signal_tolerance=share * 1.01)["r2_true"])
+
+
+def test_constant_query_observations_raise() -> None:
+    with pytest.raises(ValueError, match="query observations are constant"):
+        _score(_task(y_query=np.full(5, 0.4)), _Fake(_truth, lambda x: np.full_like(x, 0.1)))
 
 
 def test_y_scaler_is_fitted_on_the_context_and_predictions_are_mapped_back() -> None:

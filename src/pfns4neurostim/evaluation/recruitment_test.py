@@ -20,7 +20,12 @@ needs no special case; a bar-distribution model is also asked for its own densit
 
 * ``rmse_true_norm`` and ``r2_true``: the predicted mean against the exact true mean at the query intensities,
   ``rectified_logistic(x, a, b, g, h, v, eps * h) + floor_mean`` from the task's ``native_*`` knobs (never interpolated
-  from ``mean_grid``).
+  from ``mean_grid``). ``r2_true`` is undefined when the true mean barely varies over the query intensities (a late
+  curve whose threshold lies above every query point is exactly flat there): when the true mean's variance over the
+  queries is at most ``flat_signal_tolerance`` times the variance of the query observations, ``r2_true`` is NaN and the
+  task is excluded from it and counted (user, 2026-12-09; the first Narval evaluation failed on one exactly flat task,
+  and 27 more flat to rounding would have given R^2 of order -1e12). ``rmse_true_norm`` divides by the range of the
+  true curve on the whole grid, so it stays defined on those tasks.
 * ``threshold_err`` and ``half_max_err``: absolute intensity error of one crossing rule applied identically to the true
   and the predicted mean curve on the grid (:func:`level_crossing`): the intensity where the curve first rises to the
   ABSOLUTE level ``offset + f * rise`` of the TRUE curve (:func:`true_level`; offset = ``floor_mean + native_g``, rise
@@ -47,15 +52,17 @@ from pfns4neurostim.data.recruitment_prior.generator import CurveTask
 from pfns4neurostim.evaluation import reconstruction as rc
 from pfns4neurostim.evaluation.predictive_density import floor_log_density_span, raw_log_density
 
-__all__ = ["METRICS", "EXCLUDABLE_METRICS", "target_range", "true_mean_at", "true_level", "level_crossing",
+__all__ = ["METRICS", "EXCLUDABLE_METRICS", "target_range", "true_mean_at", "true_signal_share", "true_level",
+           "level_crossing",
            "crossing_error",
            "score_task"]
 
 #: Value columns of a task row (everything but identifiers), in output order.
 METRICS: tuple[str, ...] = ("r2", "rmse_norm", "elpd", "n_floored", "rmse_true_norm", "r2_true", "threshold_err",
                             "half_max_err", "sd_context", "sd_query", "sd_ratio", "fit_time_s")
-#: Metrics that are NaN (the task excluded from them, and counted) when a curve has no crossing.
-EXCLUDABLE_METRICS: tuple[str, ...] = ("threshold_err", "half_max_err")
+#: Metrics that are NaN (the task excluded from them, and counted): the crossing errors when a curve has no crossing,
+#: ``r2_true`` when the true mean is flat over the query intensities (see ``flat_signal_tolerance`` of :func:`score_task`).
+EXCLUDABLE_METRICS: tuple[str, ...] = ("r2_true", "threshold_err", "half_max_err")
 #: ``min_sites`` argument of the BED readouts; ``r2`` and ``rmse_norm`` ignore it (only ``sigma_spearman`` uses it).
 _READOUT_MIN_SITES = 2
 
@@ -168,6 +175,29 @@ def crossing_error(x: np.ndarray, true_curve: np.ndarray, predicted_curve: np.nd
     return abs(level_crossing(x, predicted_curve, level) - level_crossing(x, true_curve, level))
 
 
+def true_signal_share(task: CurveTask) -> float:
+    """Variance of the true mean at the query intensities over the variance of the query observations.
+
+    The share of the observed spread that the true curve itself explains: 0 for a curve that is flat over every query
+    point (a late curve whose threshold lies above them), about 1 for a curve that dominates its noise. ``score_task``
+    excludes ``r2_true`` at or below ``flat_signal_tolerance``; ``run_evaluate`` stores the share per task, so another
+    tolerance can be applied to ``tidy.csv`` later without scoring again.
+
+    Args:
+        task: A rectified-logistic test task.
+
+    Returns:
+        The variance ratio, >= 0.
+
+    Raises:
+        ValueError: When the query observations are constant (the ratio, and every R^2, is undefined).
+    """
+    var_obs = float(np.var(task.y_query))                                                   # over [Q]
+    if not var_obs > 0.0:
+        raise ValueError(f"test task {task.index}: the query observations are constant; the R^2 metrics are undefined.")
+    return float(np.var(true_mean_at(task, task.x_query))) / var_obs
+
+
 def score_task(
     task: CurveTask,
     surrogate: Any,
@@ -176,6 +206,7 @@ def score_task(
     floor_nats: float,
     threshold_fraction: float,
     half_max_fraction: float,
+    flat_signal_tolerance: float,
 ) -> dict[str, float]:
     """Fit ``surrogate`` on the task's context and score it on the held-out query observations.
 
@@ -190,12 +221,15 @@ def score_task(
         floor_nats: Per-observation log-density floor, nats on the range-normalised scale (BED uses -20).
         threshold_fraction: Level fraction of the threshold (``steepness.rise_fractions[0]`` of the generator config).
         half_max_fraction: Level fraction of the half-maximal intensity (0.5).
+        flat_signal_tolerance: ``r2_true`` is NaN (excluded) when ``var(true mean at the queries)`` is at most this
+            fraction of ``var(y_query)``: R^2 against an (almost) constant truth is undefined.
 
     Returns:
         One value per name of :data:`METRICS`.
 
     Raises:
-        ValueError: On a constant true curve, a zero context SD (the ratio is undefined) or a bad level fraction.
+        ValueError: On a constant true curve, constant query observations, a zero context SD (the ratio is
+            undefined) or a bad level fraction.
         RuntimeError: On a non-finite prediction or density.
     """
     start = time.perf_counter()
@@ -214,6 +248,7 @@ def score_task(
     readout = rc.READOUTS
     y_query = task.y_query
     true_query = true_mean_at(task, task.x_query)                                           # [Q]
+    true_is_flat = true_signal_share(task) <= flat_signal_tolerance
     sd_context, sd_query = float(np.mean(std[:n_context])), float(np.mean(std_query))
     if not sd_context > 0.0:
         raise ValueError(f"{label}: the predictive SD at the context intensities is {sd_context}; the ratio is undefined.")
@@ -225,7 +260,8 @@ def score_task(
         "elpd": float(np.mean(floored.lpd) + np.log(scale)),
         "n_floored": float(floored.n_floored),
         "rmse_true_norm": readout["rmse_norm"](true_query, mean_query, std_query, scale, _READOUT_MIN_SITES),
-        "r2_true": readout["r2"](true_query, mean_query, std_query, scale, _READOUT_MIN_SITES),
+        "r2_true": float("nan") if true_is_flat else readout["r2"](true_query, mean_query, std_query, scale,
+                                                                     _READOUT_MIN_SITES),
         "threshold_err": crossing_error(x_grid, task.mean_grid, mean_grid, true_level(task, threshold_fraction)),
         "half_max_err": crossing_error(x_grid, task.mean_grid, mean_grid, true_level(task, half_max_fraction)),
         "sd_context": sd_context,

@@ -222,6 +222,8 @@ def test_test_set_and_evaluate_validation(config_path: str) -> None:
         load_finetune_recruitment_config(config_path, ["evaluate.online_y_scaler=log"])
     with pytest.raises(ValueError, match="max_tasks"):
         load_finetune_recruitment_config(config_path, [f"evaluate.max_tasks={N_TEST + 1}"])
+    with pytest.raises(ValueError, match="flat_signal_tolerance"):
+        load_finetune_recruitment_config(config_path, ["evaluate.flat_signal_tolerance=1.5"])
     cfg = load_finetune_recruitment_config(config_path, ["evaluate.floor_nats=-20", "evaluate.n_boot=7"])
     assert cfg.evaluate_config().floor_nats == -20.0 and cfg.evaluate_config().n_boot == 7
 
@@ -249,7 +251,7 @@ def test_evaluate_writes_tidy_and_summary_for_any_model_list(config_path: str) -
     assert len(tidy) == 2 * N_TEST and set(tidy["model"]) == {"gp_mll", "tabpfn_v2_5"}
     assert set(tidy["context_size"]) == {5, 8, 10, 12, 20, 30} and set(tidy["family"]) == {"rectified_logistic"}
     assert set(tidy["moment_case"]) <= {"in_range", "late", "early"}
-    assert set(rt.METRICS) <= set(tidy.columns) and {"task_index", "model_version", "n_query"} <= set(tidy.columns)
+    assert set(rt.METRICS) <= set(tidy.columns) and {"task_index", "model_version", "n_query", "true_signal_share"} <= set(tidy.columns)
     assert (tidy["n_query"] == 128).all()
     on_disk = pd.read_csv(os.path.join(cfg.evaluate_dir, ft.SUMMARY_NAME))
     assert len(on_disk) == len(summary)
@@ -307,6 +309,9 @@ def test_summarise_hand_values_and_exclusion_counts() -> None:
     summary = summarise(pd.DataFrame(rows), n_boot=200, ci_level=0.9, seed=1).set_index(["context_size", "metric"])
     assert summary.loc[(5, "r2"), "mean"] == pytest.approx(2.0) and summary.loc[(8, "r2"), "mean"] == pytest.approx(3.0)
     assert summary.loc[("all", "r2"), "mean"] == pytest.approx(2.5) and summary.loc[("all", "r2"), "n_tasks"] == 4
+    assert summary.loc[(5, "r2"), "median"] == pytest.approx(2.0)
+    med_lo, med_hi = summary.loc[(5, "r2"), ["median_ci_lo", "median_ci_hi"]]
+    assert 1.0 <= med_lo <= med_hi <= 3.0
     low, high = summary.loc[(5, "r2"), ["ci_lo", "ci_hi"]]
     assert 1.0 <= low <= 2.0 <= high <= 3.0                                # a bootstrap of {1, 3}
     cell = summary.loc[(5, "threshold_err")]
@@ -316,3 +321,20 @@ def test_summarise_hand_values_and_exclusion_counts() -> None:
     bad.loc[0, "r2"] = np.nan
     with pytest.raises(ValueError, match="non-finite r2"):
         summarise(bad, n_boot=10, ci_level=0.9, seed=1)
+    flat = pd.DataFrame(rows)
+    flat.loc[0, "r2_true"] = np.nan                                       # a flat true curve: excluded and counted
+    cell = summarise(flat, n_boot=10, ci_level=0.9, seed=1).set_index(["context_size", "metric"]).loc[(5, "r2_true")]
+    assert (cell["n_valid"], cell["n_excluded"]) == (1, 1)
+
+
+def test_evaluate_keeps_the_scored_tasks_when_the_summary_fails(config_path: str, monkeypatch: Any) -> None:
+    cfg = load_finetune_recruitment_config(config_path, ["evaluate.models=[gp_mll]", "evaluate.max_tasks=6"])
+    run_generate(cfg)
+
+    def _boom(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        raise ValueError("summary failed")
+
+    monkeypatch.setattr(ft, "summarise", _boom)
+    with pytest.raises(ValueError, match="summary failed"):
+        run_evaluate(cfg, surrogate_factory=_fake_factory)
+    assert len(pd.read_csv(os.path.join(cfg.evaluate_dir, ft.TIDY_NAME))) == 6

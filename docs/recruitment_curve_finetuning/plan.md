@@ -207,6 +207,10 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     against a population-based hierarchical prior on the BED datasets. Code: `evaluation/recruitment_test.py`, the
     `evaluate` subcommand, the `test` shard split; jobs: `bash scripts/submit_recruitment_step7.sh` (generate, then
     one finetune per learning rate, then evaluate; about 9 h and 95 min per learning rate).
+  - *First Narval run 2026-12-09:* all three finetune runs finished (about 6 h each; best synthetic validation loss
+    0.422 at 1.0e-5, against 0.658 untouched); the three evaluations failed in the summary on a test curve that is
+    flat over its query points. `r2_true` now excludes such tasks (`evaluate.flat_signal_tolerance`), and the per-task
+    table is written first. Details: the 2026-12-09 addendum of [decisions_2026-12-08.md](decisions_2026-12-08.md).
 - [ ] **Step 8: Real-data replay.**
   - Run `bed_reconstruction` with the new model name added to the four configs `bed_reconstruction_{hbmep_monopolar,
     hbmep_bipolar,ninds_apb,ninds_adm}.yaml`, random design.

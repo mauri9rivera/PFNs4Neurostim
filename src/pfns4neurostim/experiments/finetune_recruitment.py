@@ -85,6 +85,8 @@ class EvaluateConfig:
         online_y_scaler: Affine y scaler fitted on each task's context (``none | minmax | zscore``); Step 8's setting.
         floor_nats: Per-observation log-density floor, nats on the range-normalised scale (Step 8: -20).
         half_max_fraction: Level fraction of the half-maximal intensity (0.5).
+        flat_signal_tolerance: ``r2_true`` is excluded (NaN, counted) on a task whose true mean varies over its query
+            intensities by at most this fraction of the query observations' variance.
         n_boot: Bootstrap resamples of the summary CIs.
         ci_level: Confidence level of the summary CIs.
         seed: Seed of the run (``set_seed``) and of the bootstrap streams.
@@ -100,6 +102,7 @@ class EvaluateConfig:
     online_y_scaler: str
     floor_nats: float
     half_max_fraction: float
+    flat_signal_tolerance: float
     n_boot: int
     ci_level: float
     seed: int
@@ -183,6 +186,7 @@ class FinetuneRecruitmentConfig:
             online_y_scaler=str(block["online_y_scaler"]),
             floor_nats=_typed("evaluate.floor_nats", block["floor_nats"], "float"),
             half_max_fraction=_typed("evaluate.half_max_fraction", block["half_max_fraction"], "float"),
+            flat_signal_tolerance=_typed("evaluate.flat_signal_tolerance", block["flat_signal_tolerance"], "float"),
             n_boot=_typed("evaluate.n_boot", block["n_boot"], "int"),
             ci_level=_typed("evaluate.ci_level", block["ci_level"], "float"),
             seed=_typed("evaluate.seed", block["seed"], "int"), device=str(block["device"]),
@@ -285,6 +289,8 @@ def _check_evaluate(cfg: FinetuneRecruitmentConfig, path: str) -> None:
         raise ValueError(f"{path}: evaluate.floor_nats must be finite.")
     if not (0.0 < ev.half_max_fraction < 1.0 and 0.0 < ev.ci_level < 1.0):
         raise ValueError(f"{path}: evaluate.half_max_fraction and evaluate.ci_level must lie in (0, 1).")
+    if not 0.0 <= ev.flat_signal_tolerance < 1.0:
+        raise ValueError(f"{path}: evaluate.flat_signal_tolerance must lie in [0, 1), got {ev.flat_signal_tolerance}.")
     if ev.n_boot < 1 or ev.log_every_tasks < 1:
         raise ValueError(f"{path}: evaluate.n_boot and evaluate.log_every_tasks must be >= 1.")
     if ev.max_tasks is not None and not 1 <= ev.max_tasks <= cfg.test_counts()["test"]:
@@ -501,7 +507,9 @@ def _model_params(ev: EvaluateConfig, name: str, checkpoint: str) -> dict[str, A
 
 
 def summarise(tidy: pd.DataFrame, *, n_boot: int, ci_level: float, seed: int) -> pd.DataFrame:
-    """Per model, context size and metric: the mean over tasks with a percentile-bootstrap CI, and the exclusions.
+    """Per model, context size and metric: mean and median over tasks, each with a percentile-bootstrap CI, and the
+    exclusions. The median is the statistic to read for ``r2_true`` (user, 2026-12-09): R^2 against a nearly flat true
+    curve can still be large and negative above ``flat_signal_tolerance``, which moves the mean, not the median.
 
     One extra block of rows, ``context_size = 'all'``, pools every size. A metric of :data:`rt.EXCLUDABLE_METRICS` is
     NaN for a task whose curve has no crossing: that task is left out of the mean and counted in ``n_excluded``. Any
@@ -514,7 +522,8 @@ def summarise(tidy: pd.DataFrame, *, n_boot: int, ci_level: float, seed: int) ->
         seed: Base seed of the bootstrap streams (one stream per model, size and metric).
 
     Returns:
-        Columns ``model, model_version, context_size, metric, n_tasks, n_valid, n_excluded, mean, ci_lo, ci_hi``.
+        Columns ``model, model_version, context_size, metric, n_tasks, n_valid, n_excluded, mean, ci_lo, ci_hi, median,
+        median_ci_lo, median_ci_hi``.
 
     Raises:
         ValueError: On a NaN in a metric that cannot be excluded.
@@ -534,10 +543,15 @@ def summarise(tidy: pd.DataFrame, *, n_boot: int, ci_level: float, seed: int) ->
                 valid = values[finite]
                 lo, hi = bootstrap_ci(valid, n_boot=n_boot, level=ci_level,
                                       rng=rng_for("finetune_recruitment_evaluate", model, size, metric, base_seed=seed))
+                med_lo, med_hi = bootstrap_ci(valid, n_boot=n_boot, level=ci_level, statistic="median",
+                                              rng=rng_for("finetune_recruitment_evaluate", model, size, metric, "median",
+                                                          base_seed=seed))
                 rows.append({"model": model, "model_version": version, "context_size": size, "metric": metric,
                              "n_tasks": int(values.size), "n_valid": int(valid.size),
                              "n_excluded": int(values.size - valid.size),
-                             "mean": float(valid.mean()) if valid.size else float("nan"), "ci_lo": lo, "ci_hi": hi})
+                             "mean": float(valid.mean()) if valid.size else float("nan"), "ci_lo": lo, "ci_hi": hi,
+                             "median": float(np.median(valid)) if valid.size else float("nan"),
+                             "median_ci_lo": med_lo, "median_ci_hi": med_hi})
     return pd.DataFrame(rows)
 
 
@@ -594,16 +608,18 @@ def run_evaluate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
         surrogate = factory(name, model_params, device)
         for done, task in enumerate(tasks, start=1):
             scores = rt.score_task(task, surrogate, online_y=ev.online_y_scaler, floor_nats=ev.floor_nats,
-                                   threshold_fraction=threshold_fraction, half_max_fraction=ev.half_max_fraction)
+                                   threshold_fraction=threshold_fraction, half_max_fraction=ev.half_max_fraction,
+                                   flat_signal_tolerance=ev.flat_signal_tolerance)
             rows.append({"task_index": task.index, "model": name, "model_version": versions[name],
                          "context_size": int(task.knobs["n_context"]), "n_query": int(task.x_query.size),
+                         "true_signal_share": rt.true_signal_share(task),
                          **{col: task.knobs.get(col) for col in _TASK_COLUMNS}, **scores})
             if done % ev.log_every_tasks == 0 or done == len(tasks):
                 print(f"[finetune_recruitment] evaluate {name}: {done}/{len(tasks)} tasks, "
                       f"{time.perf_counter() - start:.0f} s", flush=True)
     tidy = pd.DataFrame(rows)
+    tidy.to_csv(tidy_path, index=False)   # before the summary: a summary error must never lose the scored tasks
     summary = summarise(tidy, n_boot=ev.n_boot, ci_level=ev.ci_level, seed=ev.seed)
-    tidy.to_csv(tidy_path, index=False)
     summary.to_csv(os.path.join(cfg.evaluate_dir, SUMMARY_NAME), index=False)
     excluded = summary[(summary["context_size"] == ALL_SIZES) & (summary["n_excluded"] > 0)]
     _write_resolved(cfg, "evaluate", {
