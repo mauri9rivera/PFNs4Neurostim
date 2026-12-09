@@ -10,18 +10,21 @@
 # (b) the rank matrix of score_models over every draw of rank_scenarios (mean rank within channel, as in the spinal
 #     figure). The pool is the three drifts the user named (gain, migration, fast swap): 60 channels. Peak swap (slow)
 #     and no drift are left out of it (the run's own forecast_ranks figure has every scenario).
-# (c) the example forecast on `draw` of example_scenario: the electrode best at the start, the one best at the end and
+# (c) the example forecast on `example_draw` of example_scenario: the electrode best at the start, the one best at the end and
 #     the next best by session-mean truth, all ranked on the exact truth; each model's line is its forecast at T + 1 of
 #     every refit (the run's grid table), the band its central interval at the stimulations delivered.
-# The draw (draw00) was CHOSEN FOR DISPLAY (2026-12-09): kept by every scenario of (a). Panel (c) shows its fast peak swap
-# (user, 2026-12-09; it showed migration before), which moves the best electrode from #27 to #43.
+# The maps' draw (draw00) was CHOSEN FOR DISPLAY (2026-12-09): kept by every scenario of (a). Panel (c) went to the fast
+# peak swap, then back to migration on another draw (user, 2026-12-09). Rule, declared after the run's tables were read:
+# among the migration draws other than draw00, the one whose true best electrode moves farthest between the first and last
+# stimulation: draw01, #34 -> #47, 5.1 electrodes (next: draw14, 5.0).
 kind: synthetic_drift
 forecast_run: output/neural-drift/drift-synthetic/forecast/recalibrated
 protocol: shuffle            # the run's only protocol
-draw: draw00                 # panels (a) and (c)
+draw: draw00                 # panel (a)
+example_draw: draw01         # panel (c)
 map_scenarios: ["null", gain, migration, swap_fast]   # quoted: a bare null is YAML None
 rank_scenarios: [gain, migration, swap_fast]
-example_scenario: swap_fast   # the peak swap of panel (a)
+example_scenario: migration
 example_models: [tabpfn_v2_5_t, gp_static, gp_drift]
 score_models: [tabpfn_v2_5_t, tabpfn_v2_5, gp_static, gp_drift, gp_forget]   # as the spinal figure
 out_dir: output/paper-draft

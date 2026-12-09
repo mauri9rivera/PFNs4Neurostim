@@ -692,7 +692,8 @@ def build_drift_tracking(config_path: str, *, out_dir: str | None = None,
 
 
 _SYNTHETIC_KEYS: frozenset[str] = frozenset({
-    "kind", "forecast_run", "protocol", "draw", "map_scenarios", "rank_scenarios", "example_scenario", "example_models",
+    "kind", "forecast_run", "protocol", "draw", "example_draw", "map_scenarios", "rank_scenarios", "example_scenario",
+    "example_models",
     "score_models", "out_dir", "name", "formats", "panel_letters"})
 
 
@@ -702,7 +703,8 @@ def build_synthetic_drift(config_path: str, *, out_dir: str | None = None,
 
     Panel (a) draws ``draw`` in every ``map_scenarios`` scenario; a draw index is the same base map in every scenario
     (``data/synthetic_drift``), which is checked here: the scenarios' truths must agree at the first stimulation.
-    Panel (b) ranks the models over every draw of ``rank_scenarios``; panel (c) is ``draw`` of ``example_scenario``.
+    Panel (b) ranks the models over every draw of ``rank_scenarios``; panel (c) is ``example_draw`` of
+    ``example_scenario`` (its own key since 2026-12-09, so the example need not be the maps' draw).
 
     Args:
         config_path: YAML with the run directory, the draw, the scenarios of each panel and the layout switches.
@@ -726,7 +728,7 @@ def build_synthetic_drift(config_path: str, *, out_dir: str | None = None,
     run_cfg, t = load_run(str(cfg["forecast_run"]))
     if run_cfg["dataset"] != "synthetic":
         raise ValueError(f"{config_path}: {cfg['forecast_run']} is a {run_cfg['dataset']!r} run, not synthetic")
-    draw, protocol = str(cfg["draw"]), str(cfg["protocol"])
+    draw, example_draw, protocol = str(cfg["draw"]), str(cfg["example_draw"]), str(cfg["protocol"])
 
     def implant(scenario: str) -> str:
         return f"synth_{scenario}_{protocol}"
@@ -735,10 +737,11 @@ def build_synthetic_drift(config_path: str, *, out_dir: str | None = None,
     rank_implants = [implant(s) for s in cfg["rank_scenarios"]]
     example_implant = implant(str(cfg["example_scenario"]))
     channels = set(zip(t["obs"]["implant"], t["obs"]["muscle"]))
-    absent = [i for i in dict.fromkeys(map_implants + [example_implant]) if (i, draw) not in channels]
+    absent = [f"{i}/{draw}" for i in map_implants if (i, draw) not in channels]
+    absent += [f"{example_implant}/{example_draw}"] if (example_implant, example_draw) not in channels else []
     absent += [i for i in rank_implants if i not in {c[0] for c in channels}]
     if absent:
-        raise ValueError(f"{config_path}: the run has no {absent} (draw {draw} for the maps and the example)")
+        raise ValueError(f"{config_path}: the run has no {absent}")
     if sessions is None:
         check_data_cohort(run_cfg)
         sessions = load_sessions(run_cfg, list(dict.fromkeys(map_implants + [example_implant])))
@@ -750,16 +753,16 @@ def build_synthetic_drift(config_path: str, *, out_dir: str | None = None,
 
     half, nominal = int(run_cfg["gt_window_stimulations"]), float(run_cfg["scores"]["pit_coverage"])
     trials, xy = load_trials(run_cfg, [example_implant], sessions=sessions)
-    one = {name: (df[(df["implant"] == example_implant) & (df["muscle"] == draw)] if "muscle" in df else df)
+    one = {name: (df[(df["implant"] == example_implant) & (df["muscle"] == example_draw)] if "muscle" in df else df)
            for name, df in t.items()}
-    truth = {(example_implant, draw): np.asarray(sessions[example_implant].truth[draw], dtype=float)}
-    example = next(cf for cf in build_channel_forecasts(trials[trials["muscle"] == draw], xy, one, half, nominal,
-                                                        int(run_cfg["window"]), truth=truth))
+    truth = {(example_implant, example_draw): np.asarray(sessions[example_implant].truth[example_draw], dtype=float)}
+    example = next(cf for cf in build_channel_forecasts(trials[trials["muscle"] == example_draw], xy, one, half,
+                                                        nominal, int(run_cfg["window"]), truth=truth))
     scores = t["channel_scores"][t["channel_scores"]["implant"].isin(rank_implants)]
     scenario = str(cfg["example_scenario"])
     fig = plot_synthetic_drift(maps, xy[example_implant], scores, example, nominal_coverage=nominal,
                                example_title=style.SYNTHETIC_DRIFT_EXAMPLE_TITLE.format(
-                                   scenario=style.DRIFT_SYNTHETIC_SCENARIO_LABELS.get(scenario, scenario), draw=draw),
+                                   scenario=style.DRIFT_SYNTHETIC_SCENARIO_LABELS.get(scenario, scenario), draw=example_draw),
                                example_models=list(cfg["example_models"]), score_models=list(cfg["score_models"]),
                                panel_letters=bool(cfg["panel_letters"]))
     return style.save_figure(fig, out_dir or str(cfg["out_dir"]), str(cfg["name"]), formats=tuple(cfg["formats"]))
