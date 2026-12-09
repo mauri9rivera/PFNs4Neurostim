@@ -8,12 +8,13 @@
 # the drift package's own fallback); an electrode hit several times in a block is averaged in its map. rat0 C5 500 uA
 # (a paired ordered scan of ~3.5 passes) is left out (user).
 experiment: drift_diagnostics
+dataset: spinal
 implants: [rat3_C4_300uA, rat3_C5_200uA, rat3_C5_350uA, rat3_C6_300uA, rat1_C5_500uA, rat1_C5_700uA, rat1_midC4_500uA,
            rat2_C4_300uA, rat2_C5_300uA, rat2_C6_300uA]
 block_implants: [rat1_C5_500uA, rat1_C5_700uA, rat1_midC4_500uA, rat2_C4_300uA, rat2_C5_300uA, rat2_C6_300uA]
 response: evoked
 data_root: ./data
-output_root: output/drift_diagnostics
+output_root: output/neural-drift/drift-diagnostics
 tag: baseline
 seed: 42
 analysis:
@@ -27,6 +28,13 @@ analysis:
   track_width: 64
   track_min_hits: 3
   variogram_edges: [1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+  # A2 drift magnitude (2026-12-08; drift_magnitude.csv, compared with the synthetic sessions by
+  # drift_diagnostics_synthetic.yaml): blocks of 192 stimulations (3 forecast windows, ~3 hits per electrode in a
+  # shuffled session) over the first 960 stimulations (the synthetic session length, so every session is measured over
+  # at most the same span). Declared with the first look at these measures (2026-12-08), not tuned on them.
+  magnitude:
+    block_stimulations: 192
+    horizon_stimulations: 960
 figures:
   formats: [svg]
   # time_sweep variogram panels draw only lag bins backed by >= 10 electrodes (display only; variogram.csv keeps every

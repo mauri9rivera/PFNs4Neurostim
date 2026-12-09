@@ -60,11 +60,22 @@ def rank_table(channel_scores: pd.DataFrame, nominal_coverage: float, models: Se
     return table
 
 
-def _rank_panel(ax: mpl.axes.Axes, table: pd.DataFrame, title: str | None = None) -> mpl.image.AxesImage:
-    """Heatmap of the mean ranks with the values written in each cell (default title: :data:`style.DRIFT_RANK_TITLE`)."""
+def _rank_panel(ax: mpl.axes.Axes, table: pd.DataFrame, title: str | None = None,
+                aspect: str = "auto") -> mpl.image.AxesImage:
+    """Heatmap of the mean ranks with the values written in each cell (default title: :data:`style.DRIFT_RANK_TITLE`).
+
+    Args:
+        ax: Target axes.
+        table: :func:`rank_table` output.
+        title: Panel title; default :data:`style.DRIFT_RANK_TITLE`.
+        aspect: ``imshow`` aspect (``'equal'``: square cells).
+
+    Returns:
+        The image (for a shared colorbar).
+    """
     n_models = table.shape[0]
     a = table.to_numpy(dtype=float)                                                     # [models, metrics]
-    image = ax.imshow(a, cmap=style.DRIFT_RANK_CMAP, vmin=1, vmax=n_models, aspect="auto")
+    image = ax.imshow(a, cmap=style.DRIFT_RANK_CMAP, vmin=1, vmax=n_models, aspect=aspect)
     for (i, j), v in np.ndenumerate(a):
         light = v < style.DRIFT_RANK_TEXT_SWITCH * n_models
         ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=style.FONT_SIZES["annotation"],
@@ -83,30 +94,51 @@ def plot_forecast_ranks(
     *,
     nominal_coverage: float,
     models: Sequence[str] | None = None,
+    layout: Sequence[Sequence[tuple[str, Sequence[str]]]] | None = None,
 ) -> mpl.figure.Figure:
     """The rank matrix of a forecast run (the package's ``rank_summary``): every implant pooled, then one per implant.
 
     Each panel is :func:`rank_table` over its channels: models x scores, the mean rank within channel (1 = best).
+    Cells are square (:data:`style.DRIFT_RANK_CELL_ASPECT`).
 
     Args:
         channel_scores: ``channel_scores`` table of a whole-array run.
         nominal_coverage: The run's ``scores.pit_coverage``.
         models: Models ranked; default every model of the run, in :data:`style.DRIFT_MODEL_ORDER`.
+        layout: Rows of panels, each panel ``(name, implants pooled in it)``; default one row: every implant pooled
+            (:data:`style.DRIFT_RANK_POOLED_NAME`), then one panel per implant. Shorter rows leave their right end empty.
 
     Returns:
         The figure.
+
+    Raises:
+        ValueError: If a panel of ``layout`` names no implant of the run.
     """
     implants = list(dict.fromkeys(channel_scores["implant"]))
-    groups = [(style.DRIFT_RANK_POOLED_NAME, channel_scores)] + \
-             [(implant_label(i), channel_scores[channel_scores["implant"] == i]) for i in implants]
+    if layout is None:
+        layout = [[(style.DRIFT_RANK_POOLED_NAME, implants)] + [(implant_label(i), [i]) for i in implants]]
+    n_rows, n_cols = len(layout), max(len(row) for row in layout)
     style.apply_style()
-    fig, axes = plt.subplots(1, len(groups), sharey=True, layout=style.LAYOUT_ENGINE,
-                             figsize=(style.FIG_WIDTHS[style.DRIFT_RANK_FIG_WIDTH], style.DRIFT_RANK_FIG_HEIGHT))
+    fig, axes = plt.subplots(n_rows, n_cols, layout=style.LAYOUT_ENGINE, squeeze=False,
+                             figsize=(style.FIG_WIDTHS[style.DRIFT_RANK_FIG_WIDTH], style.DRIFT_RANK_ROW_HEIGHT * n_rows))
     image = None
-    for ax, (name, cs) in zip(np.atleast_1d(axes), groups):
-        table = rank_table(cs, nominal_coverage, models)
-        image = _rank_panel(ax, table, style.DRIFT_RANK_PANEL_TITLE.format(name=name, n=table.attrs["n_channels"]))
-    fig.colorbar(image, ax=axes, label=style.axis_label("mean_rank"), shrink=style.DRIFT_RANK_COLORBAR_SHRINK)
+    for r, row in enumerate(layout):
+        for c in range(n_cols):
+            ax = axes[r, c]
+            if c >= len(row):
+                ax.set_visible(False)
+                continue
+            name, members = row[c]
+            cs = channel_scores[channel_scores["implant"].isin(list(members))]
+            if cs.empty:
+                raise ValueError(f"rank panel {name!r}: none of {list(members)} is in the run ({implants})")
+            table = rank_table(cs, nominal_coverage, models)
+            image = _rank_panel(ax, table, style.DRIFT_RANK_PANEL_TITLE.format(name=name, n=table.attrs["n_channels"]),
+                                aspect=style.DRIFT_RANK_CELL_ASPECT)
+            if c > 0:
+                ax.tick_params(labelleft=False)
+    visible = [ax for ax in axes.ravel() if ax.get_visible()]
+    fig.colorbar(image, ax=visible, label=style.axis_label("mean_rank"), shrink=style.DRIFT_RANK_COLORBAR_SHRINK)
     fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["ranks"].format(m=image.get_array().shape[0]))
     return fig
 

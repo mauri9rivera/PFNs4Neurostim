@@ -8,5 +8,5 @@ kind: drift_context_sensitivity
 name: drift_forecast_with_fewer_stimulations_per_window
 out_dir: output/paper-draft
 formats: [svg]
-run: output/drift/spinal/context_sensitivity
+run: output/neural-drift/spinal-drift/context_sensitivity
 data_root: null              # null = the run's data_root

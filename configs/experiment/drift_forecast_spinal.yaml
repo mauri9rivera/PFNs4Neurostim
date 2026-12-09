@@ -76,7 +76,7 @@
 # Final dataset (amended 2026-11-27, user, AFTER the rat3 results were read): three implants, one per animal.
 # rat3 C6 300 uA (40 sweeps) stays; rat3 C4 300 uA, C5 200 uA and C5 350 uA leave the forecast (their earlier cells stay
 # in the cache). rat2 C6 300 uA and rat1 mid-C4 500 uA join as the second and third biological replicates, chosen
-# because the drift diagnostics (output/drift_diagnostics/spinal/baseline) showed their gain rising (rat2 C6 on every
+# because the drift diagnostics (output/neural-drift/drift-diagnostics/spinal/baseline) showed their gain rising (rat2 C6 on every
 # channel; rat1 mid-C4 on three right-side channels), not by a pre-declared rule; the text states this, and that the
 # rat3 implant set was cut after its results were read. The rat3 C4 provisional note above no longer applies (C4 is out).
 # rat1 and rat2 have no sweeps (one shuffle of 15 copies of each electrode: 0-3 hits per electrode in any 64
@@ -95,7 +95,7 @@ implants: [rat3_C6_300uA, rat2_C6_300uA, rat1_midC4_500uA]
 muscles: null            # null = every EMG channel of the implant; a list of muscle names splits a run
 response: evoked
 data_root: ./data
-output_root: output/drift
+output_root: output/neural-drift/spinal-drift
 cells_root: output/cells
 tag: baseline
 seed: 42

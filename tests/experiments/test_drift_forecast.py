@@ -207,6 +207,17 @@ def test_real_config_loads_and_lists_the_declared_models() -> None:
     assert {(c["a"], c["b"]) for c in cfg.raw["contrasts"]} >= {("tabpfn_v2_5_t", "gp_static"), ("tabpfn_v2_5_t", "tabpfn_v2_5")}
 
 
+@pytest.mark.parametrize("name, expected", [
+    ("drift_forecast_spinal.yaml", "output/neural-drift/spinal-drift/baseline"),
+    ("drift_forecast_context_sensitivity_spinal.yaml", "output/neural-drift/spinal-drift/context_sensitivity"),
+    ("drift_forecast_synthetic.yaml", "output/neural-drift/drift-synthetic/forecast/recalibrated"),
+])
+def test_shipped_configs_write_to_output_root_slash_tag(name: str, expected: str) -> None:
+    """The run directory is ``<output_root>/<tag>``: the dataset is already part of ``output_root``."""
+    cfg = df_mod.load_drift_forecast_config(str(REPO / "configs" / "experiment" / name))
+    assert cfg.run_dir.replace("\\", "/") == expected
+
+
 def test_config_overrides_and_rejections(tmp_path: Path) -> None:
     cfg = df_mod.load_drift_forecast_config(str(CONFIG), ["implants=[rat3_C6_300uA]", "run_models=[gp_static]",
                                                          "models.gp_static.adam_steps=2"])
@@ -467,7 +478,7 @@ def test_spinal_cell_identity_is_byte_identical_to_the_pre_synthetic_code(tmp_pa
     run_fake(cfg, [])
     root = tmp_path / "cells" / "spinal" / "drift_forecast"
     assert (root / f"{PRE_SYNTHETIC_FIXTURE_KEYS['gp_static']}.json").is_file()
-    assert cfg.run_dir == str(tmp_path / "out" / "spinal" / "baseline")
+    assert cfg.run_dir == str(tmp_path / "out" / "baseline")
 
 
 def test_lanes_compute_cells_without_tables_then_a_plain_run_assembles(tmp_path: Path) -> None:

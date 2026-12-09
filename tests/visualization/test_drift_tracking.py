@@ -101,3 +101,21 @@ def test_forecast_ranks_pools_then_one_panel_per_implant() -> None:
     np.testing.assert_allclose(panels[0].images[0].get_array(), pooled)
     one = dt.rank_table(s[s["implant"] == "rat2_C6_300uA"], 0.8, models=models).to_numpy(float)
     np.testing.assert_allclose(panels[2].images[0].get_array(), one)
+
+
+def test_forecast_ranks_layout_puts_panels_in_rows_with_square_cells() -> None:
+    """Synthetic layout (2026-12-08): drift scenarios on row 1, then no drift and the drift scenarios pooled."""
+    s = pd.concat([_scores().assign(implant=i) for i in ("synth_null_shuffle", "synth_gain_shuffle",
+                                                          "synth_swap_fast_shuffle")], ignore_index=True)
+    names = {"a": "tabpfn_v2_5_t", "b": "gp_static", "c": "gp_drift"}
+    s = s.assign(model=s["model"].map(names))
+    models, drift = list(names.values()), ["synth_gain_shuffle", "synth_swap_fast_shuffle"]
+    layout = [[(i, [i]) for i in drift], [("No drift", ["synth_null_shuffle"]), ("Drift", drift)]]
+    fig = dt.plot_forecast_ranks(s, nominal_coverage=0.8, models=models, layout=layout)
+    panels = [ax for ax in fig.axes if ax.images]
+    assert [ax.get_title().split("\n")[0] for ax in panels] == [*drift, "No drift", "Drift"]
+    assert all(ax.get_aspect() == 1.0 for ax in panels)
+    pooled = dt.rank_table(s[s["implant"].isin(drift)], 0.8, models=models).to_numpy(float)
+    np.testing.assert_allclose(panels[-1].images[0].get_array(), pooled)
+    with pytest.raises(ValueError, match="none of"):
+        dt.plot_forecast_ranks(s, nominal_coverage=0.8, models=models, layout=[[("x", ["nope"])]])

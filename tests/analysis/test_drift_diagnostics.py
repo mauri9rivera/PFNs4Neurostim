@@ -320,3 +320,33 @@ def test_recorded_run(tmp_path: Path) -> None:
     assert set(blocks["time_axis"]) == {"blocks"} and set(P.loc[P["implant"].str.startswith("rat3"), "time_axis"]) == {"sweeps"}
     channels = P[["implant", "muscle"]].drop_duplicates()
     assert len(os.listdir(os.path.join(fdir, "per_channel_drift"))) == len(channels)
+
+
+# ---------------------------------------------------------------------------------- A2 drift magnitude (2026-12-08)
+def _moving_peak(n_blocks: int = 4, block: int = 16, shift_at: int = 2) -> pd.DataFrame:
+    """A 4 x 4 grid swept once per block; the peak sits on electrode 0 and jumps to electrode 15 at ``shift_at``."""
+    rows = []
+    for b in range(n_blocks):
+        best = 0 if b < shift_at else 15
+        for e in range(block):
+            rows.append(dict(implant="imp", muscle="m", j=b * block + e, electrode=e, p0=e % 4, p1=e // 4,
+                             y=10.0 if e == best else float(e % 5), mu=0.0))
+    return pd.DataFrame(rows)
+
+
+def test_drift_magnitude_follows_the_best_electrode() -> None:
+    t = dd.drift_magnitude_table(_moving_peak(), block_stimulations=16, horizon_stimulations=64, min_common=8)
+    r = t.iloc[0]
+    assert (r["n_blocks"], r["span_stimulations"]) == (4, 48)
+    assert (r["best_first"], r["best_last"], r["n_best_changes"]) == (0, 15, 1)
+    assert r["best_displacement"] == pytest.approx(np.hypot(3, 3)) == r["best_max_excursion"]
+    assert r["rho_defined"] and r["rho_first_last"] < 1.0
+
+
+def test_drift_magnitude_horizon_cuts_blocks_and_rejects_bad_sizes() -> None:
+    t = dd.drift_magnitude_table(_moving_peak(), block_stimulations=16, horizon_stimulations=32, min_common=8)
+    assert t.iloc[0]["n_blocks"] == 2 and t.iloc[0]["n_best_changes"] == 0           # the jump is past the horizon
+    with pytest.raises(ValueError, match="horizon"):
+        dd.drift_magnitude_table(_moving_peak(), block_stimulations=16, horizon_stimulations=16, min_common=8)
+    with pytest.raises(ValueError, match="lack columns"):
+        dd.drift_magnitude_table(_moving_peak().drop(columns="p0"), 16, 64, 8)

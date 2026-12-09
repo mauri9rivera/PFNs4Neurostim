@@ -7,7 +7,7 @@
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_synthetic.yaml --progress
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --set implants=[rat3_C6_300uA] tag=c6
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_spinal.yaml --replot
-    python -m pfns4neurostim drift_forecast --run-dir output/drift/spinal/baseline --replot
+    python -m pfns4neurostim drift_forecast --run-dir output/neural-drift/spinal-drift/baseline --replot
     python -m pfns4neurostim drift_forecast --config configs/experiment/drift_forecast_synthetic.yaml --set synthetic.n_draws=2
 
 Time is the stimulation delivery index ``j`` (every model reads ``t = j``). The session is cut into consecutive windows
@@ -31,14 +31,14 @@ cell identity is unchanged).
 
 **Cells.** One cell = (implant, muscle, model, origin), cached through :mod:`pfns4neurostim.evaluation.cache` under
 ``<cells_root>/<dataset>/drift_forecast/``; a re-run resumes, and ``implants`` / ``muscles`` / ``run_models`` split a run
-over jobs. Cell identity: the cache version, the data cohort (the loader's for spinal; the generator's plus a digest of the whole
-``synthetic`` block for synthetic, which also adds ``truth_scores``), the response rule, implant, muscle, origin, the model key,
+over jobs. Cell identity: the cache version, the data cohort (the loader's for spinal; the generator's plus a digest of the part
+of the ``synthetic`` block the implant's scenario depends on, per scenario since 2026-12-08, which also adds ``truth_scores``), the response rule, implant, muscle, origin, the model key,
 its version string and params, the score settings, the window length, the base seed and the model's device
 (``model_devices``, else ``device``); for bar-predictive (TabPFN) rows also
 the levels of the stored central-interval quantiles (``obs`` columns ``q_lo`` / ``q_hi``; Gaussian rows derive theirs
 from the mean and SD).
 
-Writes ``<output_root>/<dataset>/<tag>/``: ``config.yaml`` (resolved, with the loader cohort and model versions) and
+Writes ``<output_root>/<tag>/`` (``output_root`` already names the dataset, e.g. ``output/neural-drift/spinal-drift``): ``config.yaml`` (resolved, with the loader cohort and model versions) and
 ``tables/`` (``obs.csv.gz``, ``origins.csv``, ``channel_scores.csv``, ``channel_contrasts.csv``, ``contrasts.csv``,
 ``pit_hist.csv``, ``grid.csv.gz``: each cell's predicted mean over the whole electrode grid at ``t = T + 1``). A run writes no figures; ``--replot`` (module ``drift_forecast_figures``) rebuilds ``figures/`` from
 the tables, fitting nothing (the *Within-session drift tracking* figure itself is task-plan Step 7). Nothing here is a
@@ -145,7 +145,7 @@ class DriftForecastConfig:
 
     @property
     def run_dir(self) -> str:
-        return os.path.join(str(self.raw["output_root"]), self.dataset, str(self.raw["tag"]))
+        return os.path.join(str(self.raw["output_root"]), str(self.raw["tag"]))
 
     @property
     def data_cohort(self) -> str:
@@ -637,34 +637,43 @@ def synthetic_module() -> Any:
     """The generator module ``data/synthetic_drift.py`` (imported lazily: a spinal run never needs it).
 
     Returns:
-        The module; it provides ``COHORT`` and ``build_sessions(synthetic_block, seed)``.
+        The module; it provides ``COHORT``, ``build_sessions(synthetic_block, seed)``, ``scenario_of`` and
+        ``scenario_block`` (the per-scenario cell stamp).
     """
     from ..data import synthetic_drift  # noqa: PLC0415 - lazy
 
     return synthetic_drift
 
 
-def data_cohort(dataset: str, synthetic: Mapping[str, Any] | None) -> str:
-    """Cohort stamp of a run's data, the data part of every cell identity.
+def data_cohort(dataset: str, synthetic: Mapping[str, Any] | None, implant: str | None = None) -> str:
+    """Cohort stamp of a run's data (``implant=None``) or of one implant's cells (the data part of a cell identity).
 
     Spinal: the loader's ``spinal_ordered.COHORT`` (unchanged, so the in-vivo cache stays valid). Synthetic: the
-    generator's ``COHORT`` plus a short digest of the whole resolved ``synthetic`` block, so a changed generator, noise or
-    scenario parameter can never reuse a stale cell (there is no global cache-version bump for it).
+    generator's ``COHORT`` plus a short digest. The **cell** stamp (``implant`` given) digests only what that implant's
+    scenario depends on (``synthetic_drift.scenario_block``: generator, noise, session size, the scenario's own
+    controls; per-scenario since 2026-12-08), so a changed parameter can never reuse a stale cell while editing one
+    scenario keeps every other scenario's cells. The **run** stamp digests the whole block; it is what the resolved
+    config records and what a replot checks before it rebuilds the sessions.
 
     Args:
         dataset: ``'spinal'`` or ``'synthetic'``.
         synthetic: The run's ``synthetic`` block (required for ``'synthetic'``).
+        implant: A synthetic implant ``synth_<scenario>_<protocol>`` for its cell stamp; ``None`` for the run stamp.
+            Ignored for spinal.
 
     Returns:
         The stamp.
 
     Raises:
-        ValueError: On an unknown dataset or a synthetic dataset without its block.
+        ValueError: On an unknown dataset, a synthetic dataset without its block, or an implant of no scenario.
     """
     if dataset == "spinal":
         return spinal_ordered.COHORT
     if dataset == "synthetic" and synthetic:
-        return f"{synthetic_module().COHORT}:{cell_key(synthetic)}"
+        gen = synthetic_module()
+        if implant is None:
+            return f"{gen.COHORT}:{cell_key(synthetic)}"
+        return f"{gen.COHORT}:{cell_key(gen.scenario_block(synthetic, gen.scenario_of(implant, synthetic)))}"
     raise ValueError(f"no data cohort for dataset {dataset!r} (synthetic needs its synthetic: block)")
 
 
@@ -683,7 +692,7 @@ def enumerate_cells(
     """
     o = cfg.raw["origins"]
     block = cfg.raw["context_sampling"]
-    cohort = cfg.data_cohort
+    cohorts: dict[str, str] = {}
     samplings: list[tuple[int, int] | None]
     if block is None:
         samplings = [None]
@@ -702,7 +711,8 @@ def enumerate_cells(
                 identity = {
                     "cache_version": DRIFT_FORECAST_CACHE_VERSION,
                     "experiment": _CELL_EXPERIMENT,
-                    "data_cohort": cohort,
+                    "data_cohort": cohorts.setdefault(ch.implant, data_cohort(cfg.dataset, cfg.raw.get("synthetic"),
+                                                                              ch.implant)),
                     "response": cfg.raw["response"],
                     "implant": ch.implant,
                     "muscle": ch.muscle,

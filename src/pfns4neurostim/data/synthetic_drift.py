@@ -20,10 +20,12 @@ module:** ``mu`` is the *signal* (pre-noise map value), ``truth`` is ``E[y] = mu
 :meth:`NoiseModel.signal_from_truth` inverts them. ``trials['mu']`` and ``truth[muscle]`` hold the *truth*.
 
 **Scenarios** (registry :data:`SCENARIOS`): ``null`` (constant map), ``gain`` (uneven log2 gain path per territory),
-``migration`` (rigid translation, borders move with the peaks; a swift jump solved by bisection to a target Pearson map
-correlation, then reflected random-walk moves), ``swap`` (two non-silent territories whose log2 gains cross along a
-logistic). **Pairing:** a draw index is the same base map in every scenario and protocol; feasibility is checked once per
-draw and an infeasible draw is dropped from *every* scenario. **Seeding** is per coordinate through :func:`seed_for` /
+``migration`` (rigid translation, borders move with the peaks; a swift jump of a per-draw log-normal magnitude in
+electrodes, then reflected random-walk moves), ``swap`` (two non-silent territories whose log2 gains cross along a
+logistic). Migration and swap declare a **minimum effect**: the best electrode must move ``min_effect_electrodes``
+between the first and last stimulation (2026-12-08). **Draws:** a draw index is the same base map in every scenario and
+protocol; a draw a scenario cannot realise is dropped from that scenario only and replaced by the next index, so every
+scenario keeps ``n_draws`` draws (2026-12-08; before, an infeasible draw left every scenario). **Seeding** is per coordinate through :func:`seed_for` /
 :func:`rng_for` (base map ``("drift_synthetic_map", d)``, order ``("order", protocol, d)``, noise ``("noise", scenario,
 protocol, d)``, scenario randomness ``("scenario", scenario, d)``), never one sequential stream.
 """
@@ -59,6 +61,9 @@ __all__ = [
     "delivery_order",
     "validate_synthetic_block",
     "feasible_draws",
+    "best_displacement",
+    "scenario_of",
+    "scenario_block",
     "build_sessions",
 ]
 
@@ -738,23 +743,54 @@ def _reflect(x: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.ndarray:
     return np.where(width > 0.0, low + t, low)
 
 
+def best_displacement(signal: np.ndarray, xy: np.ndarray) -> float:
+    """Distance (electrodes) between the strongest electrode of the first and of the last stimulation.
+
+    The **minimum-effect** statistic of a draw (2026-12-08): measured on the exact map, not on blocks of delivered
+    responses (under the ``shuffle`` protocol a block misses electrodes, which moves a block's best electrode even on a
+    constant map).
+
+    Args:
+        signal: Signal or truth over the session, shape [J, E] (the argmax is the same for both).
+        xy: Electrode coordinates, shape [E, 2].
+
+    Returns:
+        Euclidean distance between ``xy[argmax(signal[0])]`` and ``xy[argmax(signal[-1])]``.
+    """
+    first, last = int(np.argmax(signal[0])), int(np.argmax(signal[-1]))
+    return float(np.linalg.norm(xy[first] - xy[last]))
+
+
+def _check_min_effect(signal: np.ndarray, xy: np.ndarray, controls: Mapping[str, Any]) -> None:
+    """Raise :class:`InfeasibleDraw` when the draw moves its best electrode less than ``min_effect_electrodes``.
+
+    Args:
+        signal: Signal over the session, shape [J, E].
+        xy: Electrode coordinates, shape [E, 2].
+        controls: Scenario controls with ``min_effect_electrodes``.
+
+    Raises:
+        InfeasibleDraw: Below the declared minimum effect.
+    """
+    moved, floor = best_displacement(signal, xy), float(controls["min_effect_electrodes"])
+    if moved < floor:
+        raise InfeasibleDraw(f"best electrode moved {moved:.2f} < min_effect_electrodes {floor}")
+
+
 def _migration_jump(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any],
                     rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """The migration jump: a direction from ``rng`` and the magnitude reaching the target map correlation.
+    """The migration jump: a magnitude in electrodes drawn per draw, then a direction that leaves room for it.
 
-    For a drawn direction, the magnitude is found by bisection on ``[0, r_max]``, where ``r_max`` is the largest
-    translation along it that keeps every parent centre inside the array by ``margin`` electrodes. The Pearson
-    correlation over the electrode grid is **not continuous** in the shift (an electrode that crosses a territory border
-    changes gain at once), so the bisection can end on a jump of the correlation; the endpoint nearer the target is
-    kept and the direction is accepted only if it lands within ``correlation_tolerance`` of the target. Up to
-    ``direction_tries`` directions are drawn in turn. The number of draws consumed is a deterministic function of the
-    draw, so the feasibility pass and the scenario (which call this function on the same stream) see the same jump.
+    The magnitude is ``r ~ LogNormal(jump_log_mean, jump_log_sd)`` electrodes (2026-12-08: the log-normal fitted to the
+    in-vivo best-electrode displacements of A2, so the synthetic jumps spread like the recorded ones; it replaces the
+    earlier target map correlation, which on peaky maps gave sub-electrode moves). Directions are drawn uniformly in
+    turn, up to ``direction_tries``, until one allows ``r`` without a parent centre leaving the array by ``margin``
+    electrodes. The number of random draws consumed is a deterministic function of the draw.
 
     Args:
         draw: Base map.
         xy: Electrode coordinates, shape [E, 2].
-        controls: ``target_correlation``, ``correlation_tolerance``, ``direction_tries``, ``margin``,
-            ``bisect_iterations`` (others unused here).
+        controls: ``jump_log_mean``, ``jump_log_sd``, ``direction_tries``, ``margin`` (others unused here).
         rng: Scenario generator.
 
     Returns:
@@ -762,8 +798,7 @@ def _migration_jump(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any],
         inside, each shape [2].
 
     Raises:
-        InfeasibleDraw: If a parent starts outside the margin, the map has no variance on the array, or no drawn
-            direction reaches the target within the tolerance.
+        InfeasibleDraw: If a parent starts outside the margin, or no drawn direction leaves room for ``r``.
     """
     lo, hi = xy.min(axis=0), xy.max(axis=0)                                                     # [2], [2]
     margin = float(controls["margin"])
@@ -771,48 +806,31 @@ def _migration_jump(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any],
     box_high = (hi - margin - draw.parents).min(axis=0)                                         # [2]
     if (box_low > 0.0).any() or (box_high < 0.0).any():
         raise InfeasibleDraw("a parent centre starts outside the array margin")
-    reference = evaluate(draw, xy)                                                              # [E]
-    if float(reference.std()) == 0.0:
-        raise InfeasibleDraw("the map has no variance on the array")
-    target, tolerance = float(controls["target_correlation"]), float(controls["correlation_tolerance"])
-    best_gap = math.inf
+    r = float(rng.lognormal(float(controls["jump_log_mean"]), float(controls["jump_log_sd"])))
     for _ in range(int(controls["direction_tries"])):
         angle = float(rng.uniform(0.0, 2.0 * math.pi))
         direction = np.array([math.cos(angle), math.sin(angle)])                                # [2]
         r_max = min(box_high[k] / direction[k] if direction[k] > 0 else box_low[k] / direction[k]
                     for k in range(2) if direction[k] != 0.0)
-
-        def corr(r: float) -> float:
-            return float(np.corrcoef(reference, evaluate(draw, xy, shift=r * direction))[0, 1])
-
-        if not corr(r_max) <= target:
-            continue
-        r_lo, r_hi = 0.0, r_max
-        for _ in range(int(controls["bisect_iterations"])):
-            mid = 0.5 * (r_lo + r_hi)
-            r_lo, r_hi = (mid, r_hi) if corr(mid) > target else (r_lo, mid)
-        r = min((r_lo, r_hi), key=lambda x: abs(corr(x) - target))
-        gap = abs(corr(r) - target)
-        best_gap = min(best_gap, gap)
-        if gap <= tolerance:
+        if r <= r_max:
             return r * direction, box_low, box_high
-    raise InfeasibleDraw(f"no direction reached correlation {target} within {tolerance} "
-                         f"(best gap {best_gap:.3g} in {controls['direction_tries']} tries)")
+    raise InfeasibleDraw(f"no direction leaves room for a {r:.2f}-electrode jump in {controls['direction_tries']} tries")
 
 
 def _scenario_migration(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any], n_stim: int,
                         rng: np.random.Generator) -> np.ndarray:
     """Migration: the whole map (peaks, background, borders) translates rigidly.
 
-    Still until ``t_jump``; then a swift jump to the target Pearson correlation with the ``j = 0`` map
-    (:func:`_migration_jump`); then every ``walk_every`` stimulations a move N(0, ``walk_step``^2 I) electrodes, **reflected
-    at the walls** of the box that keeps every parent centre ``margin`` electrodes inside the array.
+    Still until ``t_jump``; then a swift jump of a per-draw magnitude in electrodes (:func:`_migration_jump`); then
+    every ``walk_every`` stimulations a move N(0, ``walk_step``^2 I) electrodes, **reflected at the walls** of the box
+    that keeps every parent centre ``margin`` electrodes inside the array. A draw whose best electrode moves less than
+    ``min_effect_electrodes`` between the first and last stimulation is infeasible (:func:`_check_min_effect`).
 
     Args:
         draw: Base map.
         xy: Electrode coordinates, shape [E, 2].
-        controls: ``t_jump``, ``target_correlation``, ``correlation_tolerance``, ``direction_tries``, ``bisect_iterations``,
-            ``walk_step``, ``walk_every``, ``margin``.
+        controls: ``t_jump``, ``jump_log_mean``, ``jump_log_sd``, ``direction_tries``, ``walk_step``, ``walk_every``,
+            ``margin``, ``min_effect_electrodes``.
         n_stim: Session length ``J``.
         rng: Scenario generator.
 
@@ -820,7 +838,7 @@ def _scenario_migration(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any
         Signal ``mu``, shape [J, E].
 
     Raises:
-        InfeasibleDraw: As :func:`_migration_jump`.
+        InfeasibleDraw: As :func:`_migration_jump`, or below the minimum effect.
         ValueError: If ``t_jump`` is outside ``(0, J)`` or ``walk_every < 1``.
     """
     t_jump, every = int(controls["t_jump"]), int(controls["walk_every"])
@@ -835,18 +853,21 @@ def _scenario_migration(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any
         positions[b] = _reflect(positions[b - 1] + steps[b], box_low, box_high)
     shifts = np.zeros((n_stim, 2))                                                              # [J, 2]
     shifts[t_jump:] = positions[(np.arange(t_jump, n_stim) - t_jump) // every]
-    return evaluate_series(draw, xy, shifts=shifts)
+    signal = evaluate_series(draw, xy, shifts=shifts)                                           # [J, E]
+    _check_min_effect(signal, xy, controls)
+    return signal
 
 
-def _swap_pair(draw: G5Draw, xy: np.ndarray) -> tuple[int, int, float]:
-    """The swapping territories: the two heaviest non-silent ones, A (top) and B, and ``delta = log2(mass_A / mass_B)``.
+def _swap_pairs(draw: G5Draw, xy: np.ndarray) -> list[tuple[int, int, float]]:
+    """Candidate swapping pairs, in the order tried: A (the heaviest non-silent territory) with each other non-silent
+    territory B by decreasing mass, and ``delta = log2(mass_A / mass_B)``.
 
     Args:
         draw: Base map.
         xy: Electrode coordinates, shape [E, 2].
 
     Returns:
-        ``(a, b, delta)``.
+        ``[(a, b, delta), ...]``, at least one pair.
 
     Raises:
         InfeasibleDraw: If fewer than two non-silent territories hold an electrode.
@@ -855,8 +876,9 @@ def _swap_pair(draw: G5Draw, xy: np.ndarray) -> tuple[int, int, float]:
     candidates = np.flatnonzero(~draw.silent & (mass > 0.0))
     if candidates.size < 2:
         raise InfeasibleDraw("fewer than two non-silent territories hold an electrode")
-    a, b = candidates[np.argsort(-mass[candidates], kind="stable")[:2]]
-    return int(a), int(b), float(np.log2(mass[a] / mass[b]))
+    ranked = candidates[np.argsort(-mass[candidates], kind="stable")]
+    a = int(ranked[0])
+    return [(a, int(b), float(np.log2(mass[a] / mass[b]))) for b in ranked[1:]]
 
 
 def _scenario_swap(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any], n_stim: int,
@@ -864,12 +886,14 @@ def _scenario_swap(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any], n_
     """Peak swap: the log2 gains of territories A and B cross along a logistic.
 
     With ``delta = log2(mass_A / mass_B)`` at ``j = 0``, A's offset is ``-s(j) delta`` and B's ``+s(j) delta``, ``s``
-    logistic of centre ``t_cross`` and 10-90 % span ``width``: the two masses are equal exactly at ``t_cross``.
+    logistic of centre ``t_cross`` and 10-90 % span ``width``: the two masses are equal exactly at ``t_cross``. B is
+    the heaviest other territory whose swap moves the best electrode by at least ``min_effect_electrodes`` (pairs of
+    :func:`_swap_pairs` tried in order, 2026-12-08); none -> the draw is infeasible.
 
     Args:
         draw: Base map.
         xy: Electrode coordinates, shape [E, 2].
-        controls: ``t_cross``, ``width`` (stimulations).
+        controls: ``t_cross``, ``width`` (stimulations), ``min_effect_electrodes``.
         n_stim: Session length ``J``.
         rng: Scenario generator (unused).
 
@@ -877,13 +901,21 @@ def _scenario_swap(draw: G5Draw, xy: np.ndarray, controls: Mapping[str, Any], n_
         Signal ``mu``, shape [J, E].
 
     Raises:
-        InfeasibleDraw: As :func:`_swap_pair`.
+        InfeasibleDraw: As :func:`_swap_pairs`, or when no pair reaches the minimum effect.
     """
-    a, b, delta = _swap_pair(draw, xy)
     s = _logistic(np.arange(n_stim, dtype=float), float(controls["t_cross"]), float(controls["width"]))   # [J]
-    path = np.zeros((n_stim, draw.n_territories))                                               # [J, M]
-    path[:, a], path[:, b] = -s * delta, s * delta
-    return evaluate_series(draw, xy, log2_gain=path)
+    reasons: list[str] = []
+    for a, b, delta in _swap_pairs(draw, xy):
+        path = np.zeros((n_stim, draw.n_territories))                                           # [J, M]
+        path[:, a], path[:, b] = -s * delta, s * delta
+        signal = evaluate_series(draw, xy, log2_gain=path)                                      # [J, E]
+        try:
+            _check_min_effect(signal, xy, controls)
+        except InfeasibleDraw as err:
+            reasons.append(str(err))
+            continue
+        return signal
+    raise InfeasibleDraw(f"no swap pair reaches the minimum effect ({len(reasons)} tried; first: {reasons[0]})")
 
 
 ScenarioFn = Callable[[G5Draw, np.ndarray, Mapping[str, Any], int, np.random.Generator], np.ndarray]
@@ -899,9 +931,9 @@ SCENARIOS: dict[str, ScenarioFn] = {
 _SCENARIO_KEYS: dict[str, set[str]] = {
     "null": set(),
     "gain": {"n_top", "delta_top_log2", "delta_floor_log2", "jitter_log2", "time_course", "t_mid", "width"},
-    "migration": {"t_jump", "target_correlation", "correlation_tolerance", "direction_tries", "bisect_iterations",
-                  "walk_step", "walk_every", "margin"},
-    "swap": {"t_cross", "width"},
+    "migration": {"t_jump", "jump_log_mean", "jump_log_sd", "direction_tries", "walk_step", "walk_every", "margin",
+                  "min_effect_electrodes"},
+    "swap": {"t_cross", "width", "min_effect_electrodes"},
 }
 
 
@@ -936,8 +968,10 @@ def delivery_order(protocol: str, n_electrodes: int, n_stim: int, rng: np.random
     raise ValueError(f"unknown protocol {protocol!r}; known: {list(PROTOCOLS)}.")
 
 
-_BLOCK_KEYS: set[str] = {"generator", "noise", "scenarios", "protocols", "n_draws", "session_length",
+_BLOCK_KEYS: set[str] = {"generator", "noise", "scenarios", "protocols", "n_draws", "max_draws", "session_length",
                          "n_electrodes_side"}
+#: Keys of a ``synthetic:`` block that a cell's data depends on, besides its own scenario (:func:`scenario_block`).
+_CELL_DATA_KEYS: tuple[str, ...] = ("generator", "noise", "session_length", "n_electrodes_side")
 
 
 def validate_synthetic_block(block: Mapping[str, Any]) -> None:
@@ -954,6 +988,8 @@ def validate_synthetic_block(block: Mapping[str, Any]) -> None:
     NoiseModel.from_config(block["noise"])
     if int(block["n_draws"]) < 1 or int(block["n_electrodes_side"]) < 2 or int(block["session_length"]) < 2:
         raise ValueError("synthetic: n_draws >= 1, n_electrodes_side >= 2 and session_length >= 2 are required.")
+    if int(block["max_draws"]) < int(block["n_draws"]):
+        raise ValueError(f"synthetic: max_draws ({block['max_draws']}) must be >= n_draws ({block['n_draws']}).")
     protocols = block["protocols"]
     if not isinstance(protocols, (list, tuple)) or not protocols or set(protocols) - set(PROTOCOLS):
         raise ValueError(f"synthetic.protocols must be a non-empty list from {list(PROTOCOLS)}, got {protocols!r}.")
@@ -968,66 +1004,115 @@ def validate_synthetic_block(block: Mapping[str, Any]) -> None:
         _check_exact(spec, {"type"} | _SCENARIO_KEYS[spec["type"]], f"scenarios.{name}")
         if spec["type"] == "gain" and spec["time_course"] not in ("linear", "sigmoid"):
             raise ValueError(f"synthetic.scenarios.{name}.time_course must be 'linear' or 'sigmoid'.")
-        if spec["type"] == "migration" and not -1.0 < float(spec["target_correlation"]) < 1.0:
-            raise ValueError(f"synthetic.scenarios.{name}.target_correlation must be in (-1, 1).")
-        if spec["type"] == "migration" and (int(spec["direction_tries"]) < 1 or float(spec["correlation_tolerance"]) <= 0):
-            raise ValueError(f"synthetic.scenarios.{name}: direction_tries >= 1 and correlation_tolerance > 0 required.")
+        if spec["type"] == "migration" and (int(spec["direction_tries"]) < 1 or float(spec["jump_log_sd"]) < 0):
+            raise ValueError(f"synthetic.scenarios.{name}: direction_tries >= 1 and jump_log_sd >= 0 required.")
+        if "min_effect_electrodes" in spec and float(spec["min_effect_electrodes"]) < 0:
+            raise ValueError(f"synthetic.scenarios.{name}.min_effect_electrodes must be >= 0.")
 
 
 def _realise_draws(
     block: Mapping[str, Any], seed: int
-) -> tuple[G5Params, NoiseModel, np.ndarray, dict[int, G5Draw], dict[int, str]]:
-    """Validate the block, draw every base map and drop the draws that cannot realise a scenario.
+) -> tuple[NoiseModel, np.ndarray, dict[str, dict[int, np.ndarray]], dict[str, dict[int, str]]]:
+    """Validate the block and realise ``n_draws`` feasible draws **per scenario**.
+
+    Draw indices ``d = 0, 1, ...`` are tried in order; a draw the scenario cannot realise (:class:`InfeasibleDraw`: no
+    room for the migration jump, no swap pair, below the minimum effect) is dropped **from that scenario only** and the
+    next index takes its place, until ``n_draws`` are kept or ``max_draws`` indices are spent (user, 2026-12-08: every
+    scenario keeps ``n_draws`` draws, whatever the number dropped). A draw index is the same base map in every
+    scenario, so scenarios share most draws but are no longer paired draw by draw.
 
     Args:
         block: The ``synthetic:`` block.
         seed: Base seed.
 
     Returns:
-        ``(params, noise, xy, kept, dropped)``: ``kept`` maps the original draw index to its map, ``dropped`` maps an
-        infeasible draw index to the reason.
+        ``(noise, xy, signals, dropped)``: ``signals[scenario][d]`` is the signal [J, E] of each kept draw;
+        ``dropped[scenario]`` maps a dropped draw index to the reason.
 
     Raises:
-        ValueError: If every draw is infeasible, plus the errors of :func:`validate_synthetic_block`.
+        ValueError: If a scenario keeps fewer than ``n_draws`` draws within ``max_draws``, plus the errors of
+            :func:`validate_synthetic_block`.
     """
     validate_synthetic_block(block)
     params = G5Params.from_config(block["generator"])
     noise = NoiseModel.from_config(block["noise"])
     xy = electrode_grid(int(block["n_electrodes_side"]))                                        # [E, 2]
-    kept: dict[int, G5Draw] = {}
-    dropped: dict[int, str] = {}
-    for d in range(int(block["n_draws"])):
-        draw = draw_g5(params, rng_for("drift_synthetic_map", d, base_seed=seed), xy)
-        try:
-            for name, spec in block["scenarios"].items():
-                if spec["type"] == "migration":
-                    _migration_jump(draw, xy, spec, rng_for("scenario", name, d, base_seed=seed))
-                elif spec["type"] == "swap":
-                    _swap_pair(draw, xy)
-        except InfeasibleDraw as err:
-            dropped[d] = f"{name}: {err}"
-            continue
-        kept[d] = draw
-    if dropped:
-        _LOG.warning("synthetic drift: dropped infeasible draws %s from every scenario: %s", sorted(dropped), dropped)
-    if not kept:
-        raise ValueError(f"every one of the {block['n_draws']} synthetic draws is infeasible: {dropped}")
-    return params, noise, xy, kept, dropped
+    n_stim, n_draws, max_draws = int(block["session_length"]), int(block["n_draws"]), int(block["max_draws"])
+    maps: dict[int, G5Draw] = {}
+    signals: dict[str, dict[int, np.ndarray]] = {}
+    dropped: dict[str, dict[int, str]] = {}
+    for name, spec in block["scenarios"].items():
+        signals[name], dropped[name] = {}, {}
+        for d in range(max_draws):
+            if len(signals[name]) == n_draws:
+                break
+            if d not in maps:
+                maps[d] = draw_g5(params, rng_for("drift_synthetic_map", d, base_seed=seed), xy)
+            try:
+                signals[name][d] = SCENARIOS[spec["type"]](
+                    maps[d], xy, spec, n_stim, rng_for("scenario", name, d, base_seed=seed))   # [J, E]
+            except InfeasibleDraw as err:
+                dropped[name][d] = str(err)
+        if len(signals[name]) < n_draws:
+            raise ValueError(f"synthetic scenario {name!r} kept {len(signals[name])} < n_draws={n_draws} draws within "
+                             f"max_draws={max_draws}: {dropped[name]}")
+        if dropped[name]:
+            _LOG.warning("synthetic drift: scenario %s dropped draws %s (replaced): %s", name, sorted(dropped[name]),
+                         dropped[name])
+    return noise, xy, signals, dropped
 
 
-def feasible_draws(block: Mapping[str, Any], seed: int) -> tuple[list[int], dict[int, str]]:
-    """Draw indices that survive the once-per-draw feasibility check, and those dropped (paired design).
+def feasible_draws(block: Mapping[str, Any], seed: int) -> tuple[dict[str, list[int]], dict[str, dict[int, str]]]:
+    """Draw indices each scenario keeps, and those it dropped.
 
     Args:
         block: The ``synthetic:`` block.
         seed: Base seed.
 
     Returns:
-        ``(kept, dropped)``: surviving original draw indices, and ``{index: reason}`` of the dropped ones. A dropped
-        index leaves a gap in the muscle names (``draw03`` is never renumbered).
+        ``(kept, dropped)``: per scenario, the kept original draw indices (``n_draws`` of them), and ``{index: reason}``
+        of the dropped ones. A dropped index leaves a gap in that scenario's muscle names (never renumbered).
     """
-    _, _, _, kept, dropped = _realise_draws(block, seed)
-    return sorted(kept), dropped
+    _, _, signals, dropped = _realise_draws(block, seed)
+    return {name: sorted(sig) for name, sig in signals.items()}, dropped
+
+
+def scenario_of(implant: str, block: Mapping[str, Any]) -> str:
+    """The scenario name of a synthetic implant ``f"synth_{scenario}_{protocol}"``.
+
+    Args:
+        implant: Implant name.
+        block: The ``synthetic:`` block (names its scenarios and protocols).
+
+    Returns:
+        The scenario name.
+
+    Raises:
+        ValueError: If ``implant`` is not ``synth_<scenario>_<protocol>`` for a scenario and protocol of the block.
+    """
+    for name in block["scenarios"]:
+        for protocol in block["protocols"]:
+            if implant == f"synth_{name}_{protocol}":
+                return str(name)
+    raise ValueError(f"{implant!r} is not a synth_<scenario>_<protocol> implant of this block")
+
+
+def scenario_block(block: Mapping[str, Any], scenario: str) -> dict[str, Any]:
+    """The part of a ``synthetic:`` block that one scenario's cells depend on (2026-12-08, per-scenario cache).
+
+    A cell's data is fixed by the generator, the noise, the session size and its own scenario's controls (plus the
+    draw, protocol and seed, which the cell identity carries through the implant, muscle and seed). ``n_draws``,
+    ``max_draws``, the protocol list and the *other* scenarios never change it, so they are left out: editing one
+    scenario keeps every other scenario's cells.
+
+    Args:
+        block: The ``synthetic:`` block.
+        scenario: A scenario name of the block.
+
+    Returns:
+        ``{generator, noise, session_length, n_electrodes_side, scenario: {name: controls}}``.
+    """
+    return {**{k: block[k] for k in _CELL_DATA_KEYS}, "scenario": {scenario: block["scenarios"][scenario]}}
 
 
 @dataclass(frozen=True, eq=False)
@@ -1062,28 +1147,22 @@ def build_sessions(synthetic_block: Mapping[str, Any], seed: int) -> dict[str, S
         seed: Base seed of every per-coordinate stream.
 
     Returns:
-        Sessions keyed by implant ``f"synth_{scenario}_{protocol}"``. Dropped draws are logged and available from
-        :func:`feasible_draws`.
+        Sessions keyed by implant ``f"synth_{scenario}_{protocol}"``, each with its scenario's ``n_draws`` kept
+        draws. Dropped draws are logged and available from :func:`feasible_draws`.
 
     Raises:
-        ValueError: On an invalid block or when every draw is infeasible.
+        ValueError: On an invalid block or when a scenario cannot keep ``n_draws`` draws.
     """
-    _, noise, xy, kept, _ = _realise_draws(synthetic_block, seed)
+    noise, xy, signals, _ = _realise_draws(synthetic_block, seed)
     n_stim = int(synthetic_block["session_length"])
     n_elec = xy.shape[0]
-    signals: dict[tuple[str, int], np.ndarray] = {}
-    for name, spec in synthetic_block["scenarios"].items():
-        for d, draw in kept.items():
-            signals[(name, d)] = SCENARIOS[spec["type"]](
-                draw, xy, spec, n_stim, rng_for("scenario", name, d, base_seed=seed))          # [J, E]
     j = np.arange(n_stim)
     sessions: dict[str, SyntheticDriftSession] = {}
     for name in synthetic_block["scenarios"]:
         for protocol in synthetic_block["protocols"]:
             frames: list[pd.DataFrame] = []
             truth: dict[str, np.ndarray] = {}
-            for d in kept:
-                signal = signals[(name, d)]                                                     # [J, E]
+            for d, signal in signals[name].items():                                            # [J, E]
                 order = delivery_order(protocol, n_elec, n_stim, rng_for("order", protocol, d, base_seed=seed))  # [J]
                 muscle = f"draw{d:02d}"
                 truth[muscle] = noise.mean(signal)                                              # [J, E]

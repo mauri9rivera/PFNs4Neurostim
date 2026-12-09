@@ -84,7 +84,7 @@ verified 2026-10-04, see `docs/mila_runbook.md` §3a). `ExternalSpec.env` in
 `models/pfn/external.py` is the single record of which model runs where.
 
 **Experiment tracking:** Local CSV + pickle run directories, `output/benchmark/<ds>/<tag>` and `output/stress/<knob>/<ds>/<tag>`
-(tag = `baseline` | `ei` | `ucb_sweep` | ...; the folder never repeats its parent's name, 2026-11-19) and `output/mechanism/<analysis>/<ds>/baseline` (one run per analysis, 2026-11-22), assembled from the cell
+(tag = `baseline` | `ei` | `ucb_sweep` | ...; the folder never repeats its parent's name, 2026-11-19) and `output/mechanism/<analysis>/<ds>/baseline` (one run per analysis, 2026-11-22) and `output/neural-drift/<dataset>/<tag>` (drift runs by dataset, 2026-12-08), assembled from the cell
 cache `output/cells/`. `output/README.md` is the map; `output/archive/` is the single archive. No W&B or MLflow.
 
 ---
