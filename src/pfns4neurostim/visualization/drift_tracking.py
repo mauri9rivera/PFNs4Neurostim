@@ -345,7 +345,9 @@ def plot_synthetic_drift(
     * (b) the rank matrix of ``score_models`` over the channels of ``channel_scores`` (mean rank within channel);
     * (c) the example forecast: three electrodes of one channel (:func:`example_electrodes`: best at the start, best
       at the end, next best), each model's forecast at ``T + 1`` of every refit with its central interval at the
-      delivered stimulations, the hits, the window ground truth and the exact truth, on the channel's 0-1 scale.
+      delivered stimulations, the hits and the exact truth, on the channel's 0-1 scale (the forecast-origin lines and
+      the hit-based window ground truth are off by default, :data:`style.SYNTHETIC_DRIFT_SHOW_ORIGINS` /
+      :data:`style.SYNTHETIC_DRIFT_SHOW_WINDOW_GT`; user, 2026-12-09).
 
     Args:
         maps: ``(title, truth)`` per map of panel (a), in order; ``truth`` is the exact response, shape [J, E]. The
@@ -420,7 +422,9 @@ def plot_synthetic_drift(
         head = example_title if i == len(electrodes) // 2 else ""
         draw_hit_track(ax, cf, list(example_models), int(e),
                        title=f"{head}\n{style.SYNTHETIC_DRIFT_EXAMPLE_TITLES[i].format(electrode=int(e))}",
-                       y_key="emg_response_unit_short" if i == 0 else None, t1_forecast=True)
+                       y_key="emg_response_unit_short" if i == 0 else None, t1_forecast=True,
+                       show_origins=style.SYNTHETIC_DRIFT_SHOW_ORIGINS,
+                       show_window_gt=style.SYNTHETIC_DRIFT_SHOW_WINDOW_GT)
 
     # one legend: panel (a), then panel (c)
     handles = [mpl.lines.Line2D([], [], ls="", marker="*", markerfacecolor="white", markeredgecolor=style.OUTLINE_COLOR,
@@ -428,15 +432,18 @@ def plot_synthetic_drift(
                mpl.lines.Line2D([], [], ls="", marker="o", markerfacecolor="none", markeredgecolor=style.NEUTRAL_GREY,
                                 ms=style.MARKER_SIZE * 2.2),
                mpl.lines.Line2D([], [], ls="", marker="o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE),
-               mpl.lines.Line2D([], [], color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH),
                mpl.lines.Line2D([], [], color=style.DRIFT_TRUTH_COLOR, ls=style.DRIFT_TRUTH_LINESTYLE,
-                                lw=style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR),
-               mpl.lines.Line2D([], [], color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--"),
-               mpl.patches.Patch(color=style.NEUTRAL_GREY, alpha=style.BAND_ALPHA / 2)]
+                                lw=style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR)]
     labels = [style.SYNTHETIC_DRIFT_STAR_LABEL, style.SYNTHETIC_DRIFT_RING_LABEL, style.DRIFT_TRACKING_MEASURED_LABEL,
-              style.DRIFT_TRACKING_ORIGIN_LABEL.format(w=example.window), style.SYNTHETIC_DRIFT_TRUTH_LABEL,
-              style.DRIFT_TRACKING_GT_LABEL.format(h=example.gt_half_width),
-              style.SYNTHETIC_DRIFT_BAND_LABEL.format(c=100.0 * example.coverage)]
+              style.SYNTHETIC_DRIFT_TRUTH_LABEL]
+    if style.SYNTHETIC_DRIFT_SHOW_ORIGINS:
+        handles.append(mpl.lines.Line2D([], [], color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH))
+        labels.append(style.DRIFT_TRACKING_ORIGIN_LABEL.format(w=example.window))
+    if style.SYNTHETIC_DRIFT_SHOW_WINDOW_GT:
+        handles.append(mpl.lines.Line2D([], [], color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--"))
+        labels.append(style.DRIFT_TRACKING_GT_LABEL.format(h=example.gt_half_width))
+    handles.append(mpl.patches.Patch(color=style.NEUTRAL_GREY, alpha=style.BAND_ALPHA / 2))
+    labels.append(style.SYNTHETIC_DRIFT_BAND_LABEL.format(c=100.0 * example.coverage))
     for m in example_models:
         handles.append(mpl.lines.Line2D([], [], **style.plot_kwargs(m, markersize=style.MARKER_SIZE)))
         labels.append(style.SYNTHETIC_DRIFT_FORECAST_LABEL.format(model=style.model_label(m)))

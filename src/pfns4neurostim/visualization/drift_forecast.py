@@ -293,6 +293,8 @@ def draw_hit_track(
     title: str | None,
     y_key: str | None,
     t1_forecast: bool = False,
+    show_origins: bool = True,
+    show_window_gt: bool = True,
 ) -> None:
     """One electrode through the session on the stimulation index: its hits, each model's forecasts, the ground truth.
 
@@ -315,6 +317,8 @@ def draw_hit_track(
         title: Panel title, or None.
         y_key: :func:`style.axis_label` key of the response axis, or None for no y label.
         t1_forecast: Draw each model's line from its ``T + 1`` forecast of every refit (needs ``cf.grid_mean``).
+        show_origins: Draw the thin vertical line at each refit's first forecast stimulation.
+        show_window_gt: Draw the dashed window ground truth (and include it in the y range).
 
     Raises:
         ValueError: If ``t1_forecast`` is set on a channel without ``grid_mean``.
@@ -327,12 +331,12 @@ def draw_hit_track(
     truth = None if cf.truth is None else cf.truth[:, electrode]            # [J]
     t1 = (np.asarray(cf.origins, dtype=float) + 1.0) * cf.window                   # [K] first target stimulation
     t1_means = {m: np.asarray(cf.grid_mean[m], dtype=float)[:, electrode] for m in models} if t1_forecast else {}   # [K]
-    shown = np.concatenate([gt, tg["mean"].to_numpy(float), hits["y"].to_numpy(float),
+    shown = np.concatenate([gt if show_window_gt else np.array([]), tg["mean"].to_numpy(float), hits["y"].to_numpy(float),
                             np.array([]) if truth is None else truth, *t1_means.values()])
     shown = shown[np.isfinite(shown)]
     lo, hi = (float(shown.min()), float(shown.max())) if shown.size else (0.0, 1.0)
     pad = style.DRIFT_ILLUSTRATION_YPAD * (hi - lo if hi > lo else max(abs(hi), 1.0))
-    for k in cf.origins:
+    for k in (cf.origins if show_origins else ()):
         ax.axvline((k + 1) * cf.window, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH,
                    alpha=style.FAINT_ALPHA, zorder=0)
     for m in models:
@@ -343,7 +347,8 @@ def draw_hit_track(
         else:
             ax.plot(d["j"], d["mean"], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.5, label="_nolegend_"))
     edges = np.append(cf.windows, cf.windows[-1] + 1) * cf.window            # [S + 1] window starts, then the end
-    ax.stairs(gt, edges, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
+    if show_window_gt:
+        ax.stairs(gt, edges, color=style.CALIBRATION_TARGET_COLOR, lw=style.LINE_WIDTH, ls="--", zorder=3)
     if truth is not None:
         ax.plot(np.arange(truth.size), truth, color=style.DRIFT_TRUTH_COLOR, ls=style.DRIFT_TRUTH_LINESTYLE,
                 lw=style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR, zorder=4)

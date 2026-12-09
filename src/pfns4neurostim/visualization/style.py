@@ -1838,6 +1838,10 @@ SYNTHETIC_DRIFT_RING_LABEL: str = "Best electrode at stimulation 0"
 SYNTHETIC_DRIFT_TRUTH_LABEL: str = "True expected response"
 SYNTHETIC_DRIFT_BAND_LABEL: str = "Central {c:.0f} % interval (delivered stimulations)"
 SYNTHETIC_DRIFT_FORECAST_LABEL: str = "{model}: forecast at T + 1"
+#: Panel (c) of *Synthetic drift* draws neither the forecast-origin lines nor the hit-based window ground truth (user,
+#: 2026-12-09): the exact truth is the reference there. *Spinal drift* keeps both.
+SYNTHETIC_DRIFT_SHOW_ORIGINS: bool = False
+SYNTHETIC_DRIFT_SHOW_WINDOW_GT: bool = False
 DRIFT_PROVISIONAL_MARK: str = "†"
 DRIFT_PROVISIONAL_NOTE: str = ("† provisional: the implant's first 96 stimulations await the experimenter's "
                                "confirmation that stimulation was delivered.")

@@ -159,6 +159,15 @@ def test_synthetic_drift_figure_renders(tmp_path: Path) -> None:
     assert any(tt.endswith(style.SYNTHETIC_DRIFT_EXAMPLE_TITLES[1].format(electrode=late)) for tt in titles)
     texts = [tx.get_text() for ax in fig.axes for tx in ax.texts]
     assert {"(a)", "(b)", "(c)"} <= set(texts)
+    # panel (c): no forecast-origin lines, no window ground truth (2026-12-09), the exact truth kept
+    example_axes = [ax for ax in fig.axes if ax.get_xlabel() == style.axis_label("stimulation")]
+    assert len(example_axes) == 3
+    for ax in example_axes:
+        assert not ax.patches or all(type(p).__name__ != "StepPatch" for p in ax.patches)
+        assert not any(ln.get_linestyle() == "-" and ln.get_color() == style.NEUTRAL_GREY for ln in ax.get_lines())
+    legend = [tx.get_text() for tx in fig.legends[0].get_texts()]
+    assert style.SYNTHETIC_DRIFT_TRUTH_LABEL in legend and not any("Ground truth" in lab for lab in legend)
+    assert not any("Forecast origin" in lab for lab in legend)
     assert Path(style.save_figure(fig, str(tmp_path), "synthetic")[0]).suffix == ".svg"
 
 
