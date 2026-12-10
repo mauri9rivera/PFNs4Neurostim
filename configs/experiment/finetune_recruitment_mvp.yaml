@@ -20,6 +20,13 @@
 #   `evaluate` scores every model of evaluate.models with the same code (adding gp_mll is a config change only) and writes
 #   tidy.csv + summary.csv under <run_dir>/evaluate/. There is no pass/fail margin: the table is the result.
 #
+# CRPS TERM (plan Step 9, user 2026-12-10). The objective is (1 - crps_alpha) * CE + crps_alpha * crps_scale * CRPS, both
+#   from TabPFN's own loss code. crps_scale (c) is measured once on the pretrained model with `loss-scale` (median ratio of
+#   the two terms' step-gradient norms) and written below before any crps_alpha > 0 run, so the learning rate carries over.
+#   Arms: crps_alpha 0 (the Step 7 lr_1.0e-5 run), 0.5 and 1, each at learning_rate 1.0e-5. Each arm keeps its best checkpoint
+#   on its own validation objective; the arms are compared on the test set only (ELPD, with 90 % coverage inside a band
+#   declared before the runs), never on their validation losses, which are different objectives.
+#
 # FIGURES (user, 2026-12-09): `figures` draws *Finetuning on the synthetic recruitment prior* from the finished runs' logs and
 #   evaluate/summary.csv (nothing is recomputed) into <output_root>/<generator_id>/<figures.output_dir>/. The statistic each
 #   test-metric panel is read with was declared here before the figure was drawn: the median for R^2 (heavy lower tail, and
@@ -43,7 +50,7 @@ tag: baseline                       # run dir: <output_root>/<generator_id>/<tag
 generator_config: configs/generator/recruitment_prior_mvp.yaml   # plain YAML by path: never composed, never touched by --set
 test_generator_config: configs/generator/recruitment_prior_mvp_test.yaml   # the held-out test set's generator (own id, own shard folder)
 shard_root: data/synthetic-recruitment                           # shards: <shard_root>/<generator_id>/{train,validation}
-output_root: output/recruitment_prior/finetune                   # run dir: <output_root>/<generator_id>/<tag>
+output_root: output/bed/finetuning/recruitment-prior              # run dir: <output_root>/<generator_id>/<tag> (output/bed/ layout, user 2026-12-09)
 base_model: tabpfn_v2_5             # registry row whose default checkpoint is finetuned; its model_version is recorded
 
 shards:
@@ -65,6 +72,10 @@ finetune:                           # one key per FinetuneConfig field (models/p
   n_validation_tasks: 1000          # the whole validation split (first principles)
   seed: 42
   device: cuda
+  crps_alpha: 0.0                   # objective (1 - a) CE + a c CRPS (plan Step 9, user 2026-12-10); 0 = the Step 7 objective; arms 0.5 and 1
+  crps_scale: 2.31668               # c (user, 2026-12-10): `loss-scale` on pretrained TabPFN-2.5, median over 16 steps (ratio 1.71-2.67), RTX 3060;
+                                    # output/bed/finetuning/recruitment-prior/759e57389c38/loss_scale/. null = not measured (refused when crps_alpha > 0)
+  loss_scale_steps: 16              # training steps (x tasks_per_step tasks) the loss-scale median is taken over (first principles: 256 tasks)
 
 evaluate:                           # `evaluate` subcommand (plan Step 7); see EvaluateConfig in experiments/finetune_recruitment.py
   checkpoint: null                  # null = <run_dir>/best.ckpt; given to every model whose params have `checkpoint: null`
@@ -80,6 +91,8 @@ evaluate:                           # `evaluate` subcommand (plan Step 7); see E
   device: cuda                      # GPU on Mila or Narval; --set evaluate.device=cpu for a local run
   max_tasks: null                   # null = all test tasks; a smoke run sets a multiple of 6
   log_every_tasks: 500              # progress line interval (first principles)
+  coverage_levels: [0.5, 0.9]       # central predictive intervals whose coverage is reported (plan Step 9, user 2026-12-10)
+  crps_levels: 200                  # quantile levels of the bar CRPS integral (first principles: midpoint rule, O(1/L^2) error)
 
 figures:                            # `figures` subcommand (user, 2026-12-09); see FiguresConfig in experiments/finetune_recruitment.py
   runs: {"lr_3.0e-7": "3.0e-7", "lr_1.0e-6": "1.0e-6", "lr_1.0e-5": "1.0e-5"}   # run folder -> legend text, drawing order (the Step 7 sweep, scripts/_recruitment_step7.sh); quoted: YAML reads 3.0e-7 as a number

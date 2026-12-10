@@ -177,6 +177,29 @@ def test_finetune_end_to_end_writes_run_directory(config_path: str) -> None:
     assert main(["finetune", "--config", config_path, "--overwrite"], regressor_factory=factory) == 0
 
 
+def test_loss_scale_measures_c_and_a_crps_run_trains_with_it(config_path: str) -> None:
+    """Plan Step 9: `loss-scale` writes c; a run declared with crps_alpha > 0 and that c trains and logs both terms."""
+    factory = _tiny_regressor_factory()
+    assert main(["generate", "--config", config_path]) == 0
+    assert main(["loss-scale", "--config", config_path, "--set", "finetune.loss_scale_steps=2"],
+                regressor_factory=factory) == 0
+    cfg = load_finetune_recruitment_config(config_path)
+    out = os.path.join(cfg.runs_root, ft.LOSS_SCALE_DIR)
+    table = pd.read_csv(os.path.join(out, ft.LOSS_SCALE_TABLE))
+    with open(os.path.join(out, ft.LOSS_SCALE_RECORD), encoding="utf-8") as fh:
+        record = yaml.safe_load(fh)
+    assert len(table) == 2 and (table["crps_grad_norm"] > 0).all()
+    assert record["crps_scale"] == pytest.approx(float(np.median(table["ce_grad_norm"] / table["crps_grad_norm"])))
+    with pytest.raises(FileExistsError):
+        main(["loss-scale", "--config", config_path, "--set", "finetune.loss_scale_steps=2"], regressor_factory=factory)
+    c = record["crps_scale"]
+    assert main(["finetune", "--config", config_path, "--set", "finetune.crps_alpha=0.5", f"finetune.crps_scale={c}",
+                 "tag=crps_0.5"], regressor_factory=factory) == 0
+    run_dir = os.path.join(cfg.runs_root, "crps_0.5")
+    train = pd.read_csv(os.path.join(run_dir, ft.TRAIN_LOG_NAME))
+    assert np.allclose(train["loss"], 0.5 * train["ce"] + 0.5 * c * train["crps"], rtol=1e-6)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # test split and evaluate (plan Step 7)
 # ---------------------------------------------------------------------------------------------------------------------
@@ -256,7 +279,7 @@ def test_evaluate_writes_tidy_and_summary_for_any_model_list(config_path: str) -
     on_disk = pd.read_csv(os.path.join(cfg.evaluate_dir, ft.SUMMARY_NAME))
     assert len(on_disk) == len(summary)
     # one row per model x (6 sizes + the pooled one) x metric; the flat models have no crossing anywhere
-    assert len(summary) == 2 * 7 * len(rt.METRICS)
+    assert len(summary) == 2 * 7 * (len(rt.METRICS) + 2) and {"cover_50", "cover_90", "crps_norm"} <= set(summary["metric"])
     pooled = summary[(summary["context_size"] == ft.ALL_SIZES) & (summary["model"] == "gp_mll")].set_index("metric")
     assert pooled.loc["threshold_err", "n_excluded"] == N_TEST and pooled.loc["half_max_err", "n_excluded"] == N_TEST
     assert pooled.loc["r2", "n_excluded"] == 0 and pooled.loc["r2", "n_tasks"] == N_TEST

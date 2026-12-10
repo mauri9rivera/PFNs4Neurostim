@@ -1,6 +1,6 @@
 #!/bin/bash
 # Step 7 (c): evaluate one finetuned run on the held-out synthetic TEST split, ONE JOB PER LEARNING RATE (array task i =
-# RECRUITMENT_LRS[i]; the same index as the finetune task it follows).
+# RECRUITMENT_TAGS[i]; the same index as the finetune task it follows).
 #
 # Resources, measured on Narval 2026-12-09 (job 11866721, array 0-2, one a100_2g.10gb slice each): 0.27 s per task and
 # model (fit + predict on context, query and grid), 10,002 x 2 pairs in 1 h 31-34 min; peak RSS 1.7-1.9 GB; CPU
@@ -13,6 +13,9 @@
 #
 # Usage (the USER runs sbatch; scripts/submit_recruitment_step7.sh adds --dependency=aftercorr on the finetune array):
 #   sbatch $(bash scripts/cluster.sh flags gpu) --array=0-2 --dependency=aftercorr:<finetune job id> scripts/run_recruitment_evaluate.sh
+# Step 9 (RECRUITMENT_SWEEP=crps): task 0 re-scores the finished lr_1.0e-5 run with the CRPS and coverage metrics and needs
+# OVERWRITE=1 (its Step 7 evaluate/ is replaced); tasks 1-2 follow finetune tasks 1-2. scripts/submit_recruitment_step9.sh
+# submits both. The CRPS and coverage add a bar-quantile pass per task: expect a few minutes more than Step 7's 1 h 35 min.
 #SBATCH --job-name=rcft-evaluate
 #SBATCH --output=logs/rcft_evaluate_%A_%a.out
 #SBATCH --error=logs/rcft_evaluate_%A_%a.err
@@ -33,11 +36,12 @@ source "${REPO_DIR}/scripts/_recruitment_step7.sh"
 
 # Extra flags for evaluate, one word per element (e.g. --set evaluate.checkpoint=<path> to score final.ckpt).
 EVALUATE_FLAGS=()
+if [ "${OVERWRITE:-0}" = "1" ]; then EVALUATE_FLAGS+=(--overwrite); fi
 
-LR="$(recruitment_lr)"
-echo "[rcft_evaluate] node=$(hostname) job=${SLURM_JOB_ID:-none} array_task=${SLURM_ARRAY_TASK_ID} learning_rate=${LR} config=${RECRUITMENT_CONFIG}"
+TAG="$(recruitment_tag)"
+echo "[rcft_evaluate] node=$(hostname) job=${SLURM_JOB_ID:-none} array_task=${SLURM_ARRAY_TASK_ID} sweep=${RECRUITMENT_SWEEP} tag=${TAG} config=${RECRUITMENT_CONFIG}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 recruitment_prepare
 job_activate
-srun python -m pfns4neurostim finetune_recruitment evaluate --config "${RECRUITMENT_CONFIG}" --set "tag=lr_${LR}" ${EVALUATE_FLAGS[@]+"${EVALUATE_FLAGS[@]}"}
-echo "[rcft_evaluate] done: lr_${LR}"
+srun python -m pfns4neurostim finetune_recruitment evaluate --config "${RECRUITMENT_CONFIG}" --set "tag=${TAG}" ${EVALUATE_FLAGS[@]+"${EVALUATE_FLAGS[@]}"}
+echo "[rcft_evaluate] done: ${TAG}"

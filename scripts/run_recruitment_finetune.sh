@@ -1,5 +1,5 @@
 #!/bin/bash
-# Step 7 (b): finetune TabPFN-2.5 on the synthetic shards, ONE JOB PER LEARNING RATE (array task i = RECRUITMENT_LRS[i] in
+# Step 7 (b): finetune TabPFN-2.5 on the synthetic shards, ONE JOB PER LEARNING RATE (array task i = RECRUITMENT_TAGS[i] in
 # scripts/_recruitment_step7.sh: 3.0e-7, 1.0e-6, 1.0e-5). Run tag lr_<lr>; the run dir
 # <output_root>/<generator_id>/lr_<lr>/ holds train_log.csv, validation_log.csv, best.ckpt, final.ckpt and the resolved
 # config.yaml.
@@ -19,6 +19,9 @@
 #   sbatch $(bash scripts/cluster.sh flags gpu) --array=0-2 --dependency=afterok:<generate job id> scripts/run_recruitment_finetune.sh
 #   sbatch $(bash scripts/cluster.sh flags gpu) --array=1 scripts/run_recruitment_finetune.sh
 # The second line runs the middle learning rate only. A finished run is never overwritten; OVERWRITE=1 replaces it.
+# Step 9 (CRPS arms, 2026-12-10): RECRUITMENT_SWEEP=crps selects tags lr_1.0e-5 / crps_0.5 / crps_1.0 (see
+# scripts/_recruitment_step7.sh); only array tasks 1-2 are trained (task 0 is the finished Step 7 run). Same resources.
+#   RECRUITMENT_SWEEP=crps sbatch $(bash scripts/cluster.sh flags gpu) --array=1-2 scripts/run_recruitment_finetune.sh
 #SBATCH --job-name=rcft-finetune
 #SBATCH --output=logs/rcft_finetune_%A_%a.out
 #SBATCH --error=logs/rcft_finetune_%A_%a.err
@@ -37,12 +40,13 @@ source "${REPO_DIR}/scripts/_job_common.sh"
 # shellcheck disable=SC1091
 source "${REPO_DIR}/scripts/_recruitment_step7.sh"
 
-LR="$(recruitment_lr)"
-echo "[rcft_finetune] node=$(hostname) job=${SLURM_JOB_ID:-none} array_task=${SLURM_ARRAY_TASK_ID} learning_rate=${LR} config=${RECRUITMENT_CONFIG}"
+TAG="$(recruitment_tag)"
+read -r -a SETS <<< "$(recruitment_sets)"
+echo "[rcft_finetune] node=$(hostname) job=${SLURM_JOB_ID:-none} array_task=${SLURM_ARRAY_TASK_ID} sweep=${RECRUITMENT_SWEEP} tag=${TAG} sets=${SETS[*]} config=${RECRUITMENT_CONFIG}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 recruitment_prepare
 job_activate
 FLAGS=()
 if [ "${OVERWRITE:-0}" = "1" ]; then FLAGS+=(--overwrite); fi
-srun python -m pfns4neurostim finetune_recruitment finetune --config "${RECRUITMENT_CONFIG}" --set "finetune.learning_rate=${LR}" "tag=lr_${LR}" ${FLAGS[@]+"${FLAGS[@]}"}
-echo "[rcft_finetune] done: lr_${LR}"
+srun python -m pfns4neurostim finetune_recruitment finetune --config "${RECRUITMENT_CONFIG}" --set "${SETS[@]}" "tag=${TAG}" ${FLAGS[@]+"${FLAGS[@]}"}
+echo "[rcft_finetune] done: ${TAG}"

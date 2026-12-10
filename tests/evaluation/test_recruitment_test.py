@@ -52,7 +52,7 @@ class _Fake:
 
 def _score(task: CurveTask, model: _Fake, **kw: Any) -> dict[str, float]:
     args: dict[str, Any] = dict(online_y="none", floor_nats=-20.0, threshold_fraction=0.1, half_max_fraction=0.5,
-                                flat_signal_tolerance=1e-6)
+                                flat_signal_tolerance=1e-6, coverage_levels=(0.5, 0.9), crps_levels=200)
     args.update(kw)
     return rt.score_task(task, model, **args)
 
@@ -136,7 +136,7 @@ def test_perfect_predictions_score_perfectly_and_headline_metrics_match_hand_val
     assert got["n_floored"] == 0.0 and got["elpd"] == pytest.approx(float(np.mean(lpd)) + math.log(scale))
     assert got["sd_context"] == pytest.approx(0.5) and got["sd_query"] == pytest.approx(0.5)
     assert got["sd_ratio"] == pytest.approx(1.0)
-    assert set(got) == set(rt.METRICS)
+    assert set(got) == set(rt.METRICS) | {"cover_50", "cover_90"}
 
 
 def test_elpd_floor_is_constant_on_the_range_normalised_scale() -> None:
@@ -208,3 +208,73 @@ def test_zero_context_sd_and_constant_truth_fail_fast() -> None:
     flat = CurveTask(**{**flat.__dict__, "mean_grid": np.full(100, 1.0)})
     with pytest.raises(ValueError, match="constant"):
         _score(flat, _Fake(_truth, lambda x: np.ones_like(x)))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# calibration (plan Step 9)
+def test_gaussian_crps_and_coverage_match_closed_forms() -> None:
+    task = _task()
+    scale = float(np.ptp(task.mean_grid))
+    sd = 0.1
+    got = _score(task, _Fake(_truth, lambda x: np.full_like(x, sd)))
+    z = (task.y_query - _truth(task.x_query)) / sd
+    crps = sd * (z * (2.0 * stats.norm.cdf(z) - 1.0) + 2.0 * stats.norm.pdf(z) - 1.0 / math.sqrt(math.pi))
+    assert got["crps_norm"] == pytest.approx(float(np.mean(crps)) / scale, rel=1e-9)
+    for level, column in ((0.5, "cover_50"), (0.9, "cover_90")):
+        half = stats.norm.ppf((1.0 + level) / 2.0)
+        assert got[column] == pytest.approx(float(np.mean(np.abs(z) <= half)))
+
+
+def test_coverage_of_a_wide_predictive_is_one_and_of_a_narrow_one_drops() -> None:
+    task = _task()
+    wide = _score(task, _Fake(_truth, lambda x: np.full_like(x, 10.0)))
+    narrow = _score(task, _Fake(_truth, lambda x: np.full_like(x, 1e-3)))
+    assert wide["cover_50"] == wide["cover_90"] == 1.0
+    assert narrow["cover_90"] < 1.0 and narrow["crps_norm"] < wide["crps_norm"]
+
+
+def test_bar_calibration_is_scored_in_the_fitted_space_and_mapped_back() -> None:
+    """A bar surrogate with a uniform predictive on [0, 1] (fitted space) under a minmax scaler of scale 2."""
+    torch = pytest.importorskip("torch")
+
+    class _Criterion:
+        def __init__(self, borders: Any) -> None:
+            self.borders = borders
+
+    n = 100
+    borders = torch.cat([torch.tensor([-1e-3]), torch.linspace(0.0, 1.0, n + 1), torch.tensor([1.0 + 1e-3])])
+    logits = torch.full((3, n + 2), -1e9, dtype=torch.float64)
+    logits[:, 1:-1] = 0.0                                     # uniform over the n interior bars
+    criterion = _Criterion(borders.double())
+
+    class _Bars:
+        def predict_bars(self, X: np.ndarray) -> tuple[Any, Any]:
+            return criterion, logits[: X.shape[0]]
+
+    def moments(crit: Any, lg: Any) -> tuple[np.ndarray, np.ndarray]:
+        m = lg.shape[0]
+        return np.full(m, 0.5), np.full(m, math.sqrt(1.0 / 12.0))
+
+    import pfns4neurostim.models.pfn.tabpfn as tp
+    original = tp._bar_distribution_moments
+    tp._bar_distribution_moments = moments
+    try:
+        scaler = SimpleNamespace(active=True, scale=2.0, transform=lambda y: (np.asarray(y) - 1.0) / 2.0)
+        y_raw = np.array([1.0, 2.0, 1.2])                     # fitted 0, 0.5, 0.1
+        crps, cover = rt.calibration_scores(_Bars(), scaler, np.zeros((3, 1)), y_raw, np.zeros(3), np.ones(3),
+                                            coverage_levels=(0.5, 0.9), crps_levels=2000)
+    finally:
+        tp._bar_distribution_moments = original
+    u = np.array([0.0, 0.5, 0.1])
+    expected = 2.0 * (u ** 2 - u + 1.0 / 3.0)                 # CRPS of U(0, 1) at u, times the scale 2
+    assert np.allclose(crps, expected, atol=1e-4)
+    assert cover == {"cover_50": pytest.approx(1.0 / 3.0), "cover_90": pytest.approx(2.0 / 3.0)}
+
+
+def test_coverage_column_names_whole_percentages_only() -> None:
+    assert rt.coverage_column(0.9) == "cover_90" and rt.coverage_column(0.5) == "cover_50"
+    with pytest.raises(ValueError):
+        rt.coverage_column(0.925)
+    with pytest.raises(ValueError):
+        rt.coverage_column(1.0)
+    assert rt.metric_columns(["cover_90", "r2", "cover_50", "task_index"]) == ["r2", "cover_50", "cover_90"]

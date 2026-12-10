@@ -1,12 +1,17 @@
 """Finetune TabPFN-2.5 on the synthetic recruitment-curve prior and score it on a held-out test set (plan Steps 6-7).
 
-Four subcommands, each with ``--config`` and dotted ``--set`` overrides (one-line commands)::
+Five subcommands, each with ``--config`` and dotted ``--set`` overrides (one-line commands)::
 
     python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml
     python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetune_recruitment_mvp.yaml --set finetune.learning_rate=3.0e-7
     python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetune_recruitment_mvp.yaml --set evaluate.checkpoint=<path>
     python -m pfns4neurostim finetune_recruitment figures --config configs/experiment/finetune_recruitment_mvp.yaml
+    python -m pfns4neurostim finetune_recruitment loss-scale --config configs/experiment/finetune_recruitment_mvp.yaml
 
+``loss-scale`` (plan Step 9) measures ``finetune.crps_scale`` (c), the median ratio of the CE and CRPS step-gradient
+norms of the pretrained model over the first ``finetune.loss_scale_steps`` training steps, and writes ``loss_scale.csv``
+(one row per step) and ``loss_scale.yaml`` (c and the settings) to ``<output_root>/<generator_id>/loss_scale/``. The
+value is then declared in the config by hand, before any CRPS run is trained.
 ``generate`` writes the train and validation shards of the generator named by ``generator_config:`` to
 ``<shard_root>/<generator_id>/`` and the test shards of the generator named by ``test_generator_config:`` to its own
 ``<shard_root>/<test_generator_id>/`` (both plain YAMLs read by path, never composed and never reachable by ``--set``).
@@ -52,14 +57,14 @@ from pfns4neurostim.evaluation.robustness import bootstrap_ci
 from pfns4neurostim.models.pfn.finetune.checkpoint import checkpoint_hash
 from pfns4neurostim.models.pfn.finetune.loop import (
     BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME, TRAIN_LOG_NAME, VALIDATION_LOG_NAME, FinetuneConfig, FinetuneResult,
-    Y_TRANSFORMS_OFF, finetune, validate_config,
+    LossScale, Y_TRANSFORMS_OFF, finetune, measure_loss_scale, validate_config,
 )
 from pfns4neurostim.models.registry import build_surrogate, model_version
 from pfns4neurostim.seeding import rng_for, set_seed
 from pfns4neurostim.visualization import recruitment_prior as viz
 
 __all__ = ["FinetuneRecruitmentConfig", "EvaluateConfig", "FiguresConfig", "load_finetune_recruitment_config",
-           "run_generate", "run_finetune", "run_evaluate", "run_figures", "summarise", "main", "build_base_regressor", "RegressorFactory",
+           "run_generate", "run_finetune", "run_loss_scale", "run_evaluate", "run_figures", "summarise", "main", "build_base_regressor", "RegressorFactory",
            "SurrogateFactory"]
 
 EXPERIMENT = "finetune_recruitment"
@@ -68,6 +73,8 @@ BASE_MODELS: tuple[str, ...] = ("tabpfn_v2_5",)
 RESOLVED_CONFIG_NAME = "config.yaml"
 #: Files and folder of the evaluation output (``<run_dir>/evaluate/``).
 EVALUATE_DIR, TIDY_NAME, SUMMARY_NAME = "evaluate", "tidy.csv", "summary.csv"
+#: Folder and files of the loss-scale measurement (``<output_root>/<generator_id>/loss_scale/``).
+LOSS_SCALE_DIR, LOSS_SCALE_TABLE, LOSS_SCALE_RECORD = "loss_scale", "loss_scale.csv", "loss_scale.yaml"
 #: ``context_size`` value of the summary rows that pool every size.
 ALL_SIZES = "all"
 #: Top-level keys the run adds to its resolved ``config.yaml``; the loader skips them, so that file reloads as a config.
@@ -99,6 +106,8 @@ class EvaluateConfig:
         max_tasks: Score only the first ``max_tasks`` test tasks (``None`` = all; the strata stay equal only when it is a
             multiple of the number of context sizes).
         log_every_tasks: Print a progress line every this many tasks.
+        coverage_levels: Probabilities of the central predictive intervals whose coverage is reported (plan Step 9).
+        crps_levels: Quantile levels of the bar-distribution CRPS integral (plan Step 9).
     """
 
     checkpoint: Optional[str]
@@ -114,6 +123,8 @@ class EvaluateConfig:
     device: str
     max_tasks: Optional[int]
     log_every_tasks: int
+    coverage_levels: tuple[float, ...]
+    crps_levels: int
 
 
 @dataclass(frozen=True)
@@ -203,10 +214,15 @@ class FinetuneRecruitmentConfig:
         return os.path.join(self.run_dir, EVALUATE_DIR)
 
     def finetune_config(self) -> FinetuneConfig:
-        """The loop's settings, typed from the ``finetune:`` block (``--set`` values such as ``3e-7`` are YAML strings)."""
+        """The loop's settings, typed from the ``finetune:`` block (``--set`` values such as ``3e-7`` are YAML strings).
+
+        ``crps_scale: null`` means not yet measured: the loop's neutral value 1.0 is used, which only a CE-only run
+        (``crps_alpha: 0``) may do (the loader refuses ``crps_alpha > 0`` with a null scale).
+        """
         block = self.raw["finetune"]
         types = {f.name: str(f.type) for f in dataclasses.fields(FinetuneConfig)}
-        return FinetuneConfig(**{name: _typed(f"finetune.{name}", value, types[name]) for name, value in block.items()})
+        return FinetuneConfig(**{name: _typed(f"finetune.{name}", value, types[name]) for name, value in block.items()
+                                 if not (name == "crps_scale" and value is None)})
 
     def evaluate_config(self) -> EvaluateConfig:
         """The ``evaluate:`` block, typed (``--set`` values such as ``-20`` or ``3e-7`` need an explicit cast)."""
@@ -223,7 +239,9 @@ class FinetuneRecruitmentConfig:
             ci_level=_typed("evaluate.ci_level", block["ci_level"], "float"),
             seed=_typed("evaluate.seed", block["seed"], "int"), device=str(block["device"]),
             max_tasks=None if max_tasks is None else _typed("evaluate.max_tasks", max_tasks, "int"),
-            log_every_tasks=_typed("evaluate.log_every_tasks", block["log_every_tasks"], "int"))
+            log_every_tasks=_typed("evaluate.log_every_tasks", block["log_every_tasks"], "int"),
+            coverage_levels=tuple(_typed("evaluate.coverage_levels", v, "float") for v in block["coverage_levels"]),
+            crps_levels=_typed("evaluate.crps_levels", block["crps_levels"], "int"))
 
     @property
     def runs_root(self) -> str:
@@ -342,6 +360,12 @@ def _check_evaluate(cfg: FinetuneRecruitmentConfig, path: str) -> None:
         raise ValueError(f"{path}: evaluate.flat_signal_tolerance must lie in [0, 1), got {ev.flat_signal_tolerance}.")
     if ev.n_boot < 1 or ev.log_every_tasks < 1:
         raise ValueError(f"{path}: evaluate.n_boot and evaluate.log_every_tasks must be >= 1.")
+    if not ev.coverage_levels or len(set(ev.coverage_levels)) != len(ev.coverage_levels):
+        raise ValueError(f"{path}: evaluate.coverage_levels must be a non-empty list without repeats.")
+    for level in ev.coverage_levels:
+        rt.coverage_column(level)   # raises on a level outside (0, 1) or not a whole percentage
+    if ev.crps_levels < 2:
+        raise ValueError(f"{path}: evaluate.crps_levels must be >= 2, got {ev.crps_levels}.")
     if ev.max_tasks is not None and not 1 <= ev.max_tasks <= cfg.test_counts()["test"]:
         raise ValueError(f"{path}: evaluate.max_tasks must be in [1, shards.n_test], got {ev.max_tasks}.")
 
@@ -415,6 +439,9 @@ def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str
     _check_figures(cfg, path)
     settings = cfg.finetune_config()
     validate_config(settings)  # the loop's own checks, before any model is built or file written
+    if settings.crps_alpha > 0.0 and raw["finetune"]["crps_scale"] is None:
+        raise ValueError(f"{path}: finetune.crps_alpha is {settings.crps_alpha} but finetune.crps_scale is null; measure "
+                         "it with the loss-scale subcommand and declare it before training.")
     if settings.learning_rate <= 0:
         raise ValueError(f"{path}: finetune.learning_rate must be > 0 for a run, got {settings.learning_rate}.")
     if settings.n_validation_tasks > cfg.split_counts()["validation"]:
@@ -564,6 +591,48 @@ def run_finetune(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
     return result
 
 
+def run_loss_scale(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
+                   regressor_factory: RegressorFactory = build_base_regressor) -> LossScale:
+    """Measure ``crps_scale`` on the pretrained model and write ``<output_root>/<generator_id>/loss_scale/``.
+
+    Args:
+        cfg: Resolved config.
+        overwrite: Replace an existing measurement instead of refusing.
+        regressor_factory: Builds the pretrained regressor (the seam a test uses).
+
+    Returns:
+        The measurement (see :func:`~pfns4neurostim.models.pfn.finetune.loop.measure_loss_scale`).
+
+    Raises:
+        FileExistsError: A measurement exists and ``overwrite`` is False.
+        FileNotFoundError, ValueError: The shards are missing, stale or of another size.
+    """
+    settings = cfg.finetune_config()
+    validate_config(settings)
+    _check_shards(cfg.shard_dir, cfg.generator, str(cfg.raw["generator_config"]), cfg.split_counts())
+    out_dir = os.path.join(cfg.runs_root, LOSS_SCALE_DIR)
+    record = os.path.join(out_dir, LOSS_SCALE_RECORD)
+    if os.path.exists(record) and not overwrite:
+        raise FileExistsError(f"{record} exists; pass --overwrite to measure again.")
+    result = measure_loss_scale(regressor_factory(settings), cfg.shard_dir, settings)
+    os.makedirs(out_dir, exist_ok=True)
+    pd.DataFrame({"step": np.arange(1, len(result.ce) + 1), "ce_grad_norm": result.ce_grad_norm,
+                  "crps_grad_norm": result.crps_grad_norm,
+                  "ratio": np.asarray(result.ce_grad_norm) / np.asarray(result.crps_grad_norm),
+                  "ce": result.ce, "crps": result.crps,
+                  "task_indices": [" ".join(map(str, ix)) for ix in result.task_indices]}
+                 ).to_csv(os.path.join(out_dir, LOSS_SCALE_TABLE), index=False)
+    with open(record, "w", encoding="utf-8") as handle:
+        yaml.safe_dump({"crps_scale": result.scale, "statistic": "median of ce_grad_norm / crps_grad_norm",
+                        "generator_id": cfg.generator_id, "base_model": cfg.raw["base_model"],
+                        "base_model_version": model_version(str(cfg.raw["base_model"])),
+                        "finetune": dataclasses.asdict(settings)}, handle, sort_keys=False)
+    print(f"[finetune_recruitment] loss-scale: crps_scale = {result.scale:.6g} (median over {len(result.ce)} steps; "
+          f"ratio range {min(np.asarray(result.ce_grad_norm) / np.asarray(result.crps_grad_norm)):.4g} to "
+          f"{max(np.asarray(result.ce_grad_norm) / np.asarray(result.crps_grad_norm)):.4g})", flush=True)
+    return result
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # evaluate
 # ----------------------------------------------------------------------------------------------------------------------
@@ -613,7 +682,7 @@ def summarise(tidy: pd.DataFrame, *, n_boot: int, ci_level: float, seed: int) ->
             part = frame if size == ALL_SIZES else frame[frame["context_size"] == size]
             if part.empty:
                 continue
-            for metric in rt.METRICS:
+            for metric in rt.metric_columns(tidy.columns):
                 values = part[metric].to_numpy(dtype=np.float64)
                 finite = np.isfinite(values)
                 if not finite.all() and metric not in rt.EXCLUDABLE_METRICS:
@@ -687,7 +756,8 @@ def run_evaluate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
         for done, task in enumerate(tasks, start=1):
             scores = rt.score_task(task, surrogate, online_y=ev.online_y_scaler, floor_nats=ev.floor_nats,
                                    threshold_fraction=threshold_fraction, half_max_fraction=ev.half_max_fraction,
-                                   flat_signal_tolerance=ev.flat_signal_tolerance)
+                                   flat_signal_tolerance=ev.flat_signal_tolerance,
+                                   coverage_levels=ev.coverage_levels, crps_levels=ev.crps_levels)
             rows.append({"task_index": task.index, "model": name, "model_version": versions[name],
                          "context_size": int(task.knobs["n_context"]), "n_query": int(task.x_query.size),
                          "true_signal_share": rt.true_signal_share(task),
@@ -774,18 +844,20 @@ def _parser() -> argparse.ArgumentParser:
     for name, text in (("generate", "write the train, validation and test shards of the generator configs"),
                        ("finetune", "finetune TabPFN-2.5 on the train shards"),
                        ("evaluate", "score the models on the held-out test shards"),
-                       ("figures", "draw the finetuning figures from the finished runs")):
+                       ("figures", "draw the finetuning figures from the finished runs"),
+                       ("loss-scale", "measure finetune.crps_scale on the pretrained model (plan Step 9)")):
         p = sub.add_parser(name, help=text, description=text)
         p.add_argument("--config", required=True, help="experiment YAML")
         p.add_argument("--set", nargs="*", default=[], help="dotted key=value overrides (never invent keys)")
         p.add_argument("--overwrite", action="store_true",
-                       help="replace existing shards (generate), checkpoints (finetune) or evaluation output (evaluate)")
+                       help="replace existing shards (generate), checkpoints (finetune), evaluation output (evaluate) "
+                            "or a loss-scale measurement (loss-scale)")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFactory = build_base_regressor,
          surrogate_factory: Optional[SurrogateFactory] = None) -> int:
-    """CLI entry point (``python -m pfns4neurostim finetune_recruitment <generate|finetune|evaluate|figures>``).
+    """CLI entry point (``python -m pfns4neurostim finetune_recruitment <generate|finetune|evaluate|figures|loss-scale>``).
 
     Args:
         argv: Arguments after the experiment name.
@@ -806,6 +878,9 @@ def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFa
     elif args.command == "evaluate":
         run_evaluate(cfg, overwrite=args.overwrite, surrogate_factory=surrogate_factory)
         print(cfg.evaluate_dir)
+    elif args.command == "loss-scale":
+        run_loss_scale(cfg, overwrite=args.overwrite, regressor_factory=regressor_factory)
+        print(os.path.join(cfg.runs_root, LOSS_SCALE_DIR))
     else:
         print("\n".join(run_figures(cfg)))
     return 0

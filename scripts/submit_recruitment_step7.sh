@@ -29,7 +29,7 @@ if [ "${SKIP_GENERATE:-0}" != "1" ]; then
 fi
 FT=$(sbatch --parsable ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} --array="${RANGE}" ${DEP[@]+"${DEP[@]}"} scripts/run_recruitment_finetune.sh)
 FT="${FT%%;*}"
-echo "submitted: finetune array ${RANGE} (job ${FT}); learning rates: ${RECRUITMENT_LRS[*]}"
+echo "submitted: finetune array ${RANGE} (job ${FT}); tags: ${RECRUITMENT_TAGS[*]}"
 EV=$(sbatch --parsable ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} --array="${RANGE}" --dependency="aftercorr:${FT}" scripts/run_recruitment_evaluate.sh)
 echo "submitted: evaluate array ${RANGE} (job ${EV%%;*}, after finetune ${FT})"
 echo "Done. Check with: squeue --me"

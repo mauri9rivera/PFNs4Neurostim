@@ -35,6 +35,15 @@ needs no special case; a bar-distribution model is also asked for its own densit
   reaches it, or is already at or above it at the lowest intensity) gives NaN: the task is excluded from that metric
   and the exclusion is reported, never dropped silently.
 
+**Calibration** (plan Step 9, user 2026-12-10), on the query observations:
+
+* ``crps_norm``: the continuous ranked probability score divided by the task's target range (lower is better). For a
+  bar predictive (TabPFN) the quantile-score integral of :func:`~pfns4neurostim.evaluation.forecast_scores.crps` on the
+  model's own bars, computed in the y space the model was fitted in and mapped back by the affine scaler's scale; for
+  any other model the closed-form Gaussian CRPS of its raw-scale marginal.
+* ``cover_<p>``: the share of query observations inside the central ``p`` % predictive interval, one column per level
+  of ``coverage_levels`` (a calibrated model gives ``p / 100``).
+
 **Uncertainty:** ``sd_context`` and ``sd_query`` are the mean predictive SD at the context and at the query intensities
 (raw units) and ``sd_ratio = sd_query / sd_context``: above 1 the model is less sure away from its data.
 """
@@ -50,21 +59,43 @@ from pfns4neurostim.data.preprocessing import make_recon_y_scaler
 from pfns4neurostim.data.recruitment_prior.families import rectified_logistic
 from pfns4neurostim.data.recruitment_prior.generator import CurveTask
 from pfns4neurostim.evaluation import reconstruction as rc
+from pfns4neurostim.evaluation.forecast_scores import crps as forecast_crps
 from pfns4neurostim.evaluation.predictive_density import floor_log_density_span, raw_log_density
 
-__all__ = ["METRICS", "EXCLUDABLE_METRICS", "target_range", "true_mean_at", "true_signal_share", "true_level",
+__all__ = ["METRICS", "EXCLUDABLE_METRICS", "coverage_column", "metric_columns", "calibration_scores", "target_range", "true_mean_at", "true_signal_share", "true_level",
            "level_crossing",
            "crossing_error",
            "score_task"]
 
 #: Value columns of a task row (everything but identifiers), in output order.
 METRICS: tuple[str, ...] = ("r2", "rmse_norm", "elpd", "n_floored", "rmse_true_norm", "r2_true", "threshold_err",
-                            "half_max_err", "sd_context", "sd_query", "sd_ratio", "fit_time_s")
+                            "half_max_err", "crps_norm", "sd_context", "sd_query", "sd_ratio", "fit_time_s")
+#: Prefix of the coverage columns (``cover_50`` for the central 50 % interval); their levels come from the config.
+COVERAGE_PREFIX = "cover_"
+
 #: Metrics that are NaN (the task excluded from them, and counted): the crossing errors when a curve has no crossing,
 #: ``r2_true`` when the true mean is flat over the query intensities (see ``flat_signal_tolerance`` of :func:`score_task`).
 EXCLUDABLE_METRICS: tuple[str, ...] = ("r2_true", "threshold_err", "half_max_err")
 #: ``min_sites`` argument of the BED readouts; ``r2`` and ``rmse_norm`` ignore it (only ``sigma_spearman`` uses it).
 _READOUT_MIN_SITES = 2
+
+
+def coverage_column(level: float) -> str:
+    """Name of the coverage column of a central interval of probability ``level`` (``0.9`` -> ``cover_90``).
+
+    Raises:
+        ValueError: On a level outside (0, 1) or one that is not a whole percentage.
+    """
+    percent = 100.0 * level
+    if not 0.0 < level < 1.0 or abs(percent - round(percent)) > 1e-9:
+        raise ValueError(f"coverage level must be a whole percentage in (0, 1), got {level}.")
+    return f"{COVERAGE_PREFIX}{int(round(percent))}"
+
+
+def metric_columns(columns: Any) -> list[str]:
+    """The metric columns of a tidy table: :data:`METRICS` in order, then its coverage columns, sorted by level."""
+    cover = sorted((c for c in columns if str(c).startswith(COVERAGE_PREFIX)), key=lambda c: int(str(c)[len(COVERAGE_PREFIX):]))
+    return [m for m in METRICS if m in set(columns)] + cover
 
 
 def target_range(task: CurveTask) -> float:
@@ -198,6 +229,52 @@ def true_signal_share(task: CurveTask) -> float:
     return float(np.var(true_mean_at(task, task.x_query))) / var_obs
 
 
+def calibration_scores(surrogate: Any, scaler: Any, X: np.ndarray, y: np.ndarray, mean: np.ndarray, std: np.ndarray,
+                       *, coverage_levels: tuple[float, ...], crps_levels: int) -> tuple[np.ndarray, dict[str, float]]:
+    """Raw-unit CRPS per observation and the central-interval coverages of an already fitted surrogate.
+
+    A bar surrogate (``predict_bars``) is scored on its own bars in the y space it was fitted in: the affine scaler is
+    increasing, so interval membership is the same there and CRPS scales by ``scaler.scale``. Any other surrogate is
+    scored as the Gaussian of its raw-scale marginal ``(mean, std)``.
+
+    Args:
+        surrogate: A fitted surrogate.
+        scaler: The affine y scaler it was fitted under (inactive for raw y).
+        X: Query coordinates in the fit's unit space, shape [Q, D].
+        y: Raw observations, shape [Q].
+        mean: Raw predictive means at ``X``, shape [Q] (Gaussian case).
+        std: Raw predictive SDs at ``X``, shape [Q] (Gaussian case).
+        coverage_levels: Probabilities of the central intervals.
+        crps_levels: Quantile levels of the bar CRPS integral.
+
+    Returns:
+        ``(crps, coverage)``: CRPS in raw units, shape [Q], and ``{cover_<p>: share inside}``.
+
+    Raises:
+        RuntimeError: On a non-finite score or quantile.
+    """
+    from pfns4neurostim.models.drift import BarPredictive, GaussianPredictive  # noqa: PLC0415 - heavy imports on demand
+
+    inner = getattr(surrogate, "_model", surrogate)
+    if callable(getattr(inner, "predict_bars", None)):
+        criterion, logits = inner.predict_bars(np.asarray(X, dtype=np.float64))           # logits [Q, bars]
+        pred = BarPredictive(criterion, logits)
+        y_fit = scaler.transform(y) if scaler.active else np.asarray(y, dtype=np.float64)  # [Q]
+        unit = float(scaler.scale) if scaler.active else 1.0
+    else:
+        pred = GaussianPredictive(mean, std)
+        y_fit, unit = np.asarray(y, dtype=np.float64), 1.0
+    crps = forecast_crps(pred, y_fit, crps_levels) * unit                                # [Q] raw units
+    coverage: dict[str, float] = {}
+    for level in coverage_levels:
+        bounds = pred.ppf(np.array([(1.0 - level) / 2.0, (1.0 + level) / 2.0]))           # [Q, 2]
+        inside = (y_fit >= bounds[:, 0]) & (y_fit <= bounds[:, 1])                        # [Q]
+        coverage[coverage_column(level)] = float(np.mean(inside))
+    if not np.isfinite(crps).all():
+        raise RuntimeError(f"{int((~np.isfinite(crps)).sum())} non-finite CRPS value(s).")
+    return crps, coverage
+
+
 def score_task(
     task: CurveTask,
     surrogate: Any,
@@ -207,6 +284,8 @@ def score_task(
     threshold_fraction: float,
     half_max_fraction: float,
     flat_signal_tolerance: float,
+    coverage_levels: tuple[float, ...],
+    crps_levels: int,
 ) -> dict[str, float]:
     """Fit ``surrogate`` on the task's context and score it on the held-out query observations.
 
@@ -223,9 +302,11 @@ def score_task(
         half_max_fraction: Level fraction of the half-maximal intensity (0.5).
         flat_signal_tolerance: ``r2_true`` is NaN (excluded) when ``var(true mean at the queries)`` is at most this
             fraction of ``var(y_query)``: R^2 against an (almost) constant truth is undefined.
+        coverage_levels: Probabilities of the central predictive intervals whose coverage is reported.
+        crps_levels: Quantile levels of the bar CRPS integral (:func:`calibration_scores`).
 
     Returns:
-        One value per name of :data:`METRICS`.
+        One value per name of :data:`METRICS`, plus one ``cover_<p>`` per coverage level.
 
     Raises:
         ValueError: On a constant true curve, constant query observations, a zero context SD (the ratio is
@@ -254,6 +335,8 @@ def score_task(
         raise ValueError(f"{label}: the predictive SD at the context intensities is {sd_context}; the ratio is undefined.")
     lpd = raw_log_density(surrogate, scaler, task.x_query[:, None], y_query, label, n_context)   # [Q]
     floored = floor_log_density_span(lpd, scale, floor_nats, label)
+    crps, coverage = calibration_scores(surrogate, scaler, task.x_query[:, None], y_query, mean_query, std_query,
+                                        coverage_levels=coverage_levels, crps_levels=crps_levels)
     return {
         "r2": readout["r2"](y_query, mean_query, std_query, scale, _READOUT_MIN_SITES),
         "rmse_norm": readout["rmse_norm"](y_query, mean_query, std_query, scale, _READOUT_MIN_SITES),
@@ -264,6 +347,8 @@ def score_task(
                                                                      _READOUT_MIN_SITES),
         "threshold_err": crossing_error(x_grid, task.mean_grid, mean_grid, true_level(task, threshold_fraction)),
         "half_max_err": crossing_error(x_grid, task.mean_grid, mean_grid, true_level(task, half_max_fraction)),
+        "crps_norm": float(np.mean(crps)) / scale,
+        **coverage,
         "sd_context": sd_context,
         "sd_query": sd_query,
         "sd_ratio": sd_query / sd_context,

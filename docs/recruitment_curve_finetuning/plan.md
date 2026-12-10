@@ -24,7 +24,7 @@ The smallest end-to-end experiment that can say yes or no to the hypothesis:
 | Context sizes | Weighted to scarce: scarce 3–12 (50 %), task budget 13–30 (30 %), dense 31–120 (20 %) | Ablated in Stage 3 |
 | Placement | Nested equispaced grid with repeats (hbMEP simulation style) + uniform random, named and weighted | Clustered around the rise: Stage 3 |
 | Finetuning | **Full finetuning with L2 penalty toward the pretrained weights** | Low-rank adaptation: Stage 2 |
-| Evaluation | Replay on hbMEP rat (monopolar, bipolar) and NINDS (abductor pollicis brevis, abductor digiti minimi), random design; forgetting on the non-human-primate and spinal benchmarks | Active designs, hierarchical Bayesian comparator: Stage 2 |
+| Evaluation | Replay on hbMEP rat (monopolar, bipolar) and NINDS (abductor pollicis brevis, abductor digiti minimi), random design | Active designs, hierarchical Bayesian comparator: Stage 2 |
 
 **Go / no-go rule for the minimal first version** (user, 2026-12-07). All four must hold:
 1. On both hbMEP rat and NINDS, the finetuned row beats off-the-shelf TabPFN-2.5 on all-site R² **and** normalised root
@@ -36,6 +36,11 @@ The smallest end-to-end experiment that can say yes or no to the hypothesis:
 4. The prior-predictive coverage check (Step 4) was declared before any real-data result was read.
 
 No-go → stop and write up the negative result before touching Stage 2. Partial (one dataset only) → user decision.
+
+**Decided 2026-12-10 (user): go.** Conditions 1 and 4 hold (Step 8). Condition 3 was dropped: forgetting on the
+multi-dimensional Bayesian-optimisation benchmarks is a different scientific question from recruitment-curve
+reconstruction. On condition 2, the finetuned model wins or ties on ELPD on hbMEP at every snapshot; on NINDS it wins
+at 25 % and 50 % of the budget and loses about 0.13 nats per trial at 75–100 %. That loss was accepted.
 
 ---
 
@@ -115,7 +120,7 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   - Test: same seed gives the same shards, byte for byte.
 - [x] **Step 4: Prior-predictive check, declared then compared.** *Done 2026-12-07. Method declared in
   `configs/generator/prior_predictive_check_mvp.yaml` and committed (`45be815`) before any real response was read;
-  run `output/recruitment_prior/prior_predictive_check/759e57389c38/`. Reported, no range changed:*
+  run `output/bed/finetuning/prior-predictive-check/759e57389c38/` (was `output/recruitment_prior/prior_predictive_check/`, moved 2026-12-09). Reported, no range changed:*
   - *half-maximal intensity and rise width: every non-flat real task inside the central 98 % of its design-matched
     synthetic draws (hbMEP rat 180 / 180, NINDS 43 / 43);*
   - *SNR: 14 of 180 hbMEP rat tasks lie above the synthetic 99th percentile (residual SNR up to about 42 dB against a
@@ -182,7 +187,7 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   `configs/experiment/finetune_recruitment_mvp.yaml`, which names the generator file by path). *Done 2026-12-08.
   Every key is required, with no defaults in code; `learning_rate` is 1e-6 in the YAML as a placeholder for the Step 7
   sweep. Bad values (non-finite or non-positive learning rate, non-integral counts) are refused at load, before a
-  model is built. Run dir `output/recruitment_prior/finetune/<generator_id>/<tag>`; its `config.yaml` is written
+  model is built. Run dir `output/bed/finetuning/recruitment-prior/<generator_id>/<tag>` (was `output/recruitment_prior/finetune/`, moved 2026-12-09); its `config.yaml` is written
   with `status: started` before training and reloads as a config. `finetune` refuses shards of another generator id,
   and `--overwrite` removes the old run's checkpoints and logs first. 79 tests in
   `tests/experiments/test_finetune_recruitment{,_contract}.py`; CLI smoke with TabPFN-2.5 on GPU passed.*
@@ -191,7 +196,7 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     so `--set` accepts them and still refuses typos. A loader is added to `tests/test_experiment_configs.py`'s dispatch.
   - The resolved config is dumped to the run directory with the generator id and the base `model_version`.
   - One-line commands only.
-- [ ] **Step 7: Synthetic sanity run.**
+- [x] **Step 7: Synthetic sanity run.** *Done 2026-12-09; checkpoint `lr_1.0e-5/best.ckpt`.*
   - Off-the-shelf against finetuned on held-out synthetic tasks, per context-size regime: R², threshold error,
     half-maximal-intensity error.
   - Predictive standard deviation at queried against unqueried intensities. This is the user's reason for including
@@ -211,21 +216,56 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
     0.422 at 1.0e-5, against 0.658 untouched); the three evaluations failed in the summary on a test curve that is
     flat over its query points. `r2_true` now excludes such tasks (`evaluate.flat_signal_tolerance`), and the per-task
     table is written first. Details: the 2026-12-09 addendum of [decisions_2026-12-08.md](decisions_2026-12-08.md).
-- [ ] **Step 8: Real-data replay.**
+- [x] **Step 8: Real-data replay.** *Done 2026-12-09 (random and max-variance designs).* At 5–12 queries, median
+  paired gain over TabPFN-2.5: R² +0.047 to +0.073 and nRMSE 0.014 to 0.050 lower on all four datasets, bootstrap
+  intervals clear of zero. Runs: `output/bed/finetuning/bed-reconstruction/`.
   - Run `bed_reconstruction` with the new model name added to the four configs `bed_reconstruction_{hbmep_monopolar,
     hbmep_bipolar,ninds_apb,ninds_adm}.yaml`, random design.
   - The existing rows come from the cell cache, so only the new row runs.
   - Metrics: all-site R² and normalised root mean squared error at 5, 8, 10, 12, 20 and 30 queries; queries to τ
     (Experiment E2: queries until R² ≥ τ); expected log predictive density at 25 / 50 / 75 / 100 % of the budget.
-- [ ] **Step 9: Forgetting check.**
-  - Rerun `hyp_a_nhp.yaml` and `hyp_a_spinal.yaml` with the finetuned row (TabPFN family acquisition: marginal Thompson
-    sampling), plus off-the-shelf. These tasks have multi-dimensional inputs (electrode positions), which is the point:
-    a forgetting check runs the model outside its finetuning prior. The run therefore sets the registry's explicit
-    `forgetting_probe: true` flag (see Risk 3).
-  - Test equivalence on final regret with the pre-registered margin (`evaluation/stats.py`, two one-sided tests of equivalence).
-  - The finetuned model is **never** run as a reconstruction or deployment row on SPARC 9 (two-dimensional) or the
-    in-house data (three-dimensional).
-- [ ] **Step 10: Go / no-go** against the rule above. Write the outcome to a research log (`[take-notes]`).
+- ~~Former Step 9: Forgetting check~~ and ~~former Step 10: Go / no-go~~: **removed 2026-12-10 (user); the numbers are reused below.** The forgetting check
+  asks a different question (behaviour on multi-dimensional BO tasks), and the go was decided directly (see the rule
+  above).
+
+*Steps 9 and 10 added 2026-12-10 (user). They run in this order: Step 9 changes only the loss and is one config key;
+Step 10 needs a new generator family, built while Step 9 trains, and trains with Step 9's chosen loss. Both compare
+against the Step 7 checkpoint at the same compute (100,000 tasks), and both select on synthetic data only.*
+
+- [ ] **Step 9: Add a CRPS term to the finetuning loss.**
+  - Loss = (1 − α) · CE + α · c · CRPS, both from TabPFN's `_compute_regression_loss` (`crps_loss_weight`; CRPS is
+    computed on the bar CDF, weighted by bar width). Both terms are proper scoring rules, so the loss stays proper.
+  - No per-point weights, and none derived from the true curve parameters (user, 2026-12-10): they would make the
+    loss improper and complicate finetuning.
+  - c puts the two terms on one scale: the ratio of the CE to the CRPS gradient norm at the pretrained weights,
+    measured on a fixed set of training tasks and written into the config header before training. With it, α trades
+    the terms without changing the overall step size, so `learning_rate: 1.0e-5` carries over.
+  - Arms: α = 0 (the Step 7 checkpoint, no new run), 0.5 and 1. Each arm keeps its best checkpoint by its own
+    validation loss.
+  - Evaluation: add interval coverage (50 % and 90 %) and CRPS to `evaluation/recruitment_test.py`, then the Step 7
+    test set. Choose α on ELPD, with 90 % coverage within a band declared before the runs. Replay the chosen arm on
+    the Step 8 datasets.
+  - *Built 2026-12-10, not yet run on the cluster.* Loop: `objective`, `batch_loss_terms` and `measure_loss_scale` in
+    `models/pfn/finetune/loop.py`; both terms in the train and validation logs (`ce`, `crps`). Config keys
+    `finetune.crps_alpha`, `crps_scale`, `loss_scale_steps`; a CRPS run with `crps_scale: null` is refused. Evaluation:
+    `crps_norm` and `cover_50` / `cover_90` (`evaluate.coverage_levels`, `crps_levels`) in `evaluation/recruitment_test.py`.
+    CLI: `finetune_recruitment loss-scale`.
+  - *c measured 2026-12-10:* 2.317 (median over 16 steps of 16 tasks; ratio 1.71–2.67; local RTX 3060, the first 256
+    training tasks, which do not depend on `n_train`). Gradient norms are 12–31 for CE and 7–12 for CRPS, so clipping
+    at 1.0 acts on every step: the step length is set by the clip, and c sets the mix of the two directions.
+  - Jobs: `bash scripts/submit_recruitment_step9.sh` (`RECRUITMENT_SWEEP=crps`): two finetunes (about 6 h each) and three
+    evaluations, including a re-score of `lr_1.0e-5` with the new metrics (about 17 GPU-hours).
+- [ ] **Step 10: Monotone GP-warp generator (generator version 2).** Brought forward from Stage 3 Step 16
+  experiment 3.
+  - Implement the monotone Gaussian-process warp family in `families.py` ([generator_spec.md, Axis 1](generator_spec.md#axis-1-shape-family)),
+    with its tests: curves non-decreasing, half-maximal intensity kept exactly.
+  - A warp of the logistic, not free GP draws: the curves keep a monotone rise and a plateau, so the two shape
+    families do not pull the model toward incompatible shapes. With scarce context, a mixture prior widens and
+    flattens the predictive in proportion to the warp's weight; that dilution is the cost being measured.
+  - Arms: warp weight 0 (Step 9's winner), small (0.2–0.3) and large (about 0.5), same compute, same loss.
+  - Success: the 5–12-query gain of Step 8 survives; the late-budget ELPD loss on NINDS (about −0.13 nats per trial
+    at 75–100 %) closes; the predictive standard deviation shrinks more at queried than at unqueried intensities
+    than in Step 7's logistic-only baseline.
 
 ## Stage 2 — Second arm and stronger comparators (after a "go")
 
@@ -236,7 +276,7 @@ No-go → stop and write up the negative result before touching Stage 2. Partial
   - Legacy defects not to carry over: an empty checkpoint saved after fit; checkpoint resume failing; the `.mlp.` pattern
     also matching `encoder.5.mlp`; an adapter initialisation 5–7× that of the parameter-efficient finetuning library (Hugging Face PEFT).
   - Tests: only the adapter weights receive gradients; merging is exact.
-- [ ] **Step 12: Same evaluation as Steps 7–10**, now with three rows: off-the-shelf, full + L2 penalty, low-rank
+- [ ] **Step 12: Same evaluation as Steps 7–8**, now with three rows: off-the-shelf, full + L2 penalty, low-rank
   adaptation.
 - [ ] **Step 13: Active designs and the hierarchical Bayesian comparator.**
   - Replay the finetuned rows on each model's declared best own design.
@@ -271,7 +311,7 @@ learnable structure than curves that differ only in their budget.*
      over an extended range).
   2. **Context-size mix:** scarce-only / minimal-first-version weights / uniform 3–120. This is the control for the
      user's hypothesis.
-  3. **Shape-family mix, generator version 2: does the Gaussian-process warp add value?** (user, 2026-12-07)
+  3. **Shape-family mix, generator version 2: does the Gaussian-process warp add value?** (user, 2026-12-07) *Moved to Step 10 on 2026-12-10.*
      - Implement the monotone Gaussian-process warp family in `families.py` (spec: [generator_spec.md, Axis 1](generator_spec.md#axis-1-shape-family)),
        with its tests: curves non-decreasing, and the sampled half-maximal intensity kept exactly.
      - Arms: the minimal first version (logistic only) / logistic + Gaussian-process warp / each logistic family alone.
@@ -303,7 +343,7 @@ learnable structure than curves that differ only in their budget.*
    honest.
 3. **Forgetting.** A one-dimensional curve model must never be a reconstruction or deployment row on two- or
    three-dimensional tasks. Enforced in the registry: the model refuses inputs with more than one feature, unless the
-   run sets `forgetting_probe: true`, which only the forgetting check (Step 9) does.
+   run sets `forgetting_probe: true`; no planned run does since the forgetting check was removed (2026-12-10).
 4. **Epiplexity is a measure of information, not a guarantee of transfer** (the paper's own caveat). Step 15
    pre-registers the test of whether it predicts real gain.
 5. **Cost.** About 3–5 days to a trustworthy engine (Steps 2–6), plus GPU time on the cluster.

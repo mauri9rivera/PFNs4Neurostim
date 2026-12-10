@@ -186,8 +186,10 @@ def test_every_field_survives_the_yaml_to_settings_hand_off(config_path: str) ->
 _NEW_VALUES: dict[str, Any] = {
     "learning_rate": 2.5e-5, "l2sp_weight": 0.5, "weight_decay": 0.25, "grad_clip_norm": 3.0, "tasks_per_step": 7,
     "n_passes": 3, "n_estimators_train": 3, "n_estimators_validation": 4, "validation_interval_steps": 9,
-    "n_validation_tasks": 2, "seed": 11, "device": "cpu",
+    "n_validation_tasks": 2, "seed": 11, "device": "cpu", "crps_alpha": 0.5, "crps_scale": 7.5, "loss_scale_steps": 3,
 }
+#: Fields that need another one declared alongside: a CRPS weight needs a measured scale (the loader refuses a null one).
+_COMPANIONS: dict[str, dict[str, Any]] = {"crps_alpha": {"crps_scale": 7.5}}
 
 
 def test_new_values_cover_every_field() -> None:
@@ -198,12 +200,23 @@ def test_new_values_cover_every_field() -> None:
 def test_each_field_is_reachable_by_set_and_only_it_changes(config_path: str, name: str) -> None:
     before = load_finetune_recruitment_config(config_path).finetune_config()
     value = _NEW_VALUES[name]
-    after = load_finetune_recruitment_config(config_path, [f"finetune.{name}={value}"]).finetune_config()
+    companions = _COMPANIONS.get(name, {})
+    sets = [f"finetune.{name}={value}", *(f"finetune.{k}={v}" for k, v in companions.items())]
+    after = load_finetune_recruitment_config(config_path, sets).finetune_config()
     assert getattr(after, name) == value
     assert type(getattr(after, name)) is type(getattr(before, name))
     for other in FIELDS:
-        if other != name:
+        if other != name and other not in companions:
             assert getattr(after, other) == getattr(before, other), other
+
+
+def test_crps_weight_without_a_measured_scale_is_refused(config_path: str) -> None:
+    with pytest.raises(ValueError, match="crps_scale is null"):
+        load_finetune_recruitment_config(config_path, ["finetune.crps_alpha=0.5", "finetune.crps_scale=null"])
+    unmeasured = load_finetune_recruitment_config(config_path, ["finetune.crps_scale=null"]).finetune_config()
+    assert unmeasured.crps_alpha == 0.0 and unmeasured.crps_scale == 1.0   # a CE-only run may leave it unmeasured
+    ok = load_finetune_recruitment_config(config_path, ["finetune.crps_alpha=1.0", "finetune.crps_scale=2.5"])
+    assert ok.finetune_config().crps_alpha == 1.0 and ok.finetune_config().crps_scale == 2.5
 
 
 def test_yaml_with_unknown_missing_or_extra_keys_is_refused(tmp_path: Any, raw_config: dict[str, Any]) -> None:

@@ -70,13 +70,13 @@ def test_target_transform_is_off(regressor: Any, shard_dir: str, tmp_path: Any, 
     regressor.inference_config_ = dataclasses.replace(
         regressor.inference_config_, REGRESSION_Y_PREPROCESS_TRANSFORMS=(None, "safepower"))
     seen: list[Any] = []
-    real = loop.batch_loss
+    real = loop.batch_loss_terms
 
-    def spy(reg: Any, batch: Any) -> torch.Tensor:
+    def spy(reg: Any, batch: Any) -> tuple[torch.Tensor, torch.Tensor]:
         seen.extend(cfg.target_transform for per_estimator in batch.configs for cfg in per_estimator)
         return real(reg, batch)
 
-    monkeypatch.setattr(loop, "batch_loss", spy)
+    monkeypatch.setattr(loop, "batch_loss_terms", spy)
     finetune(regressor, shard_dir, str(tmp_path), _base_config(tasks_per_step=10))
     assert tuple(regressor.inference_config_.REGRESSION_Y_PREPROCESS_TRANSFORMS) == (None,)
     assert regressor.inference_config["REGRESSION_Y_PREPROCESS_TRANSFORMS"] == (None,)
@@ -109,7 +109,7 @@ def _expected_step_losses(regressor: Any, shard_dir: str, config: FinetuneConfig
             for t in group:
                 batch, _ = loop.prepare_batch(regressor, t, n_estimators=config.n_estimators_train,
                                               seed=loop.task_seed(config, "train", t.index))
-                losses.append(float(loop.batch_loss(regressor, batch)))
+                losses.append(float(loop.batch_loss(regressor, batch, config)))
             out.append(float(np.mean(losses)))
     return out
 
@@ -188,16 +188,16 @@ def test_flat_tasks_skipped_and_clipping_counted(regressor: Any, fake_shard_dir:
 
 def test_nonfinite_loss_fails_fast_with_task_indices(regressor: Any, fake_shard_dir: str, tmp_path: Any,
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    real = loop.batch_loss
+    real = loop.batch_loss_terms
     calls = {"n": 0}
 
-    def poisoned(reg: Any, batch: Any) -> torch.Tensor:
-        loss = real(reg, batch)
+    def poisoned(reg: Any, batch: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        ce, crps = real(reg, batch)
         calls["n"] += 1
         # step-0 validation makes N_VALIDATION - 1 calls (validation task 2 is flagged flat); then the 2nd training task is poisoned
-        return loss * float("nan") if calls["n"] == (N_VALIDATION - 1) + 2 else loss
+        return (ce * float("nan"), crps) if calls["n"] == (N_VALIDATION - 1) + 2 else (ce, crps)
 
-    monkeypatch.setattr(loop, "batch_loss", poisoned)
+    monkeypatch.setattr(loop, "batch_loss_terms", poisoned)
     with pytest.raises(RuntimeError, match=r"step 1 on task 1 \(step tasks: \[0, 1, 3\]\)"):
         finetune(regressor, fake_shard_dir, str(tmp_path / "out"), _base_config(tasks_per_step=3))
 
@@ -210,7 +210,7 @@ def test_checkpoints_and_logs_written(regressor: Any, shard_dir: str, tmp_path: 
     assert result.final_checkpoint == str(tmp_path / "final.ckpt") and os.path.getsize(result.final_checkpoint) > 0
     assert result.best_model_version and result.final_model_version
     train, val = _read_csv(result.train_log), _read_csv(result.validation_log)
-    assert list(train[0]) == ["step", "tasks_seen", "loss", "penalty", "total", "grad_norm", "lr", "skipped_flat", "clipped_targets", "step_skipped"]
+    assert list(train[0]) == ["step", "tasks_seen", "loss", "ce", "crps", "penalty", "total", "grad_norm", "lr", "skipped_flat", "clipped_targets", "step_skipped"]
     assert [int(r["step"]) for r in train] == list(range(1, result.n_steps + 1))
     assert result.n_steps_skipped == 0 and all(r["step_skipped"] == "0" for r in train)
     assert all(float(r["lr"]) == config.learning_rate and float(r["grad_norm"]) > 0 for r in train)
@@ -251,3 +251,68 @@ def test_amp_step_with_inf_gradient_is_logged_as_skipped(tiny_tabpfn_checkpoint:
     assert rows[0]["step_skipped"] == "1" and not math.isfinite(float(rows[0]["grad_norm"]))
     assert result.n_steps_skipped == 1
     assert torch.equal(before, first.detach().cpu())  # the poisoned step (the only one) did not move the weights
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# CRPS objective and loss scale (plan Step 9)
+def test_objective_weights_the_two_terms() -> None:
+    ce, crps = torch.tensor(2.0), torch.tensor(0.5)
+    assert float(loop.objective(ce, crps, _base_config())) == 2.0
+    assert float(loop.objective(ce, crps, _base_config(crps_alpha=1.0, crps_scale=4.0))) == 2.0
+    assert float(loop.objective(ce, crps, _base_config(crps_alpha=0.5, crps_scale=4.0))) == pytest.approx(0.5 * 2.0 + 0.5 * 2.0)
+    # a zero-weight term is left out, so a non-finite unused term cannot leak in
+    assert float(loop.objective(ce, torch.tensor(float("nan")), _base_config())) == 2.0
+
+
+@pytest.mark.parametrize("kw", [dict(crps_alpha=-0.1), dict(crps_alpha=1.5), dict(crps_scale=0.0),
+                                dict(crps_scale=float("inf")), dict(loss_scale_steps=0)])
+def test_bad_objective_settings_raise(kw: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        loop.validate_config(_base_config(**kw))
+
+
+def test_logs_carry_both_terms_and_alpha_zero_logs_ce_as_the_loss(regressor: Any, shard_dir: str, tmp_path: Any) -> None:
+    result = finetune(regressor, shard_dir, str(tmp_path), _base_config())
+    train, val = _read_csv(result.train_log), _read_csv(result.validation_log)
+    assert all(float(r["loss"]) == float(r["ce"]) and float(r["crps"]) > 0.0 for r in train)
+    assert all(float(r["validation_loss"]) == float(r["validation_ce"]) and float(r["validation_crps"]) > 0.0 for r in val)
+
+
+def test_crps_only_objective_trains_on_crps(regressor: Any, shard_dir: str, tmp_path: Any) -> None:
+    config = _base_config(crps_alpha=1.0, crps_scale=3.0, n_passes=4, learning_rate=2.0e-3)
+    result = finetune(regressor, shard_dir, str(tmp_path), config)
+    train, val = _read_csv(result.train_log), _read_csv(result.validation_log)
+    assert all(float(r["loss"]) == pytest.approx(3.0 * float(r["crps"])) for r in train)
+    assert all(float(r["validation_loss"]) == pytest.approx(3.0 * float(r["validation_crps"])) for r in val)
+    crps = [float(r["crps"]) for r in train]
+    n = len(crps) // 4
+    assert np.mean(crps[-n:]) < np.mean(crps[:n])
+
+
+def test_loss_scale_is_the_median_gradient_norm_ratio_and_leaves_the_weights(regressor: Any, shard_dir: str) -> None:
+    config = _base_config(loss_scale_steps=2)
+    before = [p.detach().clone() for p in loop._prepare_regressor(regressor, config).parameters()]
+    got = loop.measure_loss_scale(regressor, shard_dir, config)
+    after = list(regressor.model_.parameters())
+    assert all(torch.equal(a, b) for a, b in zip(before, after))
+    assert len(got.ce_grad_norm) == len(got.crps_grad_norm) == 2 and all(n > 0 for n in got.crps_grad_norm)
+    ratio = np.asarray(got.ce_grad_norm) / np.asarray(got.crps_grad_norm)
+    assert got.scale == pytest.approx(float(np.median(ratio)))
+    tasks = _trainable(shard_dir)
+    assert got.task_indices == [[t.index for t in tasks[:5]], [t.index for t in tasks[5:10]]]
+    # the norm of the step gradient of CE, recomputed independently on the first step
+    model = regressor.model_
+    params = [p for p in model.parameters() if p.requires_grad]
+    model.zero_grad(set_to_none=True)
+    for t in tasks[:5]:
+        batch, _ = loop.prepare_batch(regressor, t, n_estimators=config.n_estimators_train,
+                                      seed=loop.task_seed(config, "train", t.index))
+        ce, _ = loop.batch_loss_terms(regressor, batch)
+        (ce / 5).backward()
+    norm = float(torch.sqrt(sum(p.grad.double().square().sum() for p in params if p.grad is not None)))
+    assert got.ce_grad_norm[0] == pytest.approx(norm, rel=1e-5)
+
+
+def test_loss_scale_needs_enough_steps(regressor: Any, shard_dir: str) -> None:
+    with pytest.raises(RuntimeError, match="trainable step"):
+        loop.measure_loss_scale(regressor, shard_dir, _base_config(loss_scale_steps=1000))
