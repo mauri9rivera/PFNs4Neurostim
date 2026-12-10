@@ -693,3 +693,28 @@ def test_preview_folder_gets_the_hbmep_style_examples_and_the_runs_own_illustrat
     assert all(f.startswith("hbmep_style_preview/") for f in cand["file"])
     after = {p: os.path.getmtime(p) for p in glob.glob(os.path.join(idir, "**", "*.*"), recursive=True)}
     assert after == before                                                # the run's own illustrations were not touched
+
+
+def test_models_illustration_draws_each_model_in_its_colour_with_the_target() -> None:
+    ill = _illustration(_task_1d(), 0.8)
+    fig = viz.plot_reconstruction_illustration_models(ill)
+    panels = _data_axes(fig)
+    assert len(panels) == 3 * 2                                           # snapshots (rows) x models (columns)
+    target_color = style.BED_ILLUSTRATION_TARGET_COLOR
+    for ax, model in zip(panels, [m for _ in ill.snapshots for m in ill.reconstructors]):
+        color = mpl.colors.to_hex(style.model_color(model))
+        assert any(mpl.colors.to_hex(ln.get_color()) == color for ln in ax.lines)   # the model's own mean
+        assert any(ln.get_color() == target_color and ln.get_linestyle() == "--" for ln in ax.lines)
+        n_bands = 0 if model in style.BED_ILLUSTRATION_NO_BAND else 1     # the observed mean has no band
+        assert len(ax.collections) == n_bands
+    assert [ax.get_title() for ax in panels[:2]] == [style.model_label(m) for m in ill.reconstructors]
+    with pytest.raises(ValueError, match="models illustration style"):
+        viz.plot_reconstruction_illustration_models(_illustration(_task_1d(), None))
+
+
+def test_illustration_columns_follow_the_block_order() -> None:
+    raw = {"reconstructors": ["gp_naive", "tabpfn_v2_5", "observed_mean"], "model_params": {}}
+    cells = pd.DataFrame({"reconstructor": ["gp_naive", "tabpfn_v2_5", "observed_mean"]})
+    assert brf._checked_recons("run", raw, {}, cells, None) == ["gp_naive", "tabpfn_v2_5", "observed_mean"]
+    # a block that names its models draws them in its own order; a model the run lacks is dropped
+    assert brf._checked_recons("run", raw, {}, cells, ["tabpfn_v2_5", "absent", "gp_naive"]) == ["tabpfn_v2_5", "gp_naive"]

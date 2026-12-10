@@ -1568,8 +1568,18 @@ BED_HBMEP_TEXT: dict[str, str] = {
     "score": "nRMSE {rmse:.2f}",
     "row": "{t} of {total} queries",
 }
-#: ``figures.illustration.style`` values: the existing multi-model overlay and the hbMEP-paper style.
-BED_ILLUSTRATION_STYLES: tuple[str, ...] = ("default", "hbmep")
+#: Legend texts of the ``models`` illustration style (the hbMEP grid with each model in its own colour; user,
+#: 2026-12-09): the mean and band entries name the colour rule, since each column carries its model's colour.
+BED_MODEL_GRID_TEXT: dict[str, str] = {
+    "mean": "Predictive mean (the column's model colour)",
+    "band": "{c:.0f} % predictive interval",
+}
+#: Inches per legend column of the per-model grid illustrations (``hbmep`` and ``models`` styles): wider than the
+#: overlay's, since the target entry is long; a narrower figure wraps the legend onto more rows.
+BED_MODEL_GRID_LEGEND_COLUMN_WIDTH: float = 2.8
+#: ``figures.illustration.style`` values: the existing multi-model overlay, the hbMEP-paper style, and the same
+#: per-model grid in model colours with the target line (``models``).
+BED_ILLUSTRATION_STYLES: tuple[str, ...] = ("default", "hbmep", "models")
 #: Example-task rule of ``figures.illustration.examples`` (tasks at percentiles of a reconstructor's final readout on a
 #: design): the keys it needs, all required.
 BED_EXAMPLE_KEYS: tuple[str, ...] = ("design_label", "reconstructor", "rep", "readout", "percentiles")

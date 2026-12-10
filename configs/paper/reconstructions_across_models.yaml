@@ -1,0 +1,38 @@
+# *Reconstructions across models* (user, 2026-12-09): what the reconstructions look like, one panel per model (columns,
+# each in its model colour, with its 80 % band) and per query count (rows), on example curves of the random design.
+# Models, in the user's order: GP-MLL, TabPFN-2.5-RC (finetuned on the synthetic recruitment prior), TabPFN-2.5, and the
+# baseline logistic model, hbMEP's rectified-logistic (per-curve maximum likelihood; it falls back to a constant mean
+# below 8 points). The NINDS runs have no hbMEP rows, so their figures have three columns (left out with a printed note).
+# Rows: n_init (5), 8 and 12 queries (the small-budget range where the finetuned model gains), and the full budget.
+# Examples, declared before plotting: per run, the tasks nearest the 25 / 50 / 75th percentiles of TabPFN-2.5's final
+# all-site nRMSE on the random design, repetition 0 (the same rule as the hbMEP-style examples).
+# Written into each run's figures/reconstructions_across_models/ (cleared and rewritten on each call; the run's own
+# figures are untouched). Run from the checkout that holds output/, on CPU, in the conda env pfns4neurostim-hbmep (the
+# hbMEP comparator is refitted):
+#
+#   CUDA_VISIBLE_DEVICES= python scripts/paper_figures.py --config configs/paper/reconstructions_across_models.yaml
+kind: reconstructions_across_models
+name: reconstructions_across_models
+out_dir: output/paper-draft
+formats: [svg]
+gallery_dir: reconstructions_across_models
+datasets:
+  - {run: output/bed_reconstruction/ninds_tms/apb, title: "NINDS TMS, APB"}
+  - {run: output/bed_reconstruction/ninds_tms/adm, title: "NINDS TMS, ADM"}
+  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat, monopolar"}
+  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat, bipolar"}
+illustration:
+  style: models
+  designs: [random]
+  reps: [0]
+  max_tasks: null
+  snapshots: [n_init, 8, 12, budget]
+  reconstructors: [gp_mll, tabpfn_v2_5_rcft, tabpfn_v2_5, hbmep_rectified_logistic]
+  interval: 0.8
+  bands_2d: false
+  layout_2d: curves
+  dense_points: 120
+  check_atol: 0.01
+  device: cpu
+  workers: 4
+  examples: {design_label: random, reconstructor: tabpfn_v2_5, rep: 0, readout: final_rmse_norm_all, percentiles: [25, 50, 75]}

@@ -18,6 +18,8 @@ Figures are named by title, never by number (research_design section 0 figure pl
   absent from the tables (placeholders and a printed note), so the same command re-renders once they exist.
 * ``hbmep_style_comparison`` -- *hbMEP-style comparison on the hbMEP rat data*: the paper-style ELPD panels and example
   fits at declared percentiles, written into each run's ``figures/<preview_dir>/`` (the run's own figures are untouched).
+* ``reconstructions_across_models`` -- *Reconstructions across models*: example curves at declared percentiles, one
+  panel per model (columns, in model colours) and query count (rows), written into each run's ``figures/<gallery_dir>/``.
 * ``drift_context_sensitivity`` -- *Drift forecast with fewer stimulations per window*: the context-sampling run's own
   figures, under the paper name.
 
@@ -764,6 +766,53 @@ def render_hbmep_style_comparison(cfg: dict[str, Any], out_dir: str) -> list[str
 
 
 # ---------------------------------------------------------------------------
+# Reconstructions across models
+# ---------------------------------------------------------------------------
+def render_reconstructions_across_models(cfg: dict[str, Any], out_dir: str) -> list[str]:
+    """*Reconstructions across models*: per run, example curves with one panel per model and query count.
+
+    For each dataset, the run's models are refitted on the stored query prefixes of the example tasks the declared
+    percentile rule picks and drawn with the ``models`` illustration style
+    (:func:`~pfns4neurostim.visualization.bed_reconstruction.plot_reconstruction_illustration_models`). Each dataset entry
+    may override keys of the shared ``illustration`` block (its query counts, its model list). The figures go to the
+    run's own ``figures/<gallery_dir>/`` (cleared and rewritten); ``reconstruction_illustration`` is never touched. A
+    listed model with no rows in the run is left out, with a printed note.
+
+    Args:
+        cfg: The config (``datasets`` each ``{run, title}`` plus an optional ``illustration`` override mapping,
+            ``gallery_dir``, ``illustration``).
+        out_dir: Unused.
+
+    Returns:
+        Written paths.
+
+    Raises:
+        ValueError: If a dataset override names a key the illustration block does not have.
+    """
+    from .bed_reconstruction_figures import write_illustrations  # noqa: PLC0415
+
+    S.apply_style()
+    written: list[str] = []
+    for d in cfg["datasets"]:
+        run = str(d["run"])
+        override = dict(d.get("illustration") or {})
+        unknown = set(override) - set(cfg["illustration"])
+        if unknown:
+            raise ValueError(f"{run}: illustration override key(s) {sorted(unknown)} are not in the shared block.")
+        block = {**cfg["illustration"], **override}
+        present = set(pd.read_csv(os.path.join(run, "tables", "cells.csv"), usecols=["reconstructor"])["reconstructor"])
+        for model in block["reconstructors"]:
+            if model not in present:
+                print(f"[paper_figures] {run}: no {model} rows; left out of the reconstruction gallery.", flush=True)
+        block["reconstructors"] = [m for m in block["reconstructors"] if m in present]
+        with open(os.path.join(run, "config.yaml"), encoding="utf-8") as fh:
+            resolved = yaml.safe_load(fh)
+        written += write_illustrations(run, resolved, block, tuple(cfg["formats"]),
+                                       out_dir=os.path.join(run, "figures", str(cfg["gallery_dir"])))
+    return written
+
+
+# ---------------------------------------------------------------------------
 # Drift forecast with fewer stimulations per window
 # ---------------------------------------------------------------------------
 def render_drift_context_sensitivity(cfg: dict[str, Any], out_dir: str) -> list[str]:
@@ -799,6 +848,8 @@ KINDS: dict[str, tuple[Callable[[dict[str, Any], str], list[str]], frozenset[str
         "datasets", "finetuned", "untouched", "random_design", "active_designs", "width", "letter_xy", "legend_ncol"})),
     "hbmep_style_comparison": (render_hbmep_style_comparison, frozenset({
         "datasets", "preview_dir", "examples_dir", "elpd", "illustration"})),
+    "reconstructions_across_models": (render_reconstructions_across_models, frozenset({
+        "datasets", "gallery_dir", "illustration"})),
     "drift_context_sensitivity": (render_drift_context_sensitivity, frozenset({"run", "data_root"})),
 }
 

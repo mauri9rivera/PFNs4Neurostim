@@ -44,7 +44,8 @@ def _valid(kind: str) -> dict[str, Any]:
 
 def test_kinds_registry_lists_the_figure_kinds() -> None:
     assert set(pf.KINDS) == {"bo_overview", "bo_grid", "stress_regimes", "active_reconstruction",
-                             "drift_context_sensitivity", "finetuned_replay", "hbmep_style_comparison"}
+                             "drift_context_sensitivity", "finetuned_replay", "hbmep_style_comparison",
+                             "reconstructions_across_models"}
 
 
 @pytest.mark.parametrize("kind", sorted(pf.KINDS))

@@ -13,6 +13,7 @@ whiskers). The aggregation is per site set first (each cell's readout), then acr
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
@@ -28,7 +29,7 @@ __all__ = ["plot_error_curves", "target_reach", "plot_target_reach", "paired_dif
            "plot_paired_differences", "plot_calibration", "deployment_view", "plot_design_matrix", "design_display_label", "ReconSnapshot", "ReconIllustration",
            "plot_reconstruction_illustration", "interval_z",
            "response_reference", "as_percent_of_max", "elpd_differences", "plot_elpd", "plot_elpd_hbmep_style",
-           "split_queried_trials", "plot_reconstruction_illustration_hbmep"]
+           "split_queried_trials", "plot_reconstruction_illustration_hbmep", "plot_reconstruction_illustration_models"]
 
 #: Quantiles of the band / whiskers around the median.
 _IQR: tuple[float, float] = (0.25, 0.75)
@@ -968,9 +969,18 @@ def split_queried_trials(trials: Sequence[np.ndarray], query_sites: np.ndarray, 
     return [np.asarray(v, dtype=float) for v in left]
 
 
-def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, model: str, z: float) -> None:
-    """One (model, snapshot) panel in the hbMEP-paper style: queried pulses, other pulses, mean and a grey band."""
+def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, model: str, z: float,
+                 colored: bool = False) -> None:
+    """One (model, snapshot) panel: queried pulses, other pulses, predictive mean and its central band.
+
+    ``colored`` False is the hbMEP-paper style (black mean, grey band, no target). ``colored`` True draws the mean and
+    band in the model's own colour and adds the target (site mean of the recorded trials) as a dashed line.
+    """
     x_sites, xd = ill.X_sites[:, 0], ill.X_dense[:, 0]                                  # [S], [G]
+    if colored:
+        order = np.argsort(x_sites, kind="stable")                                     # [S]
+        ax.plot(x_sites[order], ill.targets[order], color=style.BED_ILLUSTRATION_TARGET_COLOR,
+                ls=style.BED_ILLUSTRATION_TARGET_LINESTYLE, lw=style.LINE_WIDTH, zorder=2)
     t = snap.t
     q_sites = np.asarray(ill.query_sites[model], dtype=int)                              # [T]
     q_vals = np.asarray(ill.query_values[model], dtype=float)                            # [T]
@@ -979,11 +989,16 @@ def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot,
         ax.plot(np.full(len(left), x_sites[i]), left, linestyle="", marker="o", color=style.BED_HBMEP_UNQUERIED_COLOR,
                 ms=style.MARKER_SIZE * style.BED_HBMEP_UNQUERIED_SIZE, mew=0, zorder=1)
     mean, std = np.asarray(snap.mean[model]), np.asarray(snap.std[model])               # [G], [G]
-    ax.fill_between(xd, mean - z * std, mean + z * std, color=style.BED_HBMEP_BAND_COLOR,
-                    alpha=style.BED_HBMEP_BAND_ALPHA, lw=0, zorder=2)
+    band_color = style.model_color(model) if colored else style.BED_HBMEP_BAND_COLOR
+    band_alpha = style.BAND_ALPHA if colored else style.BED_HBMEP_BAND_ALPHA
+    if not (colored and model in style.BED_ILLUSTRATION_NO_BAND):
+        ax.fill_between(xd, mean - z * std, mean + z * std, color=band_color, alpha=band_alpha, lw=0, zorder=2)
     ax.plot(x_sites[q_sites[:t]], q_vals[:t], linestyle="", marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
             ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE, mew=0, zorder=3)
-    ax.plot(xd, mean, color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH, zorder=4)
+    if colored:
+        ax.plot(xd, mean, **{**style.plot_kwargs(model, marker="", label="_nolegend_"), "zorder": 4})
+    else:
+        ax.plot(xd, mean, color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH, zorder=4)
     ax.text(style.BED_ILLUSTRATION_TEXT_INSET, 1.0 - style.BED_ILLUSTRATION_TEXT_INSET,
             style.BED_HBMEP_TEXT["score"].format(rmse=snap.rmse[model]) + _fallback_suffix(snap, model),
             transform=ax.transAxes, ha="left", va="top", fontsize=style.FONT_SIZES["annotation"], zorder=8,
@@ -1008,10 +1023,37 @@ def plot_reconstruction_illustration_hbmep(ill: ReconIllustration) -> mpl.figure
         NotImplementedError: For a task that is not 1-D.
         ValueError: If ``ill.coverage`` is None (the style draws a band).
     """
+    return _plot_model_grid(ill, colored=False)
+
+
+def plot_reconstruction_illustration_models(ill: ReconIllustration) -> mpl.figure.Figure:
+    """How each model reconstructs one curve: one panel per model (columns) and snapshot (rows), in model colours.
+
+    The same grid as :func:`plot_reconstruction_illustration_hbmep` (queried pulses dark grey, other recorded pulses
+    pale, all-site nRMSE in the corner, % of the largest recorded response, shared y range), but each model's predictive
+    mean and central band (``ill.coverage``) are drawn in its own colour and linestyle, and the target (site mean of the
+    recorded trials) is a dashed line, so the columns compare at a glance.
+
+    Args:
+        ill: The task, sequence and refitted predictions (1-D task, ``coverage`` set).
+
+    Returns:
+        The figure.
+
+    Raises:
+        NotImplementedError: For a task that is not 1-D.
+        ValueError: If ``ill.coverage`` is None (the style draws a band).
+    """
+    return _plot_model_grid(ill, colored=True)
+
+
+def _plot_model_grid(ill: ReconIllustration, colored: bool) -> mpl.figure.Figure:
+    """The (snapshot x model) panel grid behind the ``hbmep`` (``colored`` False) and ``models`` illustration styles."""
+    name = "models" if colored else "hbmep"
     if len(ill.axes) != 1:
-        raise NotImplementedError(f"{ill.task_id}: the hbmep illustration style draws 1-D tasks only ({ill.axes}).")
+        raise NotImplementedError(f"{ill.task_id}: the {name} illustration style draws 1-D tasks only ({ill.axes}).")
     if ill.coverage is None:
-        raise ValueError(f"{ill.task_id}: the hbmep illustration style draws a predictive interval; set interval.")
+        raise ValueError(f"{ill.task_id}: the {name} illustration style draws a predictive interval; set interval.")
     style.apply_style()
     ill = as_percent_of_max(ill)
     z = interval_z(ill.coverage)
@@ -1019,9 +1061,25 @@ def plot_reconstruction_illustration_hbmep(ill: ReconIllustration) -> mpl.figure
     width = _illustration_width(n_cols)
     panel_h = width / n_cols * style.BED_HBMEP_PANEL_ASPECT
     text = style.BED_HBMEP_TEXT
-    fig = plt.figure(figsize=(width, style.BED_HBMEP_LEGEND_ROW_HEIGHT + n_rows * panel_h
-                              + style.BED_HBMEP_TITLE_HEIGHT), layout=style.LAYOUT_ENGINE)
-    grid = fig.add_gridspec(n_rows + 1, n_cols, height_ratios=[style.BED_HBMEP_LEGEND_ROW_HEIGHT] + [panel_h] * n_rows)
+    handles = [
+        _marker_handle(text["queried"], marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
+                       ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE),
+        _marker_handle(text["unqueried"], marker="o", color=style.BED_HBMEP_UNQUERIED_COLOR,
+                       ms=style.MARKER_SIZE * style.BED_HBMEP_UNQUERIED_SIZE),
+        (mpl.lines.Line2D([], [], color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH),
+         style.BED_MODEL_GRID_TEXT["mean"] if colored else text["mean"]),
+        (mpl.patches.Patch(color=style.BED_HBMEP_BAND_COLOR, alpha=style.BED_HBMEP_BAND_ALPHA, lw=0),
+         (style.BED_MODEL_GRID_TEXT["band"] if colored else text["band"]).format(c=100.0 * ill.coverage)),
+    ]
+    if colored:
+        handles.append((mpl.lines.Line2D([], [], color=style.BED_ILLUSTRATION_TARGET_COLOR,
+                                         ls=style.BED_ILLUSTRATION_TARGET_LINESTYLE, lw=style.LINE_WIDTH),
+                        style.BED_ILLUSTRATION_TEXT["target"]))
+    n_legend_cols = max(1, min(len(handles), int(width // style.BED_MODEL_GRID_LEGEND_COLUMN_WIDTH)))
+    legend_h = style.BED_HBMEP_LEGEND_ROW_HEIGHT * math.ceil(len(handles) / n_legend_cols)
+    fig = plt.figure(figsize=(width, legend_h + n_rows * panel_h + style.BED_HBMEP_TITLE_HEIGHT),
+                     layout=style.LAYOUT_ENGINE)
+    grid = fig.add_gridspec(n_rows + 1, n_cols, height_ratios=[legend_h] + [panel_h] * n_rows)
     axes = np.empty((n_rows, n_cols), dtype=object)
     first = None
     for r, snap in enumerate(ill.snapshots):
@@ -1029,9 +1087,10 @@ def plot_reconstruction_illustration_hbmep(ill: ReconIllustration) -> mpl.figure
             ax = fig.add_subplot(grid[r + 1, c], sharex=first, sharey=first)
             first = first or ax
             axes[r, c] = ax
-            _panel_hbmep(ax, ill, snap, model, z)
+            _panel_hbmep(ax, ill, snap, model, z, colored=colored)
             if r == 0:
-                ax.set_title(style.model_label(model), fontsize=style.FONT_SIZES["title"])
+                ax.set_title(style.model_label(model), fontsize=style.FONT_SIZES["title"],
+                             **({"color": style.model_color(model)} if colored else {}))
             if r == n_rows - 1:
                 ax.set_xlabel(ill.axis_labels[0])
             else:
@@ -1040,18 +1099,9 @@ def plot_reconstruction_illustration_hbmep(ill: ReconIllustration) -> mpl.figure
                 ax.tick_params(labelleft=False)
         axes[r, 0].set_ylabel(text["row"].format(t=snap.t, total=ill.n_queries) + "\n" + ill.response_label)
     first.set_ylim(*_y_range(ill))
-    handles = [
-        _marker_handle(text["queried"], marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
-                       ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE),
-        _marker_handle(text["unqueried"], marker="o", color=style.BED_HBMEP_UNQUERIED_COLOR,
-                       ms=style.MARKER_SIZE * style.BED_HBMEP_UNQUERIED_SIZE),
-        (mpl.lines.Line2D([], [], color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH), text["mean"]),
-        (mpl.patches.Patch(color=style.BED_HBMEP_BAND_COLOR, alpha=style.BED_HBMEP_BAND_ALPHA, lw=0),
-         text["band"].format(c=100.0 * ill.coverage)),
-    ]
     head = fig.add_subplot(grid[0, :])
     head.axis("off")
-    head.legend(*zip(*handles), loc="center", ncols=len(handles), frameon=False,
+    head.legend(*zip(*handles), loc="center", ncols=n_legend_cols, frameon=False,
                 fontsize=style.FONT_SIZES["legend"]).set_in_layout(False)
     fig.suptitle(style.BED_ILLUSTRATION_TITLE.format(subject=ill.subject, design=ill.design))
     return fig

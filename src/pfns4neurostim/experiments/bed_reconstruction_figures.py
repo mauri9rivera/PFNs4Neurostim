@@ -33,7 +33,9 @@ at a time each).
 
 **Optional illustration keys** (user, 2026-12-09; absent = the rendering above, unchanged): ``style`` (``default``, or
 ``hbmep``: one panel per model and snapshot in the style of the hbMEP paper, queried pulses grey, other pulses pale, a
-black mean and a grey band; :func:`~pfns4neurostim.visualization.bed_reconstruction.plot_reconstruction_illustration_hbmep`)
+black mean and a grey band; :func:`~pfns4neurostim.visualization.bed_reconstruction.plot_reconstruction_illustration_hbmep`;
+or ``models``: the same grid with each model's mean and band in its own colour and the target as a dashed line,
+:func:`~pfns4neurostim.visualization.bed_reconstruction.plot_reconstruction_illustration_models`)
 and ``examples`` (the tasks drawn are those at declared percentiles of one reconstructor's final readout on one design and
 repetition, :func:`select_example_tasks`; replaces the ``max_tasks`` slice, which must then be null). The ``out_dir``
 argument of :func:`write_illustrations` redirects the figures (and the stale-figure clearing) to another folder, so a
@@ -109,6 +111,10 @@ ILLUSTRATION_KEYS: frozenset[str] = frozenset({
     "dense_points", "check_atol", "device", "workers"})
 #: Keys of the ``figures.illustration`` block that may be absent (absent = the default style, the ``max_tasks`` slice).
 ILLUSTRATION_OPTIONAL_KEYS: frozenset[str] = frozenset({"style", "examples"})
+#: Illustration styles drawn as one panel per (snapshot, model) -> their figure function; any other style is the
+#: multi-model overlay. Both need a predictive band (``interval``).
+_GRID_STYLES: dict[str, Any] = {"hbmep": viz.plot_reconstruction_illustration_hbmep,
+                                "models": viz.plot_reconstruction_illustration_models}
 #: Keys of the ``figures.elpd`` block (all required).
 ELPD_KEYS: frozenset[str] = frozenset({"snapshots", "designs", "device", "workers", "floor_nats"})
 #: The ELPD design selections.
@@ -156,8 +162,8 @@ def validate_illustration(block: Mapping[str, Any], designs: Sequence[Mapping[st
         raise ValueError(f"{where}: figures.illustration unknown key(s) {sorted(unknown)}, missing {sorted(missing)}.")
     if block.get("style", "default") not in style.BED_ILLUSTRATION_STYLES:
         raise ValueError(f"{where}: figures.illustration.style must be one of {list(style.BED_ILLUSTRATION_STYLES)}.")
-    if block.get("style") == "hbmep" and block["interval"] is None:
-        raise ValueError(f"{where}: figures.illustration.style hbmep draws a predictive band; set interval.")
+    if block.get("style") in _GRID_STYLES and block["interval"] is None:
+        raise ValueError(f"{where}: figures.illustration.style {block['style']} draws a predictive band; set interval.")
     if block.get("examples") is not None:
         validate_examples(block["examples"], designs, reconstructors, where)
         if block["max_tasks"] is not None:
@@ -618,8 +624,7 @@ def _illustrate_task(job: dict[str, Any]) -> tuple[list[str], list[dict[str, Any
                                  layout_2d=job["layout_2d"])
         sub = design_dir(grp["design"])
         stem = illustration_file(task_id, grp["rep"])
-        draw = viz.plot_reconstruction_illustration_hbmep if job["style"] == "hbmep" else \
-            viz.plot_reconstruction_illustration
+        draw = _GRID_STYLES.get(job["style"], viz.plot_reconstruction_illustration)
         written += style.save_figure(draw(ill), os.path.join(job["idir"], sub), stem, formats=job["formats"])
         row: dict[str, Any] = {"task_id": task_id, "design": grp["design"], "rep": grp["rep"],
                                "design_kind": grp["design_kind"], **dict(task.meta), "n_sites": task.n_sites,
@@ -668,7 +673,9 @@ def _checked_recons(run_dir: str, raw: Mapping[str, Any], run_meta: Mapping[str,
     from .bed_reconstruction import _version  # noqa: PLC0415
 
     run_recons = [r for r in raw["reconstructors"] if r in set(cells["reconstructor"])]
-    recons = [r for r in run_recons if wanted is None or r in wanted]
+    # Drawing order: the block's own list when it names one (its columns, in the order the config declares), else the
+    # run's reconstructor order.
+    recons = run_recons if wanted is None else [r for r in wanted if r in run_recons]
     recorded = run_meta.get("model_versions", {})
     changed = [r for r in recons if r in recorded and recorded[r] != _version(raw, r)]
     if changed:
