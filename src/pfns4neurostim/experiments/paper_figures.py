@@ -12,6 +12,12 @@ Figures are named by title, never by number (research_design section 0 figure pl
   curves, then per dataset (columns) the R^2 convergence, the paired effect of a PFN- vs GP-driven design and E2 (the
   share of tasks that reached the dataset's declared R^2 threshold by each query count). Every surrogate is drawn on its
   best own design, resolved per dataset from the run's tables by one declared rule.
+* ``finetuned_replay``     -- *TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* and *Active designs with
+  TabPFN-2.5-RC*: the finetuned model against its untouched base on the real recruitment datasets (random design:
+  convergence, paired median difference, ELPD), then the active designs of both and of GP-MLL. The finetuned rows may be
+  absent from the tables (placeholders and a printed note), so the same command re-renders once they exist.
+* ``hbmep_style_comparison`` -- *hbMEP-style comparison on the hbMEP rat data*: the paper-style ELPD panels and example
+  fits at declared percentiles, written into each run's ``figures/<preview_dir>/`` (the run's own figures are untouched).
 * ``drift_context_sensitivity`` -- *Drift forecast with fewer stimulations per window*: the context-sampling run's own
   figures, under the paper name.
 
@@ -33,6 +39,8 @@ import pandas as pd
 import yaml
 
 from ..analysis import bed_threshold as E2
+from ..analysis.bed_elpd import paired_elpd
+from ..analysis.bed_replay_compare import paired_median_difference
 from ..analysis.bed_waveform_curves import best_designs
 from ..visualization import paper as P
 from ..visualization import stress as ST
@@ -526,6 +534,236 @@ def render_active_reconstruction(cfg: dict[str, Any], out_dir: str) -> list[str]
 
 
 # ---------------------------------------------------------------------------
+# TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves / Active designs with TabPFN-2.5-RC
+# ---------------------------------------------------------------------------
+#: Columns of ``steps.csv`` the replay figures read besides the readouts.
+_REPLAY_STEP_COLUMNS: tuple[str, ...] = ("task_id", "rep", "design", "design_label", "reconstructor", "n_queries")
+#: The two paired metrics of the random-design figure (keys of ``random_design.readouts``).
+_PAIRED_METRICS: tuple[str, ...] = ("r2", "nrmse")
+
+
+def _replay_steps(run_dir: str, readouts: Sequence[str]) -> pd.DataFrame:
+    """The columns of a run's ``steps.csv`` the replay figures read (the file is large; nothing else is loaded)."""
+    wanted = {*_REPLAY_STEP_COLUMNS, *readouts}
+    return pd.read_csv(os.path.join(run_dir, "tables", "steps.csv"), usecols=lambda c: c in wanted)
+
+
+def _has_rows(steps: pd.DataFrame, reconstructor: str, design: str) -> bool:
+    """Whether the run holds ``reconstructor`` rows on ``design`` (the finetuned row appears once it has been run)."""
+    return bool(((steps["reconstructor"] == reconstructor) & (steps["design"] == design)).any())
+
+
+def _note_absent(run_dir: str, reconstructor: str, design: str) -> None:
+    """Say, once per run and model, that a model's rows are not in the tables yet (the panel is then a placeholder)."""
+    print(f"[paper_figures] {run_dir}: no {reconstructor} rows on design {design!r} yet; its panels are placeholders.",
+          flush=True)
+
+
+def _replay_series(models: Sequence[str], design: str) -> list[dict[str, Any]]:
+    """Drawing series of ``models`` on one design (colour and linestyle from the model's style)."""
+    return [{"reconstructor": m, "design": design, "linestyle": S.model_style(m).linestyle,
+             "legend": S.PAPER_REPLAY_MODEL_LEGEND.format(model=S.model_label(m))} for m in models]
+
+
+def _render_replay_random(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
+    """*TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves*: four rows by one column per dataset.
+
+    Rows: all-site R^2 against queries and all-site nRMSE against queries (median and IQR over tasks, the read-out window
+    shaded); the median paired difference RC minus untouched at the declared query counts with its bootstrap CI (R^2 and
+    nRMSE); ELPD against the share of the budget. All on one model-free design (random), so both models reconstruct the
+    same queries. A dataset without RC rows draws the untouched model and placeholders.
+
+    Args:
+        cfg: The ``finetuned_replay`` config.
+        out_dir: Destination directory.
+
+    Returns:
+        Written paths.
+    """
+    blk, rc, base, design = cfg["random_design"], str(cfg["finetuned"]), str(cfg["untouched"]), None
+    design = str(blk["design"])
+    datasets, readouts = list(cfg["datasets"]), dict(blk["readouts"])
+    boot, elpd_blk = blk["bootstrap"], blk["elpd"]
+    fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(blk["height"])), layout=S.LAYOUT_ENGINE)
+    rows = fig.subfigures(4, 1, height_ratios=[float(h) for h in blk["row_heights"]])
+    axes = [np.atleast_1d(row.subplots(1, len(datasets))) for row in rows]                   # [row][dataset]
+    for j, d in enumerate(datasets):
+        run = str(d["run"])
+        steps = _replay_steps(run, list(readouts.values()))
+        have = _has_rows(steps, rc, design)
+        if not have:
+            _note_absent(run, rc, design)
+        series = _replay_series([m for m in (base, rc) if _has_rows(steps, m, design)], design)
+        P.draw_convergence(axes[0][j], steps, series, value=readouts["r2"], ylabel=S.axis_label("r2_all_median"),
+                           ylim=[float(blk["floor"]), 1.0], window=blk["window"])
+        P.draw_convergence(axes[1][j], steps, series, value=readouts["nrmse"],
+                           ylabel=S.axis_label("rmse_norm_all_median"), ylim=[0.0, None], window=blk["window"])
+        axes[0][j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
+        tables = {m: paired_median_difference(steps, design=design, model=rc, other=base, readout=readouts[m],
+                                              query_counts=[int(n) for n in blk["query_counts"]],
+                                              n_boot=int(boot["n_boot"]), level=float(boot["level"]),
+                                              seed=int(boot["seed"])) for m in _PAIRED_METRICS} if have else {}
+        elpd_path = os.path.join(run, "tables", "elpd.csv")
+        elpd = pd.read_csv(elpd_path) if os.path.exists(elpd_path) else None
+        if have:
+            P.draw_paired_median_difference(axes[2][j], tables, model=rc, other=base, level=float(boot["level"]))
+        else:
+            P.placeholder(axes[2][j], S.PAPER_REPLAY_NO_ROWS_TEXT.format(model=S.model_label(rc)))
+        has_elpd = (elpd is not None and rc in set(elpd.loc[elpd["group"] == elpd_blk["group"], "reconstructor"]))
+        if has_elpd:
+            table = paired_elpd(elpd, rows=[base, rc], snapshots=[float(f) for f in elpd_blk["fractions"]],
+                                snapshot_key="frac", group=str(elpd_blk["group"]), n_sem=float(elpd_blk["n_sem"]))
+            P.draw_elpd_by_fraction(axes[3][j], table, [base, rc])
+        else:
+            P.placeholder(axes[3][j], S.PAPER_REPLAY_NO_ROWS_TEXT.format(model=S.model_label(rc)))
+        if j:
+            axes[0][j].set_ylabel("")
+            axes[0][j].tick_params(labelleft=False)                  # the R^2 axis is the same fixed range everywhere
+    _legend(rows[1], [*axes[0], *axes[1]], int(cfg["legend_ncol"]))
+    _legend(rows[2], list(axes[2]), len(_PAIRED_METRICS))
+    _letters(cfg, [ax for row in axes for ax in row])
+    return S.save_figure(fig, out_dir, str(blk["name"]), formats=tuple(cfg["formats"]))
+
+
+def _render_replay_active(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
+    """*Active designs with TabPFN-2.5-RC*: R^2 and nRMSE against queries, and E2, one column per dataset.
+
+    Each system of ``active_designs.systems`` is a reconstructor on its OWN max-variance design (named explicitly, not
+    resolved by the best-design rule: the three are the same criterion run by each surrogate), drawn solid; each
+    system's reconstructor on the shared reference design (random) is drawn lighter and thinner. Row 3 is E2: the share of
+    tasks (x reps) at ``R^2 >= tau`` by each query count, ``tau`` from the dataset's experiment config. A system with no
+    rows in a run (not computed yet) is left out of that column, with a printed note.
+
+    Args:
+        cfg: The ``finetuned_replay`` config.
+        out_dir: Destination directory.
+
+    Returns:
+        Written paths.
+    """
+    blk, datasets = cfg["active_designs"], list(cfg["datasets"])
+    reach_cfg, ref_design = blk["reach"], str(blk["reference_design"])
+    readouts = dict(blk["readouts"])
+    fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(blk["height"])), layout=S.LAYOUT_ENGINE)
+    rows = fig.subfigures(3, 1, height_ratios=[float(h) for h in blk["row_heights"]])
+    axes = [np.atleast_1d(row.subplots(1, len(datasets))) for row in rows]                   # [row][dataset]
+    for j, d in enumerate(datasets):
+        run = str(d["run"])
+        steps = _replay_steps(run, list(readouts.values()))
+        series, systems = [], []
+        for spec in blk["systems"]:
+            recon, design = str(spec["reconstructor"]), str(spec["design"])
+            if not _has_rows(steps, recon, design):
+                _note_absent(run, recon, design)
+                continue
+            label = steps.loc[(steps["reconstructor"] == recon) & (steps["design"] == design), "design_label"].unique()
+            systems.append({"reconstructor": recon, "design_label": str(label[0]), "design": design})
+            series.append({"reconstructor": recon, "design": design, "design_label": str(label[0]), "linestyle": "-",
+                           "legend": S.PAPER_REPLAY_ACTIVE_LEGEND.format(model=S.model_label(recon), design=design)})
+        for spec in list(systems):                                   # the shared reference of each drawn reconstructor
+            recon = spec["reconstructor"]
+            if _has_rows(steps, recon, ref_design):
+                label = steps.loc[(steps["reconstructor"] == recon) & (steps["design"] == ref_design),
+                                  "design_label"].unique()
+                systems.append({"reconstructor": recon, "design_label": str(label[0]), "design": ref_design})
+                series.append({"reconstructor": recon, "design": ref_design, "design_label": str(label[0]),
+                               "linestyle": "-", "reference": True,
+                               "legend": S.PAPER_REPLAY_REFERENCE_LEGEND.format(model=S.model_label(recon),
+                                                                                design=ref_design)})
+        P.draw_convergence(axes[0][j], steps, series, value=readouts["r2"], ylabel=S.axis_label("r2_all_median"),
+                           ylim=[float(blk["floor"]), 1.0])
+        P.draw_convergence(axes[1][j], steps, series, value=readouts["nrmse"],
+                           ylabel=S.axis_label("rmse_norm_all_median"), ylim=[0.0, None])
+        axes[0][j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
+        tau = declared_tau(d["tau_config"], str(reach_cfg["readout"]))
+        if tau is None:
+            P.placeholder(axes[2][j], S.PAPER_TAU_NOT_DECLARED_TEXT)
+        else:
+            frame = pd.DataFrame(systems)
+            drawn = steps.merge(frame[["reconstructor", "design_label"]], on=["reconstructor", "design_label"])
+            reach = reach_by_system(drawn, frame, str(reach_cfg["readout"]), tau, str(reach_cfg["crossing"]))
+            P.draw_queries_reach(axes[2][j], reach, series, tau=tau, ylim=reach_cfg["ylim"])
+        if j:
+            axes[0][j].set_ylabel("")
+            axes[0][j].tick_params(labelleft=False)
+            axes[2][j].set_ylabel("")
+            axes[2][j].tick_params(labelleft=False)                  # E2's share axis is 0-100 % everywhere
+    _legend(rows[1], [*axes[0], *axes[1]], int(cfg["legend_ncol"]))
+    _letters(cfg, [ax for row in axes for ax in row])
+    return S.save_figure(fig, out_dir, str(blk["name"]), formats=tuple(cfg["formats"]))
+
+
+def render_finetuned_replay(cfg: dict[str, Any], out_dir: str) -> list[str]:
+    """*TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC*.
+
+    Two figures from one config (the finetuned model and its untouched base, four real-recruitment datasets): the
+    random-design comparison (:func:`_render_replay_random`) and the active designs (:func:`_render_replay_active`).
+    Both read the runs' tables only; the finetuned rows may be absent (placeholders, a printed note), so the same
+    command re-renders once the runs have been computed.
+
+    Args:
+        cfg: The config (``datasets`` each ``{run, title, tau_config}``, ``finetuned``, ``untouched``, ``random_design``,
+            ``active_designs``, ``width``, ``letter_xy``, ``legend_ncol``).
+        out_dir: Destination directory.
+
+    Returns:
+        Written paths.
+    """
+    S.apply_style()
+    return _render_replay_random(cfg, out_dir) + _render_replay_active(cfg, out_dir)
+
+
+# ---------------------------------------------------------------------------
+# hbMEP-style comparison on the hbMEP rat data
+# ---------------------------------------------------------------------------
+def render_hbmep_style_comparison(cfg: dict[str, Any], out_dir: str) -> list[str]:
+    """*hbMEP-style comparison on the hbMEP rat data*: per run, the paper-style ELPD panels and example fits.
+
+    Writes into each run's own ``figures/<preview_dir>/`` (the figures belong to the run, so ``out_dir`` is not used):
+    ``<name>_elpd`` (:func:`~pfns4neurostim.visualization.bed_reconstruction.plot_elpd_hbmep_style`) and, under
+    ``<examples_dir>/``, the example fits in the hbMEP illustration style at the tasks the declared percentile rule picks
+    (:func:`~pfns4neurostim.experiments.bed_reconstruction_figures.select_example_tasks`). The run's own
+    ``reconstruction_illustration`` folder is never touched. A model with no rows in the run (the finetuned one, before
+    it has been run) is left out, with a printed note. The example fits refit the models on CPU (run the command with
+    ``CUDA_VISIBLE_DEVICES`` empty) and the hbMEP comparators need the ``pfns4neurostim-hbmep`` environment.
+
+    Args:
+        cfg: The config (``datasets`` each ``{run, title}``, ``preview_dir``, ``examples_dir``, ``elpd``,
+            ``illustration``).
+        out_dir: Unused.
+
+    Returns:
+        Written paths.
+    """
+    from ..visualization import bed_reconstruction as bviz  # noqa: PLC0415
+    from .bed_reconstruction_figures import write_illustrations  # noqa: PLC0415
+
+    S.apply_style()
+    written: list[str] = []
+    for d in cfg["datasets"]:
+        run = str(d["run"])
+        tables = os.path.join(run, "tables")
+        present = set(pd.read_csv(os.path.join(tables, "cells.csv"), usecols=["reconstructor"])["reconstructor"])
+        for model in [*cfg["elpd"]["rows"], *cfg["illustration"]["reconstructors"]]:
+            if model not in present:
+                print(f"[paper_figures] {run}: no {model} rows yet; left out of the hbMEP-style figures.", flush=True)
+        preview = os.path.join(run, "figures", str(cfg["preview_dir"]))
+        elpd_blk = cfg["elpd"]
+        fig = bviz.plot_elpd_hbmep_style(
+            pd.read_csv(os.path.join(tables, "elpd.csv")), rows=[m for m in elpd_blk["rows"] if m in present],
+            snapshots=list(elpd_blk["snapshots"]), snapshot_key=str(elpd_blk["snapshot_key"]),
+            group=str(elpd_blk["group"]), n_sem=float(elpd_blk["n_sem"]))
+        written += S.save_figure(fig, preview, f"{cfg['name']}_elpd", formats=tuple(cfg["formats"]))
+        with open(os.path.join(run, "config.yaml"), encoding="utf-8") as fh:
+            resolved = yaml.safe_load(fh)
+        block = {**cfg["illustration"],
+                 "reconstructors": [m for m in cfg["illustration"]["reconstructors"] if m in present]}
+        written += write_illustrations(run, resolved, block, tuple(cfg["formats"]),
+                                       out_dir=os.path.join(preview, str(cfg["examples_dir"])))
+    return written
+
+
+# ---------------------------------------------------------------------------
 # Drift forecast with fewer stimulations per window
 # ---------------------------------------------------------------------------
 def render_drift_context_sensitivity(cfg: dict[str, Any], out_dir: str) -> list[str]:
@@ -557,6 +795,10 @@ KINDS: dict[str, tuple[Callable[[dict[str, Any], str], list[str]], frozenset[str
     "active_reconstruction": (render_active_reconstruction, frozenset({
         "recruitment", "interactions", "datasets", "best_design", "convergence", "reach", "width",
         "height", "row_heights", "letter_xy", "legend_ncol"})),
+    "finetuned_replay": (render_finetuned_replay, frozenset({
+        "datasets", "finetuned", "untouched", "random_design", "active_designs", "width", "letter_xy", "legend_ncol"})),
+    "hbmep_style_comparison": (render_hbmep_style_comparison, frozenset({
+        "datasets", "preview_dir", "examples_dir", "elpd", "illustration"})),
     "drift_context_sensitivity": (render_drift_context_sensitivity, frozenset({"run", "data_root"})),
 }
 

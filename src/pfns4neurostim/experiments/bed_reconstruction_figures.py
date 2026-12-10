@@ -31,6 +31,14 @@ scored step; a fixed design is drawn at its full size only), ``reconstructors`` 
 coverage, null = none), ``bands_2d``, ``dense_points``, ``check_atol``, ``device`` and ``workers`` (processes, one task
 at a time each).
 
+**Optional illustration keys** (user, 2026-12-09; absent = the rendering above, unchanged): ``style`` (``default``, or
+``hbmep``: one panel per model and snapshot in the style of the hbMEP paper, queried pulses grey, other pulses pale, a
+black mean and a grey band; :func:`~pfns4neurostim.visualization.bed_reconstruction.plot_reconstruction_illustration_hbmep`)
+and ``examples`` (the tasks drawn are those at declared percentiles of one reconstructor's final readout on one design and
+repetition, :func:`select_example_tasks`; replaces the ``max_tasks`` slice, which must then be null). The ``out_dir``
+argument of :func:`write_illustrations` redirects the figures (and the stale-figure clearing) to another folder, so a
+preview never touches the run's own illustrations.
+
 **ELPD** (``figures.elpd``, user 2026-12-01, after Tyagi et al. 2025): per active cell and snapshot fraction, the log
 density of every recorded trial not used in the fit (:mod:`~pfns4neurostim.evaluation.predictive_density`), stored as
 ``tables/elpd.csv`` (reused while its model versions, snapshot fractions, floor and density rule match the run) and
@@ -71,12 +79,15 @@ __all__ = [
     "ILLUSTRATION_DIR",
     "CANDIDATES_FILE",
     "ILLUSTRATION_KEYS",
+    "ILLUSTRATION_OPTIONAL_KEYS",
     "ELPD_KEYS",
     "ELPD_TABLE",
     "SNAPSHOT_TOKENS",
     "ALL_DESIGNS",
     "validate_illustration",
     "validate_elpd",
+    "validate_examples",
+    "select_example_tasks",
     "illustration_file",
     "design_dir",
     "resolve_snapshots",
@@ -96,6 +107,8 @@ CANDIDATES_FILE: str = "candidates.csv"
 ILLUSTRATION_KEYS: frozenset[str] = frozenset({
     "designs", "reps", "max_tasks", "snapshots", "reconstructors", "interval", "bands_2d", "layout_2d",
     "dense_points", "check_atol", "device", "workers"})
+#: Keys of the ``figures.illustration`` block that may be absent (absent = the default style, the ``max_tasks`` slice).
+ILLUSTRATION_OPTIONAL_KEYS: frozenset[str] = frozenset({"style", "examples"})
 #: Keys of the ``figures.elpd`` block (all required).
 ELPD_KEYS: frozenset[str] = frozenset({"snapshots", "designs", "device", "workers", "floor_nats"})
 #: The ELPD design selections.
@@ -137,9 +150,18 @@ def validate_illustration(block: Mapping[str, Any], designs: Sequence[Mapping[st
     """
     if not isinstance(block, Mapping):
         raise ValueError(f"{where}: figures.illustration must be a mapping.")
-    unknown, missing = set(block) - ILLUSTRATION_KEYS, ILLUSTRATION_KEYS - set(block)
+    unknown = set(block) - ILLUSTRATION_KEYS - ILLUSTRATION_OPTIONAL_KEYS
+    missing = ILLUSTRATION_KEYS - set(block)
     if unknown or missing:
         raise ValueError(f"{where}: figures.illustration unknown key(s) {sorted(unknown)}, missing {sorted(missing)}.")
+    if block.get("style", "default") not in style.BED_ILLUSTRATION_STYLES:
+        raise ValueError(f"{where}: figures.illustration.style must be one of {list(style.BED_ILLUSTRATION_STYLES)}.")
+    if block.get("style") == "hbmep" and block["interval"] is None:
+        raise ValueError(f"{where}: figures.illustration.style hbmep draws a predictive band; set interval.")
+    if block.get("examples") is not None:
+        validate_examples(block["examples"], designs, reconstructors, where)
+        if block["max_tasks"] is not None:
+            raise ValueError(f"{where}: figures.illustration.examples selects the tasks; max_tasks must be null.")
     if block["designs"] != ALL_DESIGNS:
         known = {str(d["name"]) for d in designs}
         known |= {f"{d['name']}:{m}" for d in designs if d.get("kind") == "active" for m in (d.get("models") or [])}
@@ -169,6 +191,93 @@ def validate_illustration(block: Mapping[str, Any], designs: Sequence[Mapping[st
     if int(block["dense_points"]) < 2 or float(block["check_atol"]) < 0.0:
         raise ValueError(f"{where}: figures.illustration needs dense_points >= 2 and check_atol >= 0.")
     _check_device_workers(block, "illustration", where)
+
+
+def validate_examples(block: Mapping[str, Any], designs: Sequence[Mapping[str, Any]], reconstructors: Sequence[str],
+                      where: str) -> None:
+    """Check a ``figures.illustration.examples`` block (the example-task rule of :func:`select_example_tasks`).
+
+    Args:
+        block: The block: ``design_label``, ``reconstructor``, ``rep``, ``readout``, ``percentiles``.
+        designs: The config's design blocks.
+        reconstructors: The config's reconstructors.
+        where: Config path, for the messages.
+
+    Raises:
+        ValueError: On a missing / unknown key, a design label or reconstructor the run does not declare, a negative
+            repetition, an empty readout name or percentiles that are not distinct numbers in [0, 100].
+    """
+    if not isinstance(block, Mapping):
+        raise ValueError(f"{where}: figures.illustration.examples must be a mapping or null.")
+    unknown, missing = set(block) - set(style.BED_EXAMPLE_KEYS), set(style.BED_EXAMPLE_KEYS) - set(block)
+    if unknown or missing:
+        raise ValueError(f"{where}: figures.illustration.examples unknown key(s) {sorted(unknown)}, "
+                         f"missing {sorted(missing)}.")
+    labels = {str(d["name"]) for d in designs}
+    labels |= {f"{d['name']}:{m}" for d in designs if d.get("kind") == "active" for m in (d.get("models") or [])}
+    if str(block["design_label"]) not in labels:
+        raise ValueError(f"{where}: figures.illustration.examples.design_label {block['design_label']!r} is not a "
+                         f"design name or label ({sorted(labels)}).")
+    if block["reconstructor"] not in set(reconstructors):
+        raise ValueError(f"{where}: figures.illustration.examples.reconstructor {block['reconstructor']!r} is not "
+                         f"one of {list(reconstructors)}.")
+    if isinstance(block["rep"], bool) or not isinstance(block["rep"], int) or block["rep"] < 0:
+        raise ValueError(f"{where}: figures.illustration.examples.rep must be a non-negative integer.")
+    if not isinstance(block["readout"], str) or not block["readout"]:
+        raise ValueError(f"{where}: figures.illustration.examples.readout must be a cells.csv column name.")
+    pct = list(block["percentiles"] or [])
+    if (not pct or any(isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= float(p) <= 100.0
+                       for p in pct) or len(set(pct)) != len(pct)):
+        raise ValueError(f"{where}: figures.illustration.examples.percentiles must be distinct numbers in [0, 100].")
+
+
+def select_example_tasks(cells: pd.DataFrame, examples: Mapping[str, Any]) -> pd.DataFrame:
+    """The example tasks of a run: those at declared percentiles of one reconstructor's readout on one design.
+
+    The rule is fixed before anything is plotted. For ``examples`` = ``{design_label, reconstructor, rep, readout,
+    percentiles}``: take that reconstructor's ``readout`` (a ``cells.csv`` column, one value per task at the given
+    repetition) on that design; for each percentile ``q`` (``numpy.percentile``, linear interpolation) pick the task whose
+    value is nearest to it. A task already chosen for an earlier percentile is skipped, the next nearest taking its place;
+    ties go to the lexicographically smaller task id, so the selection is deterministic.
+
+    Args:
+        cells: ``tables/cells.csv`` of a run.
+        examples: The rule (see :func:`validate_examples`).
+
+    Returns:
+        One row per percentile, in the declared order: ``percentile``, ``task_id``, ``value`` (the task's readout),
+        ``target`` (the percentile of the readout over tasks).
+
+    Raises:
+        ValueError: If the rule's column is absent, it selects no task, a task has a non-finite value, or there are fewer
+            tasks than percentiles.
+    """
+    readout = str(examples["readout"])
+    if readout not in cells.columns:
+        raise ValueError(f"examples.readout {readout!r} is not a column of the cells table.")
+    mine = cells[(cells["design_label"].astype(str) == str(examples["design_label"]))
+                 & (cells["reconstructor"].astype(str) == str(examples["reconstructor"]))
+                 & (cells["rep"].astype(int) == int(examples["rep"]))]
+    if mine.empty:
+        raise ValueError(f"no cell of {examples['reconstructor']} on design {examples['design_label']!r} at rep "
+                         f"{examples['rep']} to select example tasks from.")
+    per_task = mine.groupby("task_id")[readout].mean().sort_index()           # one value per task
+    values = per_task.to_numpy(dtype=float)                                     # [n_tasks]
+    if not np.isfinite(values).all():
+        raise ValueError(f"examples.readout {readout!r} has non-finite values on the selecting cells.")
+    pct = [float(p) for p in examples["percentiles"]]
+    if len(per_task) < len(pct):
+        raise ValueError(f"{len(per_task)} task(s) cannot give {len(pct)} distinct example tasks.")
+    taken: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for q in pct:
+        target = float(np.percentile(values, q))
+        order = np.lexsort((np.arange(len(values)), np.abs(values - target)))   # nearest first; ties: task-id order
+        pick = next(i for i in order if str(per_task.index[i]) not in taken)
+        taken.add(str(per_task.index[pick]))
+        out.append({"percentile": q, "task_id": str(per_task.index[pick]), "value": float(values[pick]),
+                    "target": target})
+    return pd.DataFrame(out)
 
 
 def validate_elpd(block: Mapping[str, Any] | None, where: str) -> None:
@@ -389,7 +498,10 @@ def _selected(cells: pd.DataFrame, block: Mapping[str, Any], task_order: Sequenc
     reps = {int(r) for r in (block["reps"] or [])}
     combos = combos[(combos["design_kind"] == "fixed") | combos["rep"].astype(int).isin(reps)]
     tasks = [t for t in task_order if t in set(combos["task_id"])]
-    if block["max_tasks"] is not None:
+    if block.get("examples") is not None:                    # the declared percentile rule replaces the slice
+        chosen = list(select_example_tasks(cells, block["examples"])["task_id"])
+        tasks = [t for t in chosen if t in set(combos["task_id"])]
+    elif block["max_tasks"] is not None:
         tasks = tasks[: int(block["max_tasks"])]
     rank = {t: i for i, t in enumerate(tasks)}
     combos = combos[combos["task_id"].isin(tasks)].copy()
@@ -506,8 +618,9 @@ def _illustrate_task(job: dict[str, Any]) -> tuple[list[str], list[dict[str, Any
                                  layout_2d=job["layout_2d"])
         sub = design_dir(grp["design"])
         stem = illustration_file(task_id, grp["rep"])
-        written += style.save_figure(viz.plot_reconstruction_illustration(ill), os.path.join(job["idir"], sub), stem,
-                                     formats=job["formats"])
+        draw = viz.plot_reconstruction_illustration_hbmep if job["style"] == "hbmep" else \
+            viz.plot_reconstruction_illustration
+        written += style.save_figure(draw(ill), os.path.join(job["idir"], sub), stem, formats=job["formats"])
         row: dict[str, Any] = {"task_id": task_id, "design": grp["design"], "rep": grp["rep"],
                                "design_kind": grp["design_kind"], **dict(task.meta), "n_sites": task.n_sites,
                                "n_heldout": int(split.held_out.size),
@@ -520,7 +633,9 @@ def _illustrate_task(job: dict[str, Any]) -> tuple[list[str], list[dict[str, Any
             row[f"design_label_{r}"] = label
             row[f"final_rmse_norm_all_{r}"] = float(mine["final_rmse_norm_all"].iloc[0])
             row[f"auc_rmse_norm_all_{r}"] = float(mine["auc_rmse_norm_all"].iloc[0])
-        row["file"] = f"{ILLUSTRATION_DIR}/{sub}/{stem}.{job['formats'][0]}"      # relative to figures/
+        if job["example_percentiles"]:
+            row["example_percentile"] = job["example_percentiles"][task_id]
+        row["file"] = f"{job['rel_dir']}/{sub}/{stem}.{job['formats'][0]}"        # relative to figures/
         rows_out.append(row)
         print(f"[bed_reconstruction] illustration {sub}/{stem}", flush=True)
     return written, rows_out
@@ -563,7 +678,7 @@ def _checked_recons(run_dir: str, raw: Mapping[str, Any], run_meta: Mapping[str,
 
 
 def write_illustrations(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, Any] | None,
-                        formats: Sequence[str]) -> list[str]:
+                        formats: Sequence[str], out_dir: str | None = None) -> list[str]:
     """Rebuild the illustrations and ``candidates.csv`` of a run (no-op when ``block`` is None).
 
     Args:
@@ -571,6 +686,9 @@ def write_illustrations(run_dir: str, resolved: Mapping[str, Any], block: Mappin
         resolved: The run's ``config.yaml`` (with its ``resolved`` block).
         block: The ``figures.illustration`` selection, or None to leave the folder untouched.
         formats: Figure formats.
+        out_dir: Folder to write into (and to clear of stale figures) instead of
+            ``<run_dir>/figures/reconstruction_illustration``, e.g. a preview folder under ``figures/``; the run's own
+            illustrations are then never touched.
 
     Returns:
         Written paths.
@@ -583,7 +701,7 @@ def write_illustrations(run_dir: str, resolved: Mapping[str, Any], block: Mappin
     raw = copy.deepcopy(dict(resolved))
     run_meta = raw.pop("resolved", {}) or {}
     validate_illustration(block, raw["designs"], raw["reconstructors"], os.path.join(run_dir, "config.yaml"))
-    idir = os.path.join(run_dir, "figures", ILLUSTRATION_DIR)
+    idir = os.path.join(run_dir, "figures", ILLUSTRATION_DIR) if out_dir is None else out_dir
     os.makedirs(idir, exist_ok=True)
     _clear_illustrations(idir, formats)
     if not block["designs"]:
@@ -595,7 +713,12 @@ def write_illustrations(run_dir: str, resolved: Mapping[str, Any], block: Mappin
                                                     dict.fromkeys(tables["cells"]["task_id"])))
     if combos.empty:
         return []
+    example_percentiles = ({str(r.task_id): float(r.percentile)
+                            for r in select_example_tasks(tables["cells"], block["examples"]).itertuples()}
+                           if block.get("examples") is not None else {})
     common = {"snapshots": list(block["snapshots"]), "recons": recons, "idir": idir, "formats": tuple(formats),
+              "style": str(block.get("style", "default")), "example_percentiles": example_percentiles,
+              "rel_dir": os.path.relpath(idir, os.path.join(run_dir, "figures")).replace(os.sep, "/"),
               "coverage": None if block["interval"] is None else float(block["interval"]),
               "bands_2d": bool(block["bands_2d"]), "layout_2d": str(block["layout_2d"]),
               "dense_points": int(block["dense_points"]),

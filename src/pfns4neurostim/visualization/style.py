@@ -834,6 +834,7 @@ AXIS_LABELS: dict[str, str] = {
     "r2_all": "$R^2$, all sites",
     # Archival-paper drafts (2026-12-03): *Active reconstruction (BED)* and the stress-regime schematics.
     "r2_all_median": "$R^2$, all sites\n(median, IQR over tasks)",
+    "rmse_norm_all_median": "nRMSE, all sites\n(median, IQR over tasks)",
     "n_queries_wrapped": "Queries\n(incl. $n_\\mathrm{init}$)",   # two lines: six dataset columns at double width
     "r2_reach_share": "Tasks at $R^2 \\geq \\tau$ (%)\n(tasks x reps, first crossing)",
     "sites_by_ground_truth": "Electrodes (sorted by ground truth)",
@@ -992,6 +993,18 @@ AXIS_LABELS: dict[str, str] = {
     "breakdown_point": "Pooled breakdown point (95% channel-bootstrap CI)",
     "recommended_regret_median_level_mean": "Recommended-site regret (norm. GT range)\n(median over channels, mean over levels)",
     "cvar10_level_mean": "CVaR$_{10\\%}$ of recommended regret\n(mean over levels)",
+    # Finetuning on the synthetic recruitment prior (2026-12-09).
+    "ft_tasks_seen_k": "Training tasks seen (thousands)",
+    "ft_validation_loss": "Validation loss\n(nats per observation)",
+    "ft_train_loss": "Training loss\n(nats per observation)",
+    "ft_l2sp_penalty": "L2-SP penalty\n(pull to the pretrained weights)",
+    "ft_grad_norm": "Gradient norm\n(before clipping)",
+    "ft_context_size": "Observations in the context",
+    "ft_r2": "$R^2$ on the observations",
+    "ft_elpd": "ELPD\n(nats per observation)",
+    "ft_threshold_err": "Threshold error\n(norm. intensity range)",
+    "ft_half_max_err": "Half-maximal error\n(norm. intensity range)",
+    "ft_r2_true": "$R^2$ against the true curve",
 }
 
 #: Linestyle of each embedding readout (B1 Step 3; BETA 2026-10-21). Readouts are told apart by linestyle so that
@@ -1278,6 +1291,37 @@ PRIOR_CHECK_HIST_BINS: int = 20
 PRIOR_CHECK_CURVE_ALPHA: float = FAINT_ALPHA
 PRIOR_CHECK_HIST_ALPHA: float = 0.5
 
+# --- *Finetuning on the synthetic recruitment prior* (``visualization/recruitment_prior.py``; user, 2026-12-09) -------
+#: Axis strings of the training-curve and test-metric panels (``axis_label`` keys).
+#: Panel titles of the training-curve figure; ``{window}`` = rolling-mean window (steps), ``{n}`` = validation tasks.
+FINETUNE_CURVE_TITLES: dict[str, str] = {
+    "validation": "Synthetic validation loss ({n} tasks)",
+    "train": "Training loss ({window}-step rolling mean)",
+    "penalty": "L2-SP penalty",
+    "grad_norm": "Gradient norm ({window}-step rolling mean)",
+}
+#: Legend text of a learning-rate run, of the untouched reference line and of the best-checkpoint star.
+FINETUNE_RUN_LABEL: str = "Learning rate {tag}"
+FINETUNE_UNTOUCHED_LABEL: str = "{model} (untouched)"
+FINETUNE_BEST_LABEL: str = "Best checkpoint"
+#: Training-task counts are drawn in thousands; the star of the best checkpoint is this times the marker size.
+FINETUNE_TASKS_UNIT: float = 1000.0
+FINETUNE_BEST_MARKER: str = "*"
+FINETUNE_BEST_SIZE: float = 3.0
+FINETUNE_BEST_EDGE_WIDTH: float = 0.4
+#: Panel title of the synthetic-test figure by the statistic the panel is read with (``figures.test_metrics`` of the
+#: experiment config; a CI is the percentile-bootstrap CI of that statistic over tasks).
+FINETUNE_TEST_STATISTIC_TITLES: dict[str, str] = {"mean": "Mean over tasks", "median": "Median over tasks"}
+#: Footnote of the synthetic-test figure: what the bands are and what was excluded.
+FINETUNE_TEST_NOTE: str = ("Held-out synthetic test set, {n} tasks per context size; bands: {level:.0%} percentile "
+                           "bootstrap CI over tasks; tasks without a defined error are excluded from that panel")
+FINETUNE_CONTEXT_MARKER: str = "o"
+#: Panel height / width of the two finetuning figures (a 2 x 2 and a 2 x 3 grid at double width).
+FINETUNE_CURVE_PANEL_ASPECT: float = 0.62
+FINETUNE_TEST_PANEL_ASPECT: float = 0.7
+#: Where the footnote sits in the legend panel (axes fraction, centred, bottom-aligned).
+FINETUNE_NOTE_XY: tuple[float, float] = (0.5, 0.0)
+
 #: Titles of the BED screening views (plan: docs/ideas/bed-dataset-screening-views.md), one per figure file.
 BED_VIEW_TITLES: dict[str, str] = {
     "D1": "Coverage",
@@ -1478,6 +1522,75 @@ BED_ILLUSTRATION_TEXT: dict[str, str] = {
     "measured_surface": "Measured (site target)",
     "surface_score": "nRMSE (all sites) {rmse:.2f}",
 }
+
+# --- hbMEP-paper style comparison (Tyagi et al. 2025, their model-comparison and example-fit panels; user, 2026-12-09) -----
+#: ELPD panels: a black circle = mean ELPD +/- SEM of each model, a grey triangle = mean paired difference from the best model
+#: +/- the SE of that difference; a triangle is filled when the difference is at least ``n_sem`` standard errors.
+BED_HBMEP_MEAN_COLOR: str = OUTLINE_COLOR
+BED_HBMEP_DELTA_COLOR: str = NEUTRAL_GREY
+BED_HBMEP_MEAN_MARKER: str = "o"
+BED_HBMEP_DELTA_MARKER: str = "^"
+BED_HBMEP_ELPD_PANEL_TITLES: dict[str, str] = {
+    "mean": "ELPD, mean $\\pm$ SEM",
+    "delta": "Difference from the best,\nmean $\\pm$ SE of the difference",
+}
+#: Title of a snapshot's pair of panels (``{t}`` = queries made, ``{total}`` = the budget).
+BED_HBMEP_ELPD_SNAPSHOT_TITLE: str = "{t} of {total} queries (n = {n} cells)"
+BED_HBMEP_ELPD_XLABELS: dict[str, str] = {
+    "mean": "ELPD\n(nats per held-out trial)",
+    "delta": "Best minus model\n(nats per held-out trial)",
+}
+BED_HBMEP_CLEAR_LABEL: str = "$\\Delta\\mu \\geq {n_sem:g}\\,\\Delta\\mathrm{{sem}}$"
+BED_HBMEP_NOT_CLEAR_LABEL: str = "$\\Delta\\mu < {n_sem:g}\\,\\Delta\\mathrm{{sem}}$"
+BED_HBMEP_ELPD_NOTE: str = ("Held-out-trial predictive density at a prefix of the random design (not PSIS-LOO); "
+                            "the unit of replication is a task x repetition cell")
+#: Panel height / width per drawn row of the hbMEP-style ELPD figure, and its width token by number of snapshots.
+BED_HBMEP_ELPD_ROW_ASPECT: float = 0.22
+BED_HBMEP_ELPD_WIDTHS: dict[int, str] = {1: "onehalf", 2: "wide"}
+BED_HBMEP_ELPD_WIDTH_DEFAULT: str = "full"
+#: Example fits (illustration style ``hbmep``): queried pulses in a dark grey, the other recorded pulses pale, a black
+#: predictive mean and a grey band; one panel per model (columns) and snapshot (rows).
+BED_HBMEP_QUERIED_COLOR: str = CALIBRATION_TARGET_COLOR
+BED_HBMEP_UNQUERIED_COLOR: str = "#D9D9D9"
+BED_HBMEP_MEAN_LINE_COLOR: str = OUTLINE_COLOR
+BED_HBMEP_BAND_COLOR: str = NEUTRAL_GREY
+BED_HBMEP_BAND_ALPHA: float = 0.35
+BED_HBMEP_QUERIED_SIZE: float = 1.3
+BED_HBMEP_UNQUERIED_SIZE: float = 0.9
+BED_HBMEP_PANEL_ASPECT: float = 0.8
+BED_HBMEP_LEGEND_ROW_HEIGHT: float = 0.17
+BED_HBMEP_TITLE_HEIGHT: float = 0.45
+BED_HBMEP_TEXT: dict[str, str] = {
+    "queried": "Queried pulses",
+    "unqueried": "Other recorded pulses",
+    "mean": "Predictive mean",
+    "band": "{c:.0f} % predictive interval",
+    "score": "nRMSE {rmse:.2f}",
+    "row": "{t} of {total} queries",
+}
+#: ``figures.illustration.style`` values: the existing multi-model overlay and the hbMEP-paper style.
+BED_ILLUSTRATION_STYLES: tuple[str, ...] = ("default", "hbmep")
+#: Example-task rule of ``figures.illustration.examples`` (tasks at percentiles of a reconstructor's final readout on a
+#: design): the keys it needs, all required.
+BED_EXAMPLE_KEYS: tuple[str, ...] = ("design_label", "reconstructor", "rep", "readout", "percentiles")
+
+# --- *TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC* ---------------
+#: (``visualization/paper.py``, ``experiments/paper_figures.py``; user, 2026-12-09). The shaded band marks the query counts
+#: the go / no-go read-out is taken at; the paired-difference row draws two metrics, offset horizontally, one marker each.
+PAPER_REPLAY_WINDOW_ALPHA: float = 0.12
+PAPER_REPLAY_PAIRED_YLABEL: str = "Difference from {other}\n(median, {level:.0%} CI)"
+PAPER_REPLAY_PAIRED_LABELS: dict[str, str] = {"r2": "$R^2$ (> 0: {model} better)", "nrmse": "nRMSE (< 0: {model} better)"}
+PAPER_REPLAY_PAIRED_MARKERS: dict[str, str] = {"r2": "o", "nrmse": "s"}
+PAPER_REPLAY_PAIRED_OFFSET: float = 0.12
+PAPER_REPLAY_ELPD_YLABEL: str = "ELPD, mean $\\pm$ SEM\n(nats per held-out trial)"
+PAPER_REPLAY_ELPD_XLABEL: str = "Share of the query budget (%)"
+PAPER_REPLAY_ELPD_PERCENT: float = 100.0
+#: Panel text where a dataset has no row of the finetuned model yet (the run has not been reconstructed with it).
+PAPER_REPLAY_NO_ROWS_TEXT: str = "no {model}\nrows yet"
+#: Legend texts: one per model of the random-design figure; best own design and shared reference of the active figure.
+PAPER_REPLAY_MODEL_LEGEND: str = "{model}"
+PAPER_REPLAY_ACTIVE_LEGEND: str = "{model}, {design}"
+PAPER_REPLAY_REFERENCE_LEGEND: str = "{model}, {design} design"
 
 # --- BED E2: queries to a reconstruction threshold (``visualization/bed_threshold.py``; user, 2026-12-04) ------------
 #: Sub-folder of ``figures/`` of the E2 figures.

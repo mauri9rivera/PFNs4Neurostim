@@ -7,6 +7,7 @@
 #   python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml
 #   python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetune_recruitment_mvp.yaml --set finetune.learning_rate=3.0e-7
 #   python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetune_recruitment_mvp.yaml --set evaluate.checkpoint=<path to best.ckpt>
+#   python -m pfns4neurostim finetune_recruitment figures --config configs/experiment/finetune_recruitment_mvp.yaml
 # Add --overwrite to replace existing shards (generate), an existing run's checkpoints (finetune) or an evaluation (evaluate).
 #
 # LEARNING RATE. learning_rate has no default anywhere in code; it is one value per run. 1.0e-6 is the middle of the
@@ -18,6 +19,12 @@
 #   rectified-logistic only, no beyond-range curves, test_seed 44), so its shards sit in their own <generator_id> folder.
 #   `evaluate` scores every model of evaluate.models with the same code (adding gp_mll is a config change only) and writes
 #   tidy.csv + summary.csv under <run_dir>/evaluate/. There is no pass/fail margin: the table is the result.
+#
+# FIGURES (user, 2026-12-09): `figures` draws *Finetuning on the synthetic recruitment prior* from the finished runs' logs and
+#   evaluate/summary.csv (nothing is recomputed) into <output_root>/<generator_id>/<figures.output_dir>/. The statistic each
+#   test-metric panel is read with was declared here before the figure was drawn: the median for R^2 (heavy lower tail, and
+#   r2_true can still be large and negative above flat_signal_tolerance, user 2026-12-09), the mean for ELPD and the two
+#   crossing errors (the summary's own CI of that statistic is drawn). The run folders are the Step 7 sweep.
 #
 # Who chose what:
 #   * user, Step 5 settings 2026-12-07: one pass over about 100,000 tasks, no epochs (n_passes 1); 2 estimators to train
@@ -73,3 +80,13 @@ evaluate:                           # `evaluate` subcommand (plan Step 7); see E
   device: cuda                      # GPU on Mila or Narval; --set evaluate.device=cpu for a local run
   max_tasks: null                   # null = all test tasks; a smoke run sets a multiple of 6
   log_every_tasks: 500              # progress line interval (first principles)
+
+figures:                            # `figures` subcommand (user, 2026-12-09); see FiguresConfig in experiments/finetune_recruitment.py
+  runs: {"lr_3.0e-7": "3.0e-7", "lr_1.0e-6": "1.0e-6", "lr_1.0e-5": "1.0e-5"}   # run folder -> legend text, drawing order (the Step 7 sweep, scripts/_recruitment_step7.sh); quoted: YAML reads 3.0e-7 as a number
+  untouched_model: tabpfn_v2_5      # reference line and rows (identical in every run; checked)
+  finetuned_model: tabpfn_v2_5_rcft # shade anchor and the rows of each run
+  smoothing_window: 100             # rolling mean of the training loss and gradient norm, in kept steps (first principles: about 1,600 tasks)
+  smoothing_min_periods: 25         # observations a window needs before it is drawn
+  context_sizes: [5, 8, 10, 12, 20, 30]   # the test generator's fixed sizes
+  test_metrics: {r2: median, elpd: mean, threshold_err: mean, half_max_err: mean, r2_true: median}   # statistic each panel is read with
+  output_dir: figures               # <output_root>/<generator_id>/figures/

@@ -27,7 +27,8 @@ from . import style
 __all__ = ["plot_error_curves", "target_reach", "plot_target_reach", "paired_differences",
            "plot_paired_differences", "plot_calibration", "deployment_view", "plot_design_matrix", "design_display_label", "ReconSnapshot", "ReconIllustration",
            "plot_reconstruction_illustration", "interval_z",
-           "response_reference", "as_percent_of_max", "elpd_differences", "plot_elpd"]
+           "response_reference", "as_percent_of_max", "elpd_differences", "plot_elpd", "plot_elpd_hbmep_style",
+           "split_queried_trials", "plot_reconstruction_illustration_hbmep"]
 
 #: Quantiles of the band / whiskers around the median.
 _IQR: tuple[float, float] = (0.25, 0.75)
@@ -857,4 +858,200 @@ def plot_elpd(elpd: pd.DataFrame, exclude: Sequence[str] = ()):
     if len(floors) == 1:                                                          # the declared rule, on the figure
         title += "\n" + style.BED_ELPD_FLOOR_NOTE.format(floor=float(floors[0]))
     fig.suptitle(title, fontsize=style.FONT_SIZES["title"])
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# hbMEP-paper style (Tyagi et al. 2025; user, 2026-12-09): ELPD panels and example fits
+# ---------------------------------------------------------------------------
+def plot_elpd_hbmep_style(elpd: pd.DataFrame, *, rows: Sequence[str], snapshots: Sequence[float],
+                          snapshot_key: str = "t", group: str = "same", n_sem: float = 3.0):
+    """ELPD of each model and its paired difference from the best, the way the hbMEP paper draws its model comparison.
+
+    One pair of panels per snapshot (a column pair each), one row per model of ``rows`` (top to bottom). Left: a black circle at
+    the model's mean ELPD with +/- 1 SEM whiskers. Right: a grey triangle at the mean difference *best minus model* with +/-
+    1 SE of that paired difference; the triangle is filled when the difference is at least ``n_sem`` of its standard
+    errors (the paper's Delta-mu >= 3 Delta-sem, "clearly worse"), open otherwise. The computation is
+    :func:`pfns4neurostim.analysis.bed_elpd.paired_elpd` (cells paired on (task, rep); the unit of replication is a
+    task x repetition cell). This is our held-out-trial predictive density at a query-count prefix, not the paper's PSIS-LOO.
+
+    Args:
+        elpd: ``tables/elpd.csv`` of a run.
+        rows: Reconstructors drawn, in drawing order (the observed-mean baseline is simply not listed).
+        snapshots: Values of ``snapshot_key`` drawn (each must be in the table).
+        snapshot_key: ``"t"`` (queries made) or ``"frac"`` (fraction of the budget).
+        group: ``elpd.csv`` group (``same`` = the shared random design).
+        n_sem: Multiple of its standard error that makes a difference clear.
+
+    Returns:
+        The figure.
+
+    Raises:
+        ValueError: As :func:`~pfns4neurostim.analysis.bed_elpd.paired_elpd`.
+    """
+    from ..analysis.bed_elpd import paired_elpd  # noqa: PLC0415 - keeps the viz import graph unchanged
+
+    table = paired_elpd(elpd, rows=rows, snapshots=snapshots, snapshot_key=snapshot_key, group=group, n_sem=n_sem)
+    total = int(elpd.loc[elpd["group"] == group, "t"].max())
+    n_snap = len(snapshots)
+    width = style.BED_HBMEP_ELPD_WIDTHS.get(n_snap, style.BED_HBMEP_ELPD_WIDTH_DEFAULT)
+    fig, axes = style.figure(width, ncols=2 * n_snap, squeeze=False, sharey=True,
+                             panel_aspect=style.BED_HBMEP_ELPD_ROW_ASPECT * max(len(rows), 1),
+                             layout=style.LAYOUT_ENGINE)
+    y = np.arange(len(rows))[::-1]                                                   # [R] first row at the top
+    kinds = ("mean", "delta")
+    for k, snapshot in enumerate(snapshots):
+        here = table[table["snapshot"] == float(snapshot)].set_index("reconstructor")
+        head = style.BED_HBMEP_ELPD_SNAPSHOT_TITLE.format(t=int(here["t"].iloc[0]), total=total, n=int(here["n"].iloc[0]))
+        for j, kind in enumerate(kinds):
+            ax = axes[0, 2 * k + j]
+            for yi, recon in zip(y, rows):
+                r = here.loc[recon]
+                if kind == "mean":
+                    ax.errorbar(r["mean"], yi, xerr=r["sem"], color=style.BED_HBMEP_MEAN_COLOR,
+                                marker=style.BED_HBMEP_MEAN_MARKER, markersize=style.MARKER_SIZE + 1,
+                                linestyle="none", linewidth=style.LINE_WIDTH, capsize=0)
+                else:
+                    ax.errorbar(r["delta"], yi, xerr=r["delta_sem"], color=style.BED_HBMEP_DELTA_COLOR,
+                                marker=style.BED_HBMEP_DELTA_MARKER, markersize=style.MARKER_SIZE + 1,
+                                markerfacecolor=style.BED_HBMEP_DELTA_COLOR if r["clearly_worse"] else "white",
+                                linestyle="none", linewidth=style.LINE_WIDTH, capsize=0)
+            if kind == "delta":
+                ax.axvline(0.0, color=style.OUTLINE_COLOR, linewidth=style.REFERENCE_LINE_WIDTH, zorder=1)
+            ax.set_title(head + "\n" + style.BED_HBMEP_ELPD_PANEL_TITLES[kind], fontsize=style.FONT_SIZES["title"])
+            ax.set_xlabel(style.BED_HBMEP_ELPD_XLABELS[kind])
+    axes[0, 0].set_yticks(y)
+    axes[0, 0].set_yticklabels([style.model_label(r) for r in rows])
+    handles = [
+        mpl.lines.Line2D([], [], linestyle="none", color=style.BED_HBMEP_MEAN_COLOR, marker=style.BED_HBMEP_MEAN_MARKER,
+                         markersize=style.MARKER_SIZE + 1, label=style.BED_HBMEP_ELPD_PANEL_TITLES["mean"]),
+        mpl.lines.Line2D([], [], linestyle="none", color=style.BED_HBMEP_DELTA_COLOR,
+                         marker=style.BED_HBMEP_DELTA_MARKER, markersize=style.MARKER_SIZE + 1,
+                         label=style.BED_HBMEP_CLEAR_LABEL.format(n_sem=n_sem)),
+        mpl.lines.Line2D([], [], linestyle="none", color=style.BED_HBMEP_DELTA_COLOR,
+                         marker=style.BED_HBMEP_DELTA_MARKER, markersize=style.MARKER_SIZE + 1, markerfacecolor="white",
+                         label=style.BED_HBMEP_NOT_CLEAR_LABEL.format(n_sem=n_sem)),
+    ]
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles), frameon=False,
+               fontsize=style.FONT_SIZES["legend"])
+    fig.suptitle(style.BED_HBMEP_ELPD_NOTE, fontsize=style.FONT_SIZES["annotation"])
+    return fig
+
+
+def split_queried_trials(trials: Sequence[np.ndarray], query_sites: np.ndarray, query_values: np.ndarray, t: int
+                         ) -> list[np.ndarray]:
+    """The recorded trials of every site that were NOT among the first ``t`` queries of one design sequence.
+
+    Each queried value is removed once from its site's trials (a site can be queried more than once only when
+    re-querying is on, and then once per query), so what is left are the pulses the model never saw.
+
+    Args:
+        trials: Recorded responses per site (any common unit).
+        query_sites: Site of every query of the sequence, shape [T].
+        query_values: Observed value of every query, shape [T] (the unit of ``trials``).
+        t: Number of leading queries counted as queried.
+
+    Returns:
+        Per site, the unqueried responses (one array per site, possibly empty).
+
+    Raises:
+        ValueError: If ``t`` exceeds the sequence or a queried value is not among its site's recorded trials.
+    """
+    if not 0 <= t <= len(query_sites):
+        raise ValueError(f"t={t} outside [0, {len(query_sites)}].")
+    left = [list(np.asarray(tr, dtype=float)) for tr in trials]
+    for site, value in zip(np.asarray(query_sites)[:t], np.asarray(query_values, dtype=float)[:t]):
+        pool = np.asarray(left[int(site)])
+        if pool.size == 0 or not np.isclose(pool, value, rtol=1e-9, atol=0.0).any():
+            raise ValueError(f"queried value {value!r} is not among the recorded trials of site {int(site)}.")
+        left[int(site)].pop(int(np.argmin(np.abs(pool - value))))
+    return [np.asarray(v, dtype=float) for v in left]
+
+
+def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, model: str, z: float) -> None:
+    """One (model, snapshot) panel in the hbMEP-paper style: queried pulses, other pulses, mean and a grey band."""
+    x_sites, xd = ill.X_sites[:, 0], ill.X_dense[:, 0]                                  # [S], [G]
+    t = snap.t
+    q_sites = np.asarray(ill.query_sites[model], dtype=int)                              # [T]
+    q_vals = np.asarray(ill.query_values[model], dtype=float)                            # [T]
+    unqueried = split_queried_trials(ill.trials, q_sites, q_vals, t)
+    for i, left in enumerate(unqueried):
+        ax.plot(np.full(len(left), x_sites[i]), left, linestyle="", marker="o", color=style.BED_HBMEP_UNQUERIED_COLOR,
+                ms=style.MARKER_SIZE * style.BED_HBMEP_UNQUERIED_SIZE, mew=0, zorder=1)
+    mean, std = np.asarray(snap.mean[model]), np.asarray(snap.std[model])               # [G], [G]
+    ax.fill_between(xd, mean - z * std, mean + z * std, color=style.BED_HBMEP_BAND_COLOR,
+                    alpha=style.BED_HBMEP_BAND_ALPHA, lw=0, zorder=2)
+    ax.plot(x_sites[q_sites[:t]], q_vals[:t], linestyle="", marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
+            ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE, mew=0, zorder=3)
+    ax.plot(xd, mean, color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH, zorder=4)
+    ax.text(style.BED_ILLUSTRATION_TEXT_INSET, 1.0 - style.BED_ILLUSTRATION_TEXT_INSET,
+            style.BED_HBMEP_TEXT["score"].format(rmse=snap.rmse[model]) + _fallback_suffix(snap, model),
+            transform=ax.transAxes, ha="left", va="top", fontsize=style.FONT_SIZES["annotation"], zorder=8,
+            bbox=_TEXT_BOX)
+
+
+def plot_reconstruction_illustration_hbmep(ill: ReconIllustration) -> mpl.figure.Figure:
+    """Example fits in the style of the hbMEP paper: one panel per model (columns) and snapshot (rows).
+
+    Queried pulses (the first t queries of the model's own sequence) are dark grey dots, the other recorded pulses pale
+    dots, the predictive mean a black line and its central interval a grey band (``ill.coverage``; the paper draws 95 %).
+    The all-site nRMSE of the panel's model is written in its corner. Every response is drawn in % of the task's largest
+    recorded response (:func:`as_percent_of_max`); the y range is shared. No ground-truth line and no per-model colour.
+
+    Args:
+        ill: The task, sequence and refitted predictions (1-D task, ``coverage`` set).
+
+    Returns:
+        The figure.
+
+    Raises:
+        NotImplementedError: For a task that is not 1-D.
+        ValueError: If ``ill.coverage`` is None (the style draws a band).
+    """
+    if len(ill.axes) != 1:
+        raise NotImplementedError(f"{ill.task_id}: the hbmep illustration style draws 1-D tasks only ({ill.axes}).")
+    if ill.coverage is None:
+        raise ValueError(f"{ill.task_id}: the hbmep illustration style draws a predictive interval; set interval.")
+    style.apply_style()
+    ill = as_percent_of_max(ill)
+    z = interval_z(ill.coverage)
+    n_rows, n_cols = len(ill.snapshots), len(ill.reconstructors)
+    width = _illustration_width(n_cols)
+    panel_h = width / n_cols * style.BED_HBMEP_PANEL_ASPECT
+    text = style.BED_HBMEP_TEXT
+    fig = plt.figure(figsize=(width, style.BED_HBMEP_LEGEND_ROW_HEIGHT + n_rows * panel_h
+                              + style.BED_HBMEP_TITLE_HEIGHT), layout=style.LAYOUT_ENGINE)
+    grid = fig.add_gridspec(n_rows + 1, n_cols, height_ratios=[style.BED_HBMEP_LEGEND_ROW_HEIGHT] + [panel_h] * n_rows)
+    axes = np.empty((n_rows, n_cols), dtype=object)
+    first = None
+    for r, snap in enumerate(ill.snapshots):
+        for c, model in enumerate(ill.reconstructors):
+            ax = fig.add_subplot(grid[r + 1, c], sharex=first, sharey=first)
+            first = first or ax
+            axes[r, c] = ax
+            _panel_hbmep(ax, ill, snap, model, z)
+            if r == 0:
+                ax.set_title(style.model_label(model), fontsize=style.FONT_SIZES["title"])
+            if r == n_rows - 1:
+                ax.set_xlabel(ill.axis_labels[0])
+            else:
+                ax.tick_params(labelbottom=False)
+            if c > 0:
+                ax.tick_params(labelleft=False)
+        axes[r, 0].set_ylabel(text["row"].format(t=snap.t, total=ill.n_queries) + "\n" + ill.response_label)
+    first.set_ylim(*_y_range(ill))
+    handles = [
+        _marker_handle(text["queried"], marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
+                       ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE),
+        _marker_handle(text["unqueried"], marker="o", color=style.BED_HBMEP_UNQUERIED_COLOR,
+                       ms=style.MARKER_SIZE * style.BED_HBMEP_UNQUERIED_SIZE),
+        (mpl.lines.Line2D([], [], color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH), text["mean"]),
+        (mpl.patches.Patch(color=style.BED_HBMEP_BAND_COLOR, alpha=style.BED_HBMEP_BAND_ALPHA, lw=0),
+         text["band"].format(c=100.0 * ill.coverage)),
+    ]
+    head = fig.add_subplot(grid[0, :])
+    head.axis("off")
+    head.legend(*zip(*handles), loc="center", ncols=len(handles), frameon=False,
+                fontsize=style.FONT_SIZES["legend"]).set_in_layout(False)
+    fig.suptitle(style.BED_ILLUSTRATION_TITLE.format(subject=ill.subject, design=ill.design))
     return fig

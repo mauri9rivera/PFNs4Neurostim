@@ -11,6 +11,9 @@ Figures are named by title, never by number. The orchestration (which runs, whic
 * :func:`r2_convergence` / :func:`draw_queries_reach` and their ``draw_*`` -- *Active reconstruction (BED)*: R^2 of
   the reconstructed map over all sites against the query count, and the share of tasks that reached a declared R^2
   threshold (E2) by each query count.
+* :func:`draw_convergence` / :func:`draw_paired_median_difference` / :func:`draw_elpd_by_fraction` -- *TabPFN-2.5-RC
+  against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC*: any step readout vs queries,
+  the median paired difference of two reconstructors with its bootstrap CI, and ELPD against the share of the budget.
 * :func:`draw_interaction_curves` -- Watson-style interaction curves (response vs one axis, one line per level of a
   second axis, averaged over the rest).
 
@@ -36,6 +39,9 @@ __all__ = [
     "draw_r2_convergence",
     "draw_queries_reach",
     "draw_design_note",
+    "draw_convergence",
+    "draw_paired_median_difference",
+    "draw_elpd_by_fraction",
     "draw_interaction_curves",
     "placeholder",
 ]
@@ -319,3 +325,90 @@ def draw_interaction_curves(ax: Any, pairs: pd.DataFrame, x_axis: str, series_ax
         color = cmap(i / max(len(levels) - 1, 1))
         ax.plot(g[xcol], g["mean"], color=color, ls=linestyle, lw=S.LINE_WIDTH, marker="o", ms=S.MARKER_SIZE * 0.6,
                 label=level_format.format(lev) if label_levels else "_nolegend_")
+
+
+# ---------------------------------------------------------------------------
+# *TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* / *Active designs with TabPFN-2.5-RC* (2026-12-09)
+# ---------------------------------------------------------------------------
+def draw_convergence(ax: Any, steps: pd.DataFrame, series: Sequence[Mapping[str, Any]], *, value: str, ylabel: str,
+                     ylim: Sequence[float | None] | None = None, window: Sequence[float] | None = None) -> None:
+    """A step readout vs queries: median line and IQR band over tasks (reps averaged per task), one per series.
+
+    The generic form of :func:`draw_r2_convergence`: any ``value`` column of ``steps.csv``, any y label.
+
+    Args:
+        ax: Target axes.
+        steps: ``steps.csv`` rows of one run.
+        series: Each ``{reconstructor, design, linestyle, legend}`` plus an optional ``reference`` flag (lighter and
+            thinner, no band); colour from the reconstructor.
+        value: Step readout column (e.g. ``rmse_norm_all``).
+        ylabel: Y axis label.
+        ylim: ``(bottom, top)``; ``None`` entries leave that end automatic.
+        window: ``(first, last)`` query counts shaded as the read-out window (``None`` = none).
+    """
+    for s in series:
+        st = S.model_style(str(s["reconstructor"]))
+        ref = bool(s.get("reference", False))
+        _band(ax, r2_convergence(steps, str(s["design"]), str(s["reconstructor"]), value), color=st.color,
+              linestyle=s["linestyle"], label=str(s["legend"]), zorder=st.zorder, reference=ref, band=not ref)
+    if window is not None:
+        ax.axvspan(float(window[0]), float(window[1]), color=S.NEUTRAL_GREY, alpha=S.PAPER_REPLAY_WINDOW_ALPHA, lw=0)
+    if ylim is not None:
+        ax.set_ylim(bottom=ylim[0], top=ylim[1])
+    ax.set_xlabel(S.axis_label("n_queries_wrapped"))
+    ax.set_ylabel(ylabel)
+
+
+def draw_paired_median_difference(ax: Any, tables: Mapping[str, pd.DataFrame], *, model: str, other: str,
+                                  level: float) -> None:
+    """Median paired difference ``model - other`` (with its bootstrap CI) at each query count, one marker per metric.
+
+    The metrics (keys of ``tables``, each in :data:`style.PAPER_REPLAY_PAIRED_LABELS`) share the x positions, offset
+    horizontally; positions are the query counts as categories. A dashed line marks no difference.
+
+    Args:
+        ax: Target axes.
+        tables: Metric key -> :func:`~pfns4neurostim.analysis.bed_replay_compare.paired_median_difference` rows
+            (``n_queries, median, ci_lo, ci_hi``).
+        model: The model on the left of the difference (its colour is used).
+        other: The model subtracted.
+        level: Confidence level of the intervals (for the y label).
+    """
+    color = S.model_style(model).color
+    counts = sorted({int(n) for t in tables.values() for n in t["n_queries"]})
+    pos = {n: i for i, n in enumerate(counts)}
+    for k, (metric, table) in enumerate(tables.items()):
+        shift = (k - (len(tables) - 1) / 2.0) * 2.0 * S.PAPER_REPLAY_PAIRED_OFFSET
+        x = np.array([pos[int(n)] for n in table["n_queries"]], dtype=float) + shift         # [Q]
+        med = table["median"].to_numpy(dtype=float)
+        err = np.vstack([med - table["ci_lo"].to_numpy(dtype=float), table["ci_hi"].to_numpy(dtype=float) - med])
+        ax.errorbar(x, med, yerr=err, color=color, marker=S.PAPER_REPLAY_PAIRED_MARKERS[metric], linestyle="none",
+                    markersize=S.MARKER_SIZE, linewidth=S.LINE_WIDTH, capsize=0, zorder=3,
+                    markerfacecolor=color if k == 0 else "white",
+                    label=S.PAPER_REPLAY_PAIRED_LABELS[metric].format(model=S.model_label(model)))
+    ax.axhline(0.0, color=S.OUTLINE_COLOR, linewidth=S.REFERENCE_LINE_WIDTH, linestyle="--", zorder=1)
+    ax.set_xticks(range(len(counts)))
+    ax.set_xticklabels([str(n) for n in counts])
+    ax.set_xlabel(S.axis_label("n_queries_wrapped"))
+    ax.set_ylabel(S.PAPER_REPLAY_PAIRED_YLABEL.format(model=S.model_label(model), other=S.model_label(other),
+                                                      level=level))
+
+
+def draw_elpd_by_fraction(ax: Any, table: pd.DataFrame, models: Sequence[str]) -> None:
+    """Mean ELPD +/- SEM of each model against the share of the query budget (a paired-ELPD table's rows).
+
+    Args:
+        ax: Target axes.
+        table: :func:`~pfns4neurostim.analysis.bed_elpd.paired_elpd` rows with ``snapshot_key="frac"``
+            (``frac, reconstructor, mean, sem``).
+        models: Models drawn, in drawing order.
+    """
+    for model in models:
+        rows = table[table["reconstructor"] == model].sort_values("frac")
+        st = S.model_style(model)
+        ax.errorbar(S.PAPER_REPLAY_ELPD_PERCENT * rows["frac"].to_numpy(dtype=float), rows["mean"].to_numpy(dtype=float),
+                    yerr=rows["sem"].to_numpy(dtype=float), color=st.color, linestyle=st.linestyle, marker=st.marker,
+                    markersize=S.MARKER_SIZE, linewidth=S.LINE_WIDTH, capsize=0, zorder=st.zorder,
+                    label=S.PAPER_REPLAY_MODEL_LEGEND.format(model=st.label))
+    ax.set_xlabel(S.PAPER_REPLAY_ELPD_XLABEL)
+    ax.set_ylabel(S.PAPER_REPLAY_ELPD_YLABEL)

@@ -525,3 +525,171 @@ def test_runner_writes_queries_to_tau(tmp_path: Any, toy_builder: None) -> None:
     for bad in ({**e2, "tau": 0.6}, {**e2, "readout": "nope_all"}, {**e2, "tau_grid": [0.5]}):
         with pytest.raises(ValueError):
             br.load_bed_reconstruction_config(_config(tmp_path, [], None, None, bad))
+
+
+# ---------------------------------------------------------------------------
+# hbMEP-paper style (user, 2026-12-09): queried / unqueried split, example selection, optional block keys, preview folder
+# ---------------------------------------------------------------------------
+from pfns4neurostim.visualization import style  # noqa: E402
+
+
+def test_split_queried_trials_removes_each_queried_value_once() -> None:
+    trials = [np.array([1.0, 2.0, 3.0]), np.array([4.0, 5.0]), np.array([6.0])]
+    left = viz.split_queried_trials(trials, np.array([0, 0, 1, 2]), np.array([2.0, 3.0, 5.0, 6.0]), t=3)
+    assert [v.tolist() for v in left] == [[1.0], [4.0], [6.0]]            # the 4th query (site 2) is not counted at t = 3
+    again = viz.split_queried_trials(trials, np.array([0, 0]), np.array([2.0, 2.0]), t=1)
+    assert [v.tolist() for v in again] == [[1.0, 3.0], [4.0, 5.0], [6.0]]
+    with pytest.raises(ValueError, match="not among the recorded trials"):
+        viz.split_queried_trials(trials, np.array([1]), np.array([9.0]), t=1)
+    with pytest.raises(ValueError, match="outside"):
+        viz.split_queried_trials(trials, np.array([1]), np.array([5.0]), t=2)
+
+
+def test_hbmep_illustration_one_panel_per_model_and_snapshot_with_the_query_split_drawn() -> None:
+    ill = _illustration(_task_1d(), 0.95)
+    fig = viz.plot_reconstruction_illustration_hbmep(ill)
+    panels = _data_axes(fig)
+    assert len(panels) == 3 * 2                                           # snapshots (rows) x models (columns)
+    n_trials = sum(len(t) for t in ill.trials)
+    queried_color, pale_color = style.BED_HBMEP_QUERIED_COLOR, style.BED_HBMEP_UNQUERIED_COLOR
+    for ax, snap in zip(panels, [s for s in ill.snapshots for _ in ill.reconstructors]):
+        queried = [ln for ln in ax.lines if ln.get_color() == queried_color]
+        pale = [ln for ln in ax.lines if ln.get_color() == pale_color]
+        assert sum(len(ln.get_xdata()) for ln in queried) == snap.t
+        assert sum(len(ln.get_xdata()) for ln in pale) == n_trials - snap.t
+        assert any(ln.get_color() == style.BED_HBMEP_MEAN_LINE_COLOR for ln in ax.lines)   # black predictive mean
+        assert len(ax.collections) == 1                                   # the grey band
+    assert [ax.get_title() for ax in panels[:2]] == [style.model_label(m) for m in ill.reconstructors]
+
+
+def test_hbmep_illustration_needs_a_band_and_a_1d_task() -> None:
+    with pytest.raises(ValueError, match="interval"):
+        viz.plot_reconstruction_illustration_hbmep(_illustration(_task_1d(), None))
+    with pytest.raises(NotImplementedError, match="1-D"):
+        viz.plot_reconstruction_illustration_hbmep(_illustration(_task_2d(), 0.95))
+
+
+def test_default_illustration_style_is_unchanged_by_the_new_option() -> None:
+    fig = viz.plot_reconstruction_illustration(_illustration(_task_1d(), 0.8))
+    assert len(_data_axes(fig)) == 3 and fig._suptitle.get_text() == "p0 | random"
+
+
+def _example_cells(values: dict[str, float], rep: int = 0, label: str = "random", recon: str = "m") -> pd.DataFrame:
+    return pd.DataFrame([{"task_id": t, "rep": rep, "design_label": label, "reconstructor": recon, "final_rmse_norm_all": v}
+                         for t, v in values.items()])
+
+
+def _rule(**kw: Any) -> dict[str, Any]:
+    return {"design_label": "random", "reconstructor": "m", "rep": 0, "readout": "final_rmse_norm_all",
+            "percentiles": [25, 50, 75], **kw}
+
+
+def test_example_tasks_are_the_nearest_to_the_declared_percentiles() -> None:
+    cells = _example_cells({"t1": 0.1, "t2": 0.2, "t3": 0.4, "t4": 0.8, "t5": 1.0})
+    out = brf.select_example_tasks(cells, _rule())
+    # numpy percentiles of [0.1, 0.2, 0.4, 0.8, 1.0]: 25 -> 0.2, 50 -> 0.4, 75 -> 0.8 (positions 1, 2, 3)
+    assert out["task_id"].tolist() == ["t2", "t3", "t4"]
+    assert out["target"].tolist() == pytest.approx([0.2, 0.4, 0.8]) and out["value"].tolist() == [0.2, 0.4, 0.8]
+    assert out["percentile"].tolist() == [25.0, 50.0, 75.0]
+
+
+def test_example_selection_skips_a_task_already_chosen_and_breaks_ties_by_task_id() -> None:
+    cells = _example_cells({"t1": 0.0, "t2": 1.0, "t3": 10.0})
+    out = brf.select_example_tasks(cells, _rule(percentiles=[10, 20]))     # targets 1.0 and 2.0 ... recomputed below
+    # percentiles of [0, 1, 10]: 10 -> 0.2 (nearest t1 = 0.0), 20 -> 0.4 (nearest t1 again, taken -> t2 = 1.0)
+    assert out["task_id"].tolist() == ["t1", "t2"]
+    tie = brf.select_example_tasks(_example_cells({"b": 0.0, "a": 2.0}), _rule(percentiles=[50]))
+    assert tie["task_id"].tolist() == ["a"]                                # |0 - 1| = |2 - 1|: the smaller task id
+
+
+def test_example_selection_uses_only_the_named_design_reconstructor_and_rep() -> None:
+    cells = pd.concat([_example_cells({"t1": 0.1, "t2": 0.9}),
+                       _example_cells({"t1": 5.0, "t2": 6.0}, rep=1), _example_cells({"t1": 7.0, "t2": 8.0}, label="eig"),
+                       _example_cells({"t1": 9.0, "t2": 9.5}, recon="other")], ignore_index=True)
+    out = brf.select_example_tasks(cells, _rule(percentiles=[0, 100]))
+    assert out["value"].tolist() == [0.1, 0.9]
+    with pytest.raises(ValueError, match="no cell of"):
+        brf.select_example_tasks(cells, _rule(rep=3))
+    with pytest.raises(ValueError, match="not a column"):
+        brf.select_example_tasks(cells, _rule(readout="nope"))
+    with pytest.raises(ValueError, match="cannot give"):
+        brf.select_example_tasks(_example_cells({"t1": 0.1}), _rule(percentiles=[25, 75]))
+    bad = _example_cells({"t1": 0.1, "t2": np.nan})
+    with pytest.raises(ValueError, match="non-finite"):
+        brf.select_example_tasks(bad, _rule())
+
+
+_DESIGNS = [{"name": "random", "kind": "active", "acquisition": "random", "params": {}, "models": None}]
+_BLOCK = {"designs": "all", "reps": [0], "max_tasks": None, "snapshots": [0.5, 1.0], "reconstructors": None,
+          "interval": 0.95, "bands_2d": False, "layout_2d": "curves", "dense_points": 20, "check_atol": 0.01,
+          "device": "cpu", "workers": 1}
+
+
+def test_validation_accepts_the_optional_keys_and_still_rejects_unknown_ones() -> None:
+    brf.validate_illustration(_BLOCK, _DESIGNS, ["m"], "cfg")             # no style, no examples: today's blocks
+    brf.validate_illustration({**_BLOCK, "style": "hbmep", "examples": _rule()}, _DESIGNS, ["m"], "cfg")
+    with pytest.raises(ValueError, match="unknown key"):
+        brf.validate_illustration({**_BLOCK, "colour": "red"}, _DESIGNS, ["m"], "cfg")
+    with pytest.raises(ValueError, match="style"):
+        brf.validate_illustration({**_BLOCK, "style": "paper"}, _DESIGNS, ["m"], "cfg")
+    with pytest.raises(ValueError, match="predictive band"):
+        brf.validate_illustration({**_BLOCK, "style": "hbmep", "interval": None}, _DESIGNS, ["m"], "cfg")
+    with pytest.raises(ValueError, match="max_tasks must be null"):
+        brf.validate_illustration({**_BLOCK, "examples": _rule(), "max_tasks": 3}, _DESIGNS, ["m"], "cfg")
+
+
+@pytest.mark.parametrize("bad, message", [
+    ({"design_label": "eig"}, "design_label"), ({"reconstructor": "z"}, "reconstructor"), ({"rep": -1}, "rep"),
+    ({"readout": ""}, "readout"), ({"percentiles": [25, 125]}, "percentiles"), ({"percentiles": [50, 50]}, "percentiles"),
+    ({"percentiles": []}, "percentiles")])
+def test_validate_examples_rejects_bad_rules(bad: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        brf.validate_examples(_rule(**bad), _DESIGNS, ["m"], "cfg")
+    with pytest.raises(ValueError, match="missing"):
+        brf.validate_examples({k: v for k, v in _rule().items() if k != "rep"}, _DESIGNS, ["m"], "cfg")
+
+
+def toy_tasks_1d(data_root: str) -> list[ReconTask]:
+    """``TASK_BUILDERS`` entry: three 1-D tasks with different noise (distinct final errors)."""
+    out = []
+    for k in range(3):
+        x = np.linspace(10.0, 100.0, 12)
+        f = 1.0 / (1.0 + np.exp(-(x - 55.0) / 8.0))
+        rng = np.random.default_rng(10 + k)
+        trials = tuple(f[i] + 0.05 * (k + 1) * rng.standard_normal(3) for i in range(x.size))
+        out.append(ReconTask(task_id=f"toy1d/t{k}", dataset="toy", axes=("intensity",), X_sites=x[:, None], trials=trials,
+                             meta={"subject": f"p{k}", "channel": "APB", "condition": "c"}))
+    return out
+
+
+def test_preview_folder_gets_the_hbmep_style_examples_and_the_runs_own_illustrations_are_untouched(
+        tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(br.TASK_BUILDERS, "toy1d", f"{__name__}:toy_tasks_1d")
+    path = _config(tmp_path, ["random"])
+    with open(path, encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    raw["tasks"]["builder"] = "toy1d"
+    raw["figures"]["illustration"]["reconstructors"] = ["gp_naive"]
+    with open(path, "w", encoding="utf-8") as fh:
+        yaml.safe_dump(raw, fh)
+    run_dir = br.run(br.load_bed_reconstruction_config(path))
+    idir = os.path.join(run_dir, "figures", brf.ILLUSTRATION_DIR)
+    before = {p: os.path.getmtime(p) for p in glob.glob(os.path.join(idir, "**", "*.*"), recursive=True)}
+    assert len(before) == 4                                               # 3 task figures + candidates.csv
+    with open(os.path.join(run_dir, "config.yaml"), encoding="utf-8") as fh:
+        resolved = yaml.safe_load(fh)
+    cells = pd.read_csv(os.path.join(run_dir, "tables", "cells.csv"))
+    rule = {"design_label": "random", "reconstructor": "gp_naive", "rep": 0, "readout": "final_rmse_norm_all",
+            "percentiles": [0, 100]}
+    block = {**raw["figures"]["illustration"], "style": "hbmep", "interval": 0.95, "examples": rule, "snapshots": [1.0]}
+    preview = os.path.join(run_dir, "figures", "hbmep_style_preview")
+    written = brf.write_illustrations(run_dir, resolved, block, ("svg",), out_dir=preview)
+    svgs = sorted(p for p in written if p.endswith(".svg"))
+    chosen = brf.select_example_tasks(cells, rule)
+    assert len(svgs) == 2 and all(os.path.dirname(os.path.dirname(p)) == preview for p in svgs)
+    cand = pd.read_csv(os.path.join(preview, brf.CANDIDATES_FILE))
+    assert sorted(cand["task_id"]) == sorted(chosen["task_id"])
+    assert dict(zip(cand["task_id"], cand["example_percentile"])) == dict(zip(chosen["task_id"], chosen["percentile"]))
+    assert all(f.startswith("hbmep_style_preview/") for f in cand["file"])
+    after = {p: os.path.getmtime(p) for p in glob.glob(os.path.join(idir, "**", "*.*"), recursive=True)}
+    assert after == before                                                # the run's own illustrations were not touched

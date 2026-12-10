@@ -1,0 +1,45 @@
+# *hbMEP-style comparison on the hbMEP rat data* (2026-12-09): the BED run's ELPD and example reconstructions drawn in the
+# style of the hbMEP paper (Tyagi et al. 2025), written into each run's own figures/hbmep_style_preview/ (nothing of the
+# run's existing figures is overwritten; the examples folder is cleared and rewritten on each run).
+#
+#   CUDA_VISIBLE_DEVICES= python scripts/paper_figures.py --config configs/paper/hbmep_style_comparison_on_the_hbmep_rat_data.yaml
+#
+# Run from the checkout that holds output/, in the conda env pfns4neurostim-hbmep (the hbMEP comparators are refitted for
+# the example panels) and on CPU. Models with no rows in a run (tabpfn_v2_5_rcft until its replay is computed) are left out
+# with a printed note.
+# ELPD: elpd.csv holds the snapshots t = 5, 10, 15, 20 only (fractions 0.25-1.0 of the 20-query budget), so the ELPD panels are
+#   drawn at t = 10 and 20 (t = 8 is not a scored ELPD snapshot). Pairing unit: the (task, rep) cell; delta = best - model;
+#   a model is marked clearly worse when delta >= 3 SE of delta (analysis.bed_elpd.paired_elpd).
+# Examples: the random design, three tasks per run at the 25 / 50 / 75th percentiles of TabPFN-2.5's final all-site nRMSE
+#   (repetition 0; nearest task to each percentile, ties by task id), predicted at 8 and 20 queries (t = 8 is a scored
+#   illustration step), one column per model: black mean, grey 95 % band, grey dots the queried pulses, pale dots the rest.
+kind: hbmep_style_comparison
+name: hbmep_style_comparison
+out_dir: output/paper-draft
+formats: [svg]
+preview_dir: hbmep_style_preview
+examples_dir: examples
+datasets:
+  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat, monopolar"}
+  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat, bipolar"}
+elpd:
+  rows: [tabpfn_v2_5, tabpfn_v2_5_rcft, gp_mll, hbmep_rectified_logistic, hbmep_logistic5]
+  snapshot_key: t
+  snapshots: [10, 20]
+  group: same
+  n_sem: 3.0
+illustration:
+  style: hbmep
+  designs: [random]
+  reps: [0]
+  max_tasks: null
+  snapshots: [8, 20]
+  reconstructors: [tabpfn_v2_5, tabpfn_v2_5_rcft, gp_mll, hbmep_rectified_logistic, hbmep_logistic5]
+  interval: 0.95
+  bands_2d: false
+  layout_2d: curves
+  dense_points: 120
+  check_atol: 0.01
+  device: cpu
+  workers: 4
+  examples: {design_label: random, reconstructor: tabpfn_v2_5, rep: 0, readout: final_rmse_norm_all, percentiles: [25, 50, 75]}

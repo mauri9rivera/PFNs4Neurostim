@@ -1,0 +1,56 @@
+# *TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC*
+# (finetuning plan Step 8; 2026-12-09). Two figures from the BED runs' tables, no experiment re-run:
+#
+#   python scripts/paper_figures.py --config configs/paper/finetuned_tabpfn_real_replay.yaml
+#
+# Run from the checkout that holds output/ (the relative paths below). The finetuned rows (tabpfn_v2_5_rcft, and its
+# active design max_variance_rcft) are computed by the BED runs, not here: until they are in tables/, the RC curves and
+# panels are placeholders and a note is printed per run, so the same command re-renders once they exist.
+#
+# Datasets: the four real recruitment-curve sets (NINDS TMS APB and ADM, hbMEP rat monopolar and bipolar).
+#
+# Figure 1 (random_design): the model-free random design, so RC and the untouched model reconstruct the same queries.
+#   Rows: (1) R^2 over all sites vs queries and (2) nRMSE over all sites vs queries, median and IQR over tasks (reps
+#   averaged per task), the read-out window (5-12 queries) shaded; (3) the median paired difference RC minus TabPFN-2.5
+#   over tasks (R^2 > 0 and nRMSE < 0 favour RC) at 5 / 8 / 10 / 12 queries, with a percentile-bootstrap CI over tasks;
+#   (4) ELPD (mean +/- SEM over the (task, rep) cells) at 25 / 50 / 75 / 100 % of the budget.
+# Figure 2 (active_designs): each surrogate on its OWN max-variance design (the same criterion driven by each model), solid
+#   with a band, and on the random reference (light, no band); rows: R^2, nRMSE, and E2 (share of tasks x reps that
+#   reached R^2 >= tau by each query count; tau from each dataset's experiment config, first crossing).
+kind: finetuned_replay
+name: finetuned_tabpfn_real_replay
+out_dir: output/paper-draft
+formats: [svg]
+finetuned: tabpfn_v2_5_rcft
+untouched: tabpfn_v2_5
+datasets:
+  - {run: output/bed_reconstruction/ninds_tms/apb, title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
+  - {run: output/bed_reconstruction/ninds_tms/adm, title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
+  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
+  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
+random_design:
+  name: finetuned_tabpfn_vs_untouched_random_design
+  design: random
+  readouts: {r2: r2_all, nrmse: rmse_norm_all}
+  floor: 0.0                 # bottom of the R^2 axis (display clip)
+  window: [5, 12]            # query counts of the go / no-go read-out (shaded)
+  query_counts: [5, 8, 10, 12]
+  bootstrap: {n_boot: 2000, level: 0.95, seed: 42}
+  elpd: {group: same, fractions: [0.25, 0.5, 0.75, 1.0], n_sem: 3.0}
+  height: 8.6                # inches
+  row_heights: [1.15, 1.15, 1.0, 1.0]
+active_designs:
+  name: active_designs_with_finetuned_tabpfn
+  reference_design: random
+  systems:                   # each surrogate on its own max-variance design (named, not resolved by the best-design rule)
+    - {reconstructor: tabpfn_v2_5_rcft, design: max_variance_rcft}
+    - {reconstructor: tabpfn_v2_5, design: max_variance}
+    - {reconstructor: gp_mll, design: max_variance_gp}
+  readouts: {r2: r2_all, nrmse: rmse_norm_all}
+  floor: 0.0
+  reach: {readout: r2_all, crossing: first, ylim: [0, 100]}
+  height: 7.2
+  row_heights: [1.1, 1.1, 1.0]
+width: double
+letter_xy: [-0.2, 1.08]
+legend_ncol: 3

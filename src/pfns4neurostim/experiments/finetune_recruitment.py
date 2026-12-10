@@ -1,10 +1,11 @@
 """Finetune TabPFN-2.5 on the synthetic recruitment-curve prior and score it on a held-out test set (plan Steps 6-7).
 
-Three subcommands, each with ``--config`` and dotted ``--set`` overrides (one-line commands)::
+Four subcommands, each with ``--config`` and dotted ``--set`` overrides (one-line commands)::
 
     python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml
     python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetune_recruitment_mvp.yaml --set finetune.learning_rate=3.0e-7
     python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetune_recruitment_mvp.yaml --set evaluate.checkpoint=<path>
+    python -m pfns4neurostim finetune_recruitment figures --config configs/experiment/finetune_recruitment_mvp.yaml
 
 ``generate`` writes the train and validation shards of the generator named by ``generator_config:`` to
 ``<shard_root>/<generator_id>/`` and the test shards of the generator named by ``test_generator_config:`` to its own
@@ -16,13 +17,16 @@ result). ``evaluate`` scores every model of ``evaluate.models`` on the test shar
 :func:`pfns4neurostim.evaluation.recruitment_test.score_task` and writes ``tidy.csv`` (one row per task and model, every
 metric) and ``summary.csv`` (per model, context size and metric: mean and percentile-bootstrap CI over tasks, with the
 number of tasks excluded from a metric) to ``<run_dir>/evaluate/``. No pass/fail margin: the table is the output.
+``figures`` draws *Finetuning on the synthetic recruitment prior* (:mod:`pfns4neurostim.visualization.recruitment_prior`)
+from the logs and ``evaluate/summary.csv`` of the runs named by ``figures.runs`` under ``<output_root>/<generator_id>/``
+and writes the SVGs to ``<output_root>/<generator_id>/<figures.output_dir>/``; nothing is recomputed.
 Nothing is overwritten unless ``--overwrite`` is given, and ``finetune`` and ``evaluate`` refuse shards whose generator
 id differs from the one computed from their generator config.
 
 Config keys: ``experiment`` (``finetune_recruitment``), ``tag``, ``generator_config``, ``test_generator_config``,
 ``shard_root``, ``output_root``, ``base_model``, ``shards`` (``n_train``, ``n_validation``, ``n_test``, ``shard_size``),
 the ``finetune`` block (one key per :class:`~pfns4neurostim.models.pfn.finetune.loop.FinetuneConfig` field;
-``learning_rate`` has no default anywhere) and the ``evaluate`` block (:class:`EvaluateConfig`).
+``learning_rate`` has no default anywhere) the ``evaluate`` block (:class:`EvaluateConfig`) and the ``figures`` block (:class:`FiguresConfig`).
 """
 from __future__ import annotations
 
@@ -52,9 +56,10 @@ from pfns4neurostim.models.pfn.finetune.loop import (
 )
 from pfns4neurostim.models.registry import build_surrogate, model_version
 from pfns4neurostim.seeding import rng_for, set_seed
+from pfns4neurostim.visualization import recruitment_prior as viz
 
-__all__ = ["FinetuneRecruitmentConfig", "EvaluateConfig", "load_finetune_recruitment_config", "run_generate",
-           "run_finetune", "run_evaluate", "summarise", "main", "build_base_regressor", "RegressorFactory",
+__all__ = ["FinetuneRecruitmentConfig", "EvaluateConfig", "FiguresConfig", "load_finetune_recruitment_config",
+           "run_generate", "run_finetune", "run_evaluate", "run_figures", "summarise", "main", "build_base_regressor", "RegressorFactory",
            "SurrogateFactory"]
 
 EXPERIMENT = "finetune_recruitment"
@@ -111,13 +116,40 @@ class EvaluateConfig:
     log_every_tasks: int
 
 
+@dataclass(frozen=True)
+class FiguresConfig:
+    """The ``figures:`` block, typed.
+
+    Attributes:
+        runs: Run folder under ``<output_root>/<generator_id>/`` -> the text the figure's legend shows, in drawing order
+            (quote both: YAML reads ``3.0e-7`` as a number and ``str()`` would write it ``3e-07``).
+        untouched_model: Registry key of the off-the-shelf model (its rows are identical in every run).
+        finetuned_model: Registry key of the finetuned model (the shade anchor and the rows of each run).
+        smoothing_window: Rolling-mean window of the training curves, in kept steps.
+        smoothing_min_periods: Observations a window needs before it is drawn.
+        context_sizes: Context sizes drawn in the test-metric panels.
+        test_metrics: Test metric -> ``mean`` | ``median``, the statistic each panel is read with.
+        output_dir: Folder of the SVGs under ``<output_root>/<generator_id>/``.
+    """
+
+    runs: dict[str, str]
+    untouched_model: str
+    finetuned_model: str
+    smoothing_window: int
+    smoothing_min_periods: int
+    context_sizes: list[int]
+    test_metrics: dict[str, str]
+    output_dir: str
+
+
 #: Allowed keys per scope (every key is required: there are no defaults in code).
 _KEYS: dict[str, set[str]] = {
     "": {"experiment", "tag", "generator_config", "test_generator_config", "shard_root", "output_root", "base_model",
-         "shards", "finetune", "evaluate"},
+         "shards", "finetune", "evaluate", "figures"},
     "shards": {"n_train", "n_validation", "n_test", "shard_size"},
     "finetune": {f.name for f in dataclasses.fields(FinetuneConfig)},
     "evaluate": {f.name for f in dataclasses.fields(EvaluateConfig)},
+    "figures": {f.name for f in dataclasses.fields(FiguresConfig)},
 }
 
 #: ``regressor_factory(config) -> TabPFNRegressor``: the seam that lets a test inject a tiny stand-in.
@@ -192,6 +224,23 @@ class FinetuneRecruitmentConfig:
             seed=_typed("evaluate.seed", block["seed"], "int"), device=str(block["device"]),
             max_tasks=None if max_tasks is None else _typed("evaluate.max_tasks", max_tasks, "int"),
             log_every_tasks=_typed("evaluate.log_every_tasks", block["log_every_tasks"], "int"))
+
+    @property
+    def runs_root(self) -> str:
+        """``<output_root>/<generator_id>``: the folder of every run of this generator (and of its figures)."""
+        return os.path.join(str(self.raw["output_root"]), self.generator_id)
+
+    def figures_config(self) -> FiguresConfig:
+        """The ``figures:`` block, typed (``--set`` values arrive as YAML scalars)."""
+        block = self.raw["figures"]
+        return FiguresConfig(
+            runs={str(k): str(v) for k, v in dict(block["runs"] or {}).items()},
+            untouched_model=str(block["untouched_model"]), finetuned_model=str(block["finetuned_model"]),
+            smoothing_window=_typed("figures.smoothing_window", block["smoothing_window"], "int"),
+            smoothing_min_periods=_typed("figures.smoothing_min_periods", block["smoothing_min_periods"], "int"),
+            context_sizes=[_typed("figures.context_sizes", c, "int") for c in block["context_sizes"]],
+            test_metrics={str(k): str(v) for k, v in dict(block["test_metrics"] or {}).items()},
+            output_dir=str(block["output_dir"]))
 
     def split_counts(self) -> dict[str, int]:
         """Number of tasks per split of the training generator."""
@@ -297,6 +346,34 @@ def _check_evaluate(cfg: FinetuneRecruitmentConfig, path: str) -> None:
         raise ValueError(f"{path}: evaluate.max_tasks must be in [1, shards.n_test], got {ev.max_tasks}.")
 
 
+def _check_figures(cfg: FinetuneRecruitmentConfig, path: str) -> None:
+    """Validate the ``figures:`` block against the evaluate block and the test generator.
+
+    Raises:
+        ValueError: No run, equal untouched and finetuned models, a smoothing window below 1 or a minimum above it, a
+            statistic other than ``mean`` / ``median`` or a metric set that is not the figure's panels, context sizes
+            that are empty or not sizes of the test generator, or an output folder that is empty or a path.
+    """
+    fig = cfg.figures_config()
+    if not fig.runs:
+        raise ValueError(f"{path}: figures.runs must name at least one run folder.")
+    if fig.untouched_model == fig.finetuned_model:
+        raise ValueError(f"{path}: figures.untouched_model and figures.finetuned_model must differ.")
+    if fig.smoothing_window < 1 or not 1 <= fig.smoothing_min_periods <= fig.smoothing_window:
+        raise ValueError(f"{path}: figures.smoothing_window must be >= 1 and figures.smoothing_min_periods in "
+                         f"[1, smoothing_window], got {fig.smoothing_window} and {fig.smoothing_min_periods}.")
+    if set(fig.test_metrics) != set(viz.TEST_METRIC_PANELS) or not set(fig.test_metrics.values()) <= set(
+            viz.STATISTIC_COLUMNS):
+        raise ValueError(f"{path}: figures.test_metrics must map each of {list(viz.TEST_METRIC_PANELS)} to one of "
+                         f"{sorted(viz.STATISTIC_COLUMNS)}, got {fig.test_metrics}.")
+    sizes = set(cfg.test_generator["context_size"][FIXED_REGIME])
+    if not fig.context_sizes or not set(fig.context_sizes) <= sizes:
+        raise ValueError(f"{path}: figures.context_sizes {fig.context_sizes} must be a non-empty subset of the test "
+                         f"generator's sizes {sorted(sizes)}.")
+    if not fig.output_dir or os.path.basename(fig.output_dir) != fig.output_dir:
+        raise ValueError(f"{path}: figures.output_dir must be a folder name, got {fig.output_dir!r}.")
+
+
 def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str]] = None) -> FinetuneRecruitmentConfig:
     """Load, override and validate a finetuning config, and read the two generator configs it names.
 
@@ -310,7 +387,7 @@ def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str
     Raises:
         ValueError: On a missing or unknown key, a wrong ``experiment``, an unknown base model, a non-positive or
             non-integral count, a non-numeric value, a learning rate that is not finite and positive, an invalid
-            ``evaluate`` value, ``finetune.n_validation_tasks`` above ``shards.n_validation``, or a test generator that is
+            ``evaluate`` or ``figures`` value, ``finetune.n_validation_tasks`` above ``shards.n_validation``, or a test generator that is
             not a fixed, equally stratified context-size set with an id of its own.
         KeyError: If an override names a key that does not exist.
         FileNotFoundError: If ``generator_config`` or ``test_generator_config`` does not exist.
@@ -335,6 +412,7 @@ def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str
     cfg = FinetuneRecruitmentConfig(raw=raw, generator=generator, test_generator=test_generator)
     _check_test_set(cfg, path)
     _check_evaluate(cfg, path)
+    _check_figures(cfg, path)
     settings = cfg.finetune_config()
     validate_config(settings)  # the loop's own checks, before any model is built or file written
     if settings.learning_rate <= 0:
@@ -632,15 +710,71 @@ def run_evaluate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
 
 
 # ----------------------------------------------------------------------------------------------------------------------
+# figures
+# ----------------------------------------------------------------------------------------------------------------------
+def _read_run_file(path: str) -> pd.DataFrame:
+    """Read one CSV of a finished run, or fail with the command that makes it."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} does not exist; the figures read finished runs (finetune, then evaluate).")
+    return pd.read_csv(path)
+
+
+def run_figures(cfg: FinetuneRecruitmentConfig) -> list[str]:
+    """Draw *Finetuning on the synthetic recruitment prior* from the runs named by ``figures.runs``.
+
+    Reads ``train_log.csv``, ``validation_log.csv`` and ``evaluate/summary.csv`` (and the evaluation's recorded
+    ``ci_level``) of every run under ``<output_root>/<generator_id>/`` and writes the two SVGs to
+    ``<output_root>/<generator_id>/<figures.output_dir>/``. Steps left out of the training curves are counted and printed.
+
+    Args:
+        cfg: Resolved config.
+
+    Returns:
+        The written SVG paths.
+
+    Raises:
+        FileNotFoundError: A run's log or summary is missing.
+        ValueError: The runs disagree on the untouched model, the validation split or the CI level, or a log is
+            malformed (see :func:`pfns4neurostim.visualization.recruitment_prior.training_curve`).
+    """
+    fig = cfg.figures_config()
+    curves, summaries, levels = [], {}, set()
+    for folder, label in fig.runs.items():
+        run_dir = os.path.join(cfg.runs_root, folder)
+        curve = viz.training_curve(
+            label, _read_run_file(os.path.join(run_dir, TRAIN_LOG_NAME)),
+            _read_run_file(os.path.join(run_dir, VALIDATION_LOG_NAME)), smoothing_window=fig.smoothing_window,
+            smoothing_min_periods=fig.smoothing_min_periods)
+        print(f"[finetune_recruitment] figures {folder}: {curve.n_dropped} skipped step(s) left out of the training "
+              f"curves, best validation loss {curve.best_loss:.4f} at {curve.best_tasks_seen:.0f} tasks "
+              f"(untouched {curve.step0_loss:.4f})", flush=True)
+        curves.append(curve)
+        summaries[label] = _read_run_file(os.path.join(run_dir, EVALUATE_DIR, SUMMARY_NAME))
+        with open(os.path.join(run_dir, EVALUATE_DIR, RESOLVED_CONFIG_NAME), "r", encoding="utf-8") as handle:
+            levels.add(float(yaml.safe_load(handle)["evaluate"]["ci_level"]))
+    if len(levels) != 1:
+        raise ValueError(f"the evaluations used different CI levels {sorted(levels)}.")
+    out_dir = os.path.join(cfg.runs_root, fig.output_dir)
+    written = viz.finetune_training_curves(curves, out_dir, anchor_model=fig.finetuned_model,
+                                           untouched_model=fig.untouched_model, smoothing_window=fig.smoothing_window)
+    written += viz.synthetic_test_metrics(
+        summaries, out_dir, untouched_model=fig.untouched_model, finetuned_model=fig.finetuned_model,
+        statistics=fig.test_metrics, context_sizes=fig.context_sizes, ci_level=levels.pop())
+    return written
+
+
+# ----------------------------------------------------------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------------------------------------------------------
 def _parser() -> argparse.ArgumentParser:
-    """Argument parser: ``generate``, ``finetune`` and ``evaluate``, each with ``--config``, ``--set`` and ``--overwrite``."""
+    """Argument parser: ``generate``, ``finetune``, ``evaluate`` and ``figures``, each with ``--config`` and ``--set``
+    (``--overwrite`` replaces existing shards, checkpoints or evaluation output; ``figures`` always rewrites its SVGs)."""
     parser = argparse.ArgumentParser(prog="pfns4neurostim finetune_recruitment", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name, text in (("generate", "write the train, validation and test shards of the generator configs"),
                        ("finetune", "finetune TabPFN-2.5 on the train shards"),
-                       ("evaluate", "score the models on the held-out test shards")):
+                       ("evaluate", "score the models on the held-out test shards"),
+                       ("figures", "draw the finetuning figures from the finished runs")):
         p = sub.add_parser(name, help=text, description=text)
         p.add_argument("--config", required=True, help="experiment YAML")
         p.add_argument("--set", nargs="*", default=[], help="dotted key=value overrides (never invent keys)")
@@ -651,7 +785,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFactory = build_base_regressor,
          surrogate_factory: Optional[SurrogateFactory] = None) -> int:
-    """CLI entry point (``python -m pfns4neurostim finetune_recruitment <generate|finetune|evaluate>``).
+    """CLI entry point (``python -m pfns4neurostim finetune_recruitment <generate|finetune|evaluate|figures>``).
 
     Args:
         argv: Arguments after the experiment name.
@@ -669,7 +803,9 @@ def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFa
         result = run_finetune(cfg, overwrite=args.overwrite, regressor_factory=regressor_factory)
         print(result.best_checkpoint)
         print(result.final_checkpoint)
-    else:
+    elif args.command == "evaluate":
         run_evaluate(cfg, overwrite=args.overwrite, surrogate_factory=surrogate_factory)
         print(cfg.evaluate_dir)
+    else:
+        print("\n".join(run_figures(cfg)))
     return 0

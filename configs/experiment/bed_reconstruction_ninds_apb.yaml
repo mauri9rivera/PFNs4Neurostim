@@ -1,3 +1,8 @@
+# Amended 2026-12-09 (user): TabPFN-2.5-RC row (finetuning plan Step 8). tabpfn_v2_5_rcft (TabPFN-2.5 finetuned on the
+#   synthetic recruitment-curve prior, checkpoint lr_1.0e-5/best.ckpt chosen on synthetic validation only) joins the
+#   reconstructors and replays the cached designs; new active design max_variance_rcft (max-variance driven by the RC row).
+#   The checkpoint path is given on the command line (--set model_params.tabpfn_v2_5_rcft.checkpoint=<path>); the cell
+#   identity carries the checkpoint's weights hash, not the path. Every existing key keeps its value, so cached cells hit.
 # Amended 2026-12-05 (user): ELPD figure on (figures.elpd), zero-density rule = a CONSTANT FLOOR of -20 nats per trial
 #   on the task's range-normalised scale (log density + log ptp(targets)), applied to EVERY model: a truncated log score.
 #   Declared AFTER a diagnostic ELPD on this run had been read (scratch copies, 2026-12-05). Why: TabPFN-2.5 gives a
@@ -97,8 +102,10 @@ requery: true
 online_y_scaler: minmax                  # 2026-11-30 (user): GP-MLL fails on raw y; TabPFN invariant
 budget: 30                               # total pulses queried including n_init
 n_init: 5                                 # = Boltzmann min_points, so its first scored prefix is a real fit (user, 2026-11-26)
-model_params: {tabpfn_v2_5: {device: cuda}}   # fantasy designs on the GPU (2026-11-30)
-reconstructors: [tabpfn_v2_5, gp_mll, observed_mean]   # full set; each phase overrides it (header)
+model_params:
+  tabpfn_v2_5: {device: cuda}            # fantasy designs on the GPU (2026-11-30)
+  tabpfn_v2_5_rcft: {device: cuda, checkpoint: null}   # RC row (user, 2026-12-09); checkpoint given on the command line
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean, tabpfn_v2_5_rcft]   # full set; each phase overrides it (header); RC row added (user, 2026-12-09)
 designs:                                 # model-split entries (2026-11-30): a design's params (K) enter its cell key
   - {name: random, kind: active, acquisition: random, params: {}, models: null}
   - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
@@ -110,6 +117,7 @@ designs:                                 # model-split entries (2026-11-30): a d
   - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
   - {name: imse_gp, kind: active, acquisition: imse, params: {}, models: [gp_mll]}
   - {name: epig_gp, kind: active, acquisition: epig, params: {}, models: [gp_mll]}
+  - {name: max_variance_rcft, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5_rcft]}   # user, 2026-12-09
 run_designs: null                        # every design above
 cross: true                              # every design x every reconstructor (separates design and reconstruction effects)
 readouts:
@@ -123,7 +131,7 @@ figures:
     design_view: deployment              # curves / reach / calibration: each model on its own design + random
     target_error: 0.10                   # queries to reach all-site nRMSE <= 10 % of the target range
     paired_model: tabpfn_v2_5            # per-task AUC difference: this model minus each of
-    paired_against: [gp_mll]
+    paired_against: [gp_mll, tabpfn_v2_5_rcft]   # RC row added (user, 2026-12-09)
     calibration_readout: sigma_spearman_all   # SD vs |error| rank agreement (no coverage readout recorded)
   illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
     designs: all                         # every design of the run, one sub-folder each (user, 2026-12-01)
