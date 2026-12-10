@@ -26,7 +26,7 @@ name: active_reconstruction_bed
 out_dir: output/paper-draft
 formats: [svg]
 recruitment:
-  run: output/bed_reconstruction/ninds_tms/apb
+  run: output/bed/bed-reconstruction/ninds_tms/apb/baseline
   task_id: ninds_tms/NT05/APB_NT05_03_PA_IOcurve/APB
   rep: 0
   reconstructors: [tabpfn_v2_5, gp_mll]   # each on its best own design (best_design rule below)
@@ -37,7 +37,7 @@ recruitment:
   device: cuda
   title: "NINDS TMS, APB:\n{t} of {total} pulses"
 interactions:
-  run: output/bed_reconstruction/inhouse_7x7x7x10/baseline
+  run: output/bed/bed-reconstruction/inhouse_7x7x7x10/baseline
   task_id: inhouse_7x7x7x10/rCer1.5/left_triceps
   rep: 0
   reconstructors: [tabpfn_v2_5, gp_mll]
@@ -48,12 +48,12 @@ interactions:
   truth_title: "In-house left triceps:\nground truth (half B)"
   model_title: "{model} on {design}\n{t} of {total} queries"
 datasets:
-  - {run: output/bed_reconstruction/ninds_tms/apb, title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
-  - {run: output/bed_reconstruction/ninds_tms/adm, title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
-  - {run: output/bed_reconstruction/sparc9/cervical, title: "SPARC 9,\ncervical VNS", tau_config: configs/experiment/bed_reconstruction_sparc9_cervical.yaml}
-  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
-  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
-  - {run: output/bed_reconstruction/inhouse_7x7x7x10/baseline, title: "In-house\n7x7x7x10", tau_config: configs/experiment/bed_reconstruction_inhouse.yaml}
+  - {run: output/bed/bed-reconstruction/ninds_tms/apb/baseline, title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
+  - {run: output/bed/bed-reconstruction/ninds_tms/adm/baseline, title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
+  - {run: output/bed/bed-reconstruction/sparc9/cervical/baseline, title: "SPARC 9,\ncervical VNS", tau_config: configs/experiment/bed_reconstruction_sparc9_cervical.yaml}
+  - {run: output/bed/bed-reconstruction/hbmep_rat/monopolar/baseline, title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
+  - {run: output/bed/bed-reconstruction/hbmep_rat/bipolar/baseline, title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
+  - {run: output/bed/bed-reconstruction/inhouse_7x7x7x10/baseline, title: "In-house\n7x7x7x10", tau_config: configs/experiment/bed_reconstruction_inhouse.yaml}
 best_design:                 # the rule every run's config declares (analysis.bed_waveform_curves.best_designs)
   metric: auc_rmse_norm_all
   lower_is_better: true

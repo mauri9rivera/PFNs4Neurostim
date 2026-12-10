@@ -3,7 +3,7 @@
 The builder reads the trial table through the **screening loader and its config** (``bed_screening_sparc9_*.yaml``),
 so the field names, group pattern and site names are declared once, in the screening config, and never repeated here.
 
-Task unit (``output/bed_screening/sparc9/README.md``, "BED formalization"): one subject record, one measure (EMG,
+Task unit (``output/bed/bed-screening/sparc9/README.md``, "BED formalization"): one subject record, one measure (EMG,
 CNAP Ab / Ag / Ad / B / C), one stimulation site (the condition), one frequency. The task axes are
 ``(current, pulse_width)``; frequency is constant within a session (between-subject), so it is dropped from the axes
 and carried in ``meta`` and ``task_id``. Every task has 7 x 4 = 28 sites with one recorded trial each, which the

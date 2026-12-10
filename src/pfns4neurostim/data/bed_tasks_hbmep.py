@@ -1,7 +1,7 @@
 """hbMEP rat cervical SCS recruitment curves as reconstruction tasks (Hyp D, task_plan Step 10).
 
 One :class:`~pfns4neurostim.data.bed_tasks.ReconTask` per **muscle x rat x stimulation site**, one recruitment curve over
-a single axis, ``amplitude`` (uA), on that rat's own amplitude steps (``output/bed_screening/hbmep_rat/README.md``,
+a single axis, ``amplitude`` (uA), on that rat's own amplitude steps (``output/bed/bed-screening/hbmep_rat/README.md``,
 "BED formalization"):
 
 * ``monopolar``: site = one contact, (segment C5-C8) x (laterality medial / lateral): 360 tasks over 8 rats x 6 muscles.

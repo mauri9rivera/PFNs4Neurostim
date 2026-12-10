@@ -57,9 +57,10 @@ tasks:
     channel: null
   max_tasks: null
 data_root: ./data
-output_root: output/bed_reconstruction
+output_root: output/bed/bed-reconstruction   # hierarchical layout (user, 2026-12-09): <root>/<dataset>[/<condition>]/<tag>
 cells_root: output/cells
-tag: baseline                       # merged run (user, 2026-12-01; was criteria)
+condition: null                       # no condition level for this dataset
+tag: baseline
 seed: 42
 device: cpu
 n_reps: 3                                # initial design and tie-breaks (user, 2026-11-30: 3, not 5, for cost)

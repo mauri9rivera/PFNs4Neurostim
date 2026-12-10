@@ -1,0 +1,21 @@
+# BED reconstruction with the finetuned TabPFN-2.5 (TabPFN-2.5-RC; finetuning plan Step 8, user 2026-12-09): a thin
+# overlay on the plain run's config (config.load_extended_yaml). It adds the RC row (tabpfn_v2_5_rcft: TabPFN-2.5
+# finetuned on the synthetic recruitment-curve prior, checkpoint lr_1.0e-5/best.ckpt chosen on synthetic validation
+# only), the active designs max_variance_rcft, max_entropy_rcft and eig_rcft (driven by the RC row; user 2026-12-10: IMSE
+# and EPIG are not run for the RC row, EIG alone carries the fantasy criteria, about 44 local GPU-hours), and the RC row to the paired AUC
+# panel; every other key is the plain config's, so the plain run's cells are cache hits and only RC cells compute.
+# The cell identity carries the checkpoint's weights hash, not its path. Output: output/bed/finetuning/bed-reconstruction/
+# (the plain run under output/bed/bed-reconstruction/ never shows the RC row).
+#
+#   python -m pfns4neurostim bed_reconstruction --config configs/experiment/finetuning/bed_reconstruction_ninds_adm.yaml
+extends: ../bed_reconstruction_ninds_adm.yaml
+output_root: output/bed/finetuning/bed-reconstruction
+model_params:
+  tabpfn_v2_5_rcft: {device: cuda, checkpoint: output/bed/finetuning/recruitment-prior/759e57389c38/lr_1.0e-5/best.ckpt}
+append:
+  reconstructors: [tabpfn_v2_5_rcft]
+  designs:
+    - {name: max_variance_rcft, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5_rcft]}
+    - {name: max_entropy_rcft, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5_rcft]}
+    - {name: eig_rcft, kind: active, acquisition: eig, params: {n_strata: 32}, models: [tabpfn_v2_5_rcft]}    # K as the plain eig
+  figures.fit_summary.paired_against: [tabpfn_v2_5_rcft]

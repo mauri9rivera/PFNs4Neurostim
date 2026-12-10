@@ -1,6 +1,6 @@
 """NINDS TMS input-output curves as reconstruction tasks (Hyp D, task_plan Step 10).
 
-One :class:`~pfns4neurostim.data.bed_tasks.ReconTask` per **subject x target muscle** (``output/bed_screening/
+One :class:`~pfns4neurostim.data.bed_tasks.ReconTask` per **subject x target muscle** (``output/bed/bed-screening/
 ninds_tms/README.md``, "BED formalization"): one I/O curve over a single axis, ``intensity`` (% MSO). A site is one
 intensity level that the person received, with every pulse recorded there, in delivery order (the table's ``order``
 column, the frame index). Ground truth is the raw recorded values (user, 2026-11-26); the per-site target is their

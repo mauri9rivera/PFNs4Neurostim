@@ -254,10 +254,10 @@ def test_declared_tau_raises_on_another_readout(tmp_path: Path) -> None:
 
 def test_real_bed_experiment_configs_declare_the_datasets_taus() -> None:
     cfg = pf.load_paper_config(str(REPO / "configs" / "paper" / "active_reconstruction_bed.yaml"))
-    taus = {os.path.basename(str(d["run"])): pf.declared_tau(str(REPO / d["tau_config"]), cfg["reach"]["readout"])
-            for d in cfg["datasets"]}
-    assert taus["apb"] == taus["adm"] == 0.9 and taus["cervical"] == 0.6
-    assert taus["monopolar"] == taus["bipolar"] == 0.8 and taus["baseline"] is None   # the in-house run: undeclared
+    taus = {os.path.basename(str(d["tau_config"])).removeprefix("bed_reconstruction_").removesuffix(".yaml"):
+            pf.declared_tau(str(REPO / d["tau_config"]), cfg["reach"]["readout"]) for d in cfg["datasets"]}
+    assert taus["ninds_apb"] == taus["ninds_adm"] == 0.9 and taus["sparc9_cervical"] == 0.6
+    assert taus["hbmep_monopolar"] == taus["hbmep_bipolar"] == 0.8 and taus["inhouse"] is None   # in-house: undeclared
 
 
 def test_system_series_formats_the_legend_by_role(cells: pd.DataFrame) -> None:

@@ -19,7 +19,10 @@ reconstructor. A fixed design does not depend on the rep, so it has one cell per
 design with every reconstructor; ``false`` keeps each surrogate-driven design with its own model only (model-free and
 fixed designs still go to every reconstructor).
 
-Writes ``<output_root>/<dataset>/<tag>/``: ``config.yaml`` (resolved, with model versions), ``tables/steps.csv`` (one
+A config may be a thin overlay on another (``extends`` / ``append``, :func:`pfns4neurostim.config.load_extended_yaml`):
+the finetuning runs (``configs/experiment/finetuning/``) extend the plain ones with the TabPFN-2.5-RC row.
+
+Writes ``<output_root>/<dataset>[/<condition>]/<tag>/`` (:func:`run_path`): ``config.yaml`` (resolved, with model versions), ``tables/steps.csv`` (one
 row per cell and scored prefix), ``tables/cells.csv`` (one row per cell: the AUC endpoint, final readouts, timings),
 ``tables/sequences.csv`` (every query of every design), ``tables/held_out.csv`` and ``figures/`` (SVG): the error
 curves, and the per-task reconstruction illustrations selected by ``figures.illustration``
@@ -43,7 +46,7 @@ import pandas as pd
 import yaml
 
 from ..acquisition.registry import build_acquisition
-from ..config import _load_group, apply_overrides
+from ..config import _load_group, apply_overrides, load_extended_yaml
 from ..data.bed_tasks import ReconTask
 from ..data.preprocessing import RECON_Y_MODES
 from ..data.channels import parse_shard
@@ -55,7 +58,7 @@ from ..models.fantasy import GP_CLOSED_FORM_ESTIMATOR, GP_CLOSED_FORM_UNUSED_PAR
 from ..models.registry import MODEL_REGISTRY, build_surrogate, identity_params, model_version
 from ..seeding import rng_for, set_seed
 
-__all__ = ["TASK_BUILDERS", "BedReconstructionConfig", "DesignCell", "load_bed_reconstruction_config", "build_tasks",
+__all__ = ["TASK_BUILDERS", "run_path", "BedReconstructionConfig", "DesignCell", "load_bed_reconstruction_config", "build_tasks",
            "select_tasks", "enumerate_cells", "run", "replot", "main"]
 
 #: Dataset -> lazily imported task builder ``"module:function"``; the builder signature is
@@ -72,7 +75,7 @@ TASK_ID_SELECT_KEY: str = "task_id"
 _DESIGN_EXPERIMENT: str = "bed_design"
 _RECON_EXPERIMENT: str = "bed_reconstruction"
 _KEYS: dict[str, set[str]] = {
-    "": {"experiment", "tasks", "data_root", "output_root", "cells_root", "tag", "seed", "device", "n_reps",
+    "": {"experiment", "tasks", "data_root", "output_root", "cells_root", "condition", "tag", "seed", "device", "n_reps",
          "held_out", "requery", "online_y_scaler", "budget", "n_init", "model_params", "reconstructors", "designs",
          "run_designs", "cross", "readouts", "figures"},
     "tasks": {"builder", "args", "select", "max_tasks"},
@@ -92,6 +95,23 @@ _TABLES: tuple[str, ...] = ("steps", "cells", "sequences", "held_out")
 DEFAULT_READ_WORKERS: int = 32
 
 
+def run_path(output_root: str, dataset: str, condition: str | None, tag: str) -> str:
+    """Run folder of a BED run: ``<output_root>/<dataset>[/<condition>]/<tag>`` (user, 2026-12-09: hierarchical, as
+    ``neural-drift``; e.g. ``output/bed/bed-reconstruction/ninds_tms/apb/baseline``).
+
+    Args:
+        output_root: The study folder (``output/bed/bed-reconstruction``, ``output/bed/finetuning/bed-reconstruction``).
+        dataset: The task builder (``ninds_tms``, ``hbmep_rat``, ...).
+        condition: The recording condition (``apb``, ``monopolar``, ...), or None for a dataset without one.
+        tag: The run (``baseline``, or a variant such as ``e4``).
+
+    Returns:
+        The run folder.
+    """
+    parts = [output_root, dataset] + ([condition] if condition else []) + [tag]
+    return os.path.join(*parts)
+
+
 @dataclass(frozen=True)
 class BedReconstructionConfig:
     """Resolved reconstruction config (every value from the YAML or ``--set``)."""
@@ -104,7 +124,8 @@ class BedReconstructionConfig:
 
     @property
     def run_dir(self) -> str:
-        return os.path.join(str(self.raw["output_root"]), self.dataset, str(self.raw["tag"]))
+        """``<output_root>/<dataset>[/<condition>]/<tag>`` (the condition level is skipped when null)."""
+        return run_path(str(self.raw["output_root"]), self.dataset, self.raw["condition"], str(self.raw["tag"]))
 
     @property
     def seed(self) -> int:
@@ -175,11 +196,13 @@ def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = 
         ValueError: On a missing / unknown key, an unknown builder, model, reconstructor, acquisition or readout, a
             malformed design, or an out-of-range setting.
     """
-    with open(path, "r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+    raw = load_extended_yaml(path)
     if overrides:
         raw = apply_overrides(raw, list(overrides))
     _check_scopes(raw, path)
+    if raw["condition"] is not None and (not isinstance(raw["condition"], str) or not raw["condition"]
+                                         or os.sep in raw["condition"] or "/" in raw["condition"]):
+        raise ValueError(f"{path}: condition must be null or one folder name, got {raw['condition']!r}.")
     if raw["experiment"] != "bed_reconstruction":
         raise ValueError(f"{path}: experiment must be 'bed_reconstruction', got {raw['experiment']!r}.")
     if raw["tasks"]["builder"] not in TASK_BUILDERS:

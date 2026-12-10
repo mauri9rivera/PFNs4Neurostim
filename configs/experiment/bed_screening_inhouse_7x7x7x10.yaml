@@ -14,7 +14,8 @@ loader:
     subject: rCer1.5
     metric: 0
 data_root: ./data
-output_root: output/bed_screening
+output_root: output/bed/bed-screening   # hierarchical layout (user, 2026-12-09): <root>/<dataset>[/<condition>]/<tag>
+condition: null                       # no condition level for this dataset
 tag: baseline
 seed: 42
 analysis:

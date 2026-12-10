@@ -17,10 +17,10 @@ out_dir: output/paper-draft
 formats: [svg]
 gallery_dir: reconstructions_across_models
 datasets:
-  - {run: output/bed_reconstruction/ninds_tms/apb, title: "NINDS TMS, APB"}
-  - {run: output/bed_reconstruction/ninds_tms/adm, title: "NINDS TMS, ADM"}
-  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat, monopolar"}
-  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat, bipolar"}
+  - {run: output/bed/finetuning/bed-reconstruction/ninds_tms/apb/baseline, title: "NINDS TMS, APB"}
+  - {run: output/bed/finetuning/bed-reconstruction/ninds_tms/adm/baseline, title: "NINDS TMS, ADM"}
+  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/monopolar/baseline, title: "hbMEP rat, monopolar"}
+  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/bipolar/baseline, title: "hbMEP rat, bipolar"}
 illustration:
   style: models
   designs: [random]

@@ -43,6 +43,7 @@ __all__ = [
     "resolved_dict",
     "compose",
     "apply_overrides",
+    "load_extended_yaml",
     "dataset_config_from_raw",
     "CONFIG_ROOT",
 ]
@@ -360,6 +361,57 @@ def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
         else:
             out[key] = copy.deepcopy(value)
     return out
+
+
+#: Overlay keys of :func:`load_extended_yaml`: the base config (path relative to the overlay's folder) and the lists to
+#: extend (dotted key -> items appended to the base's list at that key).
+EXTENDS_KEY: str = "extends"
+APPEND_KEY: str = "append"
+
+
+def load_extended_yaml(path: str, _seen: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Read a YAML config that may be a thin overlay on another one.
+
+    An overlay names its base with ``extends: <path>`` (relative to the overlay's own folder; the base may itself
+    extend another). Its ``append`` mapping lists, per dotted key, items appended to the base's list at that key; every
+    other key is deep-merged over the base (nested mappings merge, scalars and lists replace). A file without
+    ``extends`` is returned as read. The result never holds ``extends`` or ``append``, so a resolved config written
+    from it is complete on its own.
+
+    Args:
+        path: The YAML file.
+        _seen: Files already on the extends chain (cycle detection; internal).
+
+    Returns:
+        The resolved mapping.
+
+    Raises:
+        ValueError: On an extends cycle, an ``append`` without ``extends``, or an ``append`` key that does not name a
+            list in the base.
+    """
+    real = os.path.realpath(path)
+    if real in _seen:
+        raise ValueError(f"Config extends cycle: {' -> '.join(_seen + (real,))}")
+    data = _read_yaml(path)
+    base_rel = data.pop(EXTENDS_KEY, None)
+    append = data.pop(APPEND_KEY, None) or {}
+    if base_rel is None:
+        if append:
+            raise ValueError(f"{path}: '{APPEND_KEY}' needs '{EXTENDS_KEY}' (there is no base list to append to).")
+        return data
+    base = load_extended_yaml(os.path.join(os.path.dirname(path), str(base_rel)), _seen + (real,))
+    if not isinstance(append, dict):
+        raise ValueError(f"{path}: '{APPEND_KEY}' must map dotted keys to lists of items.")
+    for dotted, items in append.items():
+        node: Any = base
+        parts = str(dotted).split(".")
+        for part in parts[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+        target = node.get(parts[-1]) if isinstance(node, dict) else None
+        if not isinstance(target, list) or not isinstance(items, list):
+            raise ValueError(f"{path}: append key {dotted!r} must name a list in the base and give a list of items.")
+        node[parts[-1]] = target + copy.deepcopy(items)
+    return _deep_merge(base, data)
 
 
 def _parse_override(token: str) -> tuple[list[str], Any]:

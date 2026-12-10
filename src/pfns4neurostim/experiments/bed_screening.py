@@ -5,7 +5,7 @@
     python -m pfns4neurostim bed_screening --config configs/experiment/bed_screening_5d_rat.yaml
     python -m pfns4neurostim bed_screening --config configs/experiment/bed_screening_5d_rat.yaml --replot
 
-Writes ``<output_root>/<loader>/<tag>/`` (the loader name is the table's ``source_id``): ``config.yaml``
+Writes ``<output_root>/<loader>[/<condition>]/<tag>/`` (the loader name is the table's ``source_id``): ``config.yaml``
 (resolved), ``tables/`` (the trial table and one CSV per view) and ``figures/`` (one SVG per view that has something to
 show; a view not applicable to the dataset writes no figure, its table says why).
 ``--replot`` rebuilds the figures from ``tables/`` alone.
@@ -37,7 +37,7 @@ from ..visualization import style
 __all__ = ["BedScreeningConfig", "load_bed_screening_config", "main", "run", "replot"]
 
 _KEYS: dict[str, set[str]] = {
-    "": {"experiment", "loader", "data_root", "output_root", "tag", "seed", "analysis", "figures"},
+    "": {"experiment", "loader", "data_root", "output_root", "condition", "tag", "seed", "analysis", "figures"},
     "loader": {"name", "args"},
     "analysis": {"n_splits", "min_repeated_fraction", "min_sites", "min_order_trials", "population_grid_points",
                  "population_min_subject_fraction", "d3_split_by", "d5_row_axis", "pulse_count_axes",
@@ -144,7 +144,10 @@ def load_bed_screening_config(path: str, overrides: Sequence[str] | None = None)
 
 
 def _run_dir(cfg: BedScreeningConfig) -> str:
-    return os.path.join(str(cfg.raw["output_root"]), cfg.loader, str(cfg.raw["tag"]))
+    """``<output_root>/<loader>[/<condition>]/<tag>`` (hierarchical, as the reconstruction runs; user, 2026-12-09)."""
+    from .bed_reconstruction import run_path  # noqa: PLC0415
+
+    return run_path(str(cfg.raw["output_root"]), cfg.loader, cfg.raw["condition"], str(cfg.raw["tag"]))
 
 
 def _resolve_focus(cfg: BedScreeningConfig, bt: BedTrials) -> dict[str, str]:

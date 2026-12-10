@@ -109,7 +109,7 @@ def test_task_id_is_path_safe() -> None:
 @pytest.mark.parametrize("run,expected", [("apb", {"NT05": 6, "NT05A": 4, "NT05B": 9}),
                                           ("adm", {"IOC": 41, "NT4": 7})])
 def test_real_screening_tables(run: str, expected: dict[str, int]) -> None:
-    path = os.path.join(REPO, "output", "bed_screening", "ninds_tms", run, "tables", "trials")
+    path = os.path.join(REPO, "output", "bed", "bed-screening", "ninds_tms", run, "baseline", "tables", "trials")
     if not os.path.isdir(path):
         pytest.skip(f"screening table {path} not present")
     tasks = build_ninds_tasks(load_trials(path), drop_sham=True)

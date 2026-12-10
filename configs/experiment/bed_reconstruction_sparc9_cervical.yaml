@@ -91,9 +91,10 @@ tasks:
     frequency: null
   max_tasks: null                        # first N tasks in task-id order (a declared slice), or null
 data_root: ./data
-output_root: output/bed_reconstruction
+output_root: output/bed/bed-reconstruction   # hierarchical layout (user, 2026-12-09): <root>/<dataset>[/<condition>]/<tag>
 cells_root: output/cells
-tag: cervical                       # merged run (user, 2026-12-01; was cervical_criteria)
+condition: cervical                        # recording condition (was the tag before 2026-12-09)
+tag: baseline
 seed: 42
 device: cpu
 n_reps: 5                                # P2 repetitions (initial design and tie-breaks); P1 is deterministic

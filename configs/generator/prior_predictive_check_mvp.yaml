@@ -26,7 +26,7 @@
 name: prior_predictive_check_mvp
 generator_config: configs/generator/recruitment_prior_mvp.yaml
 data_root: ./data                       # as in the bed_reconstruction configs; --data-root on the command line
-output_root: output/recruitment_prior/prior_predictive_check   # run dir: <output_root>/<generator_id>/
+output_root: output/bed/finetuning/prior-predictive-check   # run dir: <output_root>/<generator_id>/ (output/bed/ layout, user 2026-12-09)
 
 real_task_configs:                      # name -> the Step 8 replay config whose tasks are checked
   hbmep_monopolar: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml

@@ -39,8 +39,9 @@ loader:
     groups: [10 Hz Ventral Gastric Branch VNS]
     sessions: null
 data_root: ./data
-output_root: output/bed_screening
-tag: gastric_branch
+output_root: output/bed/bed-screening   # hierarchical layout (user, 2026-12-09): <root>/<dataset>[/<condition>]/<tag>
+condition: gastric_branch                        # recording condition (was the tag before 2026-12-09)
+tag: baseline
 seed: 42
 analysis:
   n_splits: 50                 # split-half draws (data.ground_truth default order of magnitude)

@@ -59,8 +59,9 @@ tasks:
     channel: null
   max_tasks: null
 data_root: ./data
-output_root: output/bed_reconstruction
+output_root: output/bed/bed-reconstruction   # hierarchical layout (user, 2026-12-09): <root>/<dataset>[/<condition>]/<tag>
 cells_root: output/cells
+condition: null                       # no condition level for this dataset
 tag: e4
 seed: 42
 device: cpu

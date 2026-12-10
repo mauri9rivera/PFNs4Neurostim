@@ -32,7 +32,7 @@ the **order of download and visualization only** (plan: `.research_assistant/doc
    `source_id` to equal the loader name).
 5. **Config**: `configs/experiment/bed_screening_<id>.yaml` (copy one; loader arguments under `loader.args`, never
    `data_root`). Run `python -m pfns4neurostim bed_screening --config <it>`; outputs go to
-   `output/bed_screening/<id>/<tag>/`, `--replot` rebuilds the figures from the tables.
+   `output/bed/bed-screening/<id>[/<condition>]/<tag>/`, `--replot` rebuilds the figures from the tables.
 6. **Tests**: `tests/data/test_bed_<id>.py` on a small synthetic file written into a `tmp_path` raw directory (known
    values, the declared choices, each fail-fast error), plus an optional test on the real file that skips when it is
    absent.

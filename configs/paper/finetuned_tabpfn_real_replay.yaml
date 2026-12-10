@@ -24,10 +24,10 @@ formats: [svg]
 finetuned: tabpfn_v2_5_rcft
 untouched: tabpfn_v2_5
 datasets:
-  - {run: output/bed_reconstruction/ninds_tms/apb, title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
-  - {run: output/bed_reconstruction/ninds_tms/adm, title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
-  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
-  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
+  - {run: output/bed/finetuning/bed-reconstruction/ninds_tms/apb/baseline, title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
+  - {run: output/bed/finetuning/bed-reconstruction/ninds_tms/adm/baseline, title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
+  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/monopolar/baseline, title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
+  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/bipolar/baseline, title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
 random_design:
   name: finetuned_tabpfn_vs_untouched_random_design
   design: random

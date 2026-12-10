@@ -20,8 +20,8 @@ formats: [svg]
 preview_dir: hbmep_style_preview
 examples_dir: examples
 datasets:
-  - {run: output/bed_reconstruction/hbmep_rat/monopolar, title: "hbMEP rat, monopolar"}
-  - {run: output/bed_reconstruction/hbmep_rat/bipolar, title: "hbMEP rat, bipolar"}
+  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/monopolar/baseline, title: "hbMEP rat, monopolar"}
+  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/bipolar/baseline, title: "hbMEP rat, bipolar"}
 elpd:
   rows: [tabpfn_v2_5, tabpfn_v2_5_rcft, gp_mll, hbmep_rectified_logistic, hbmep_logistic5]
   snapshot_key: t

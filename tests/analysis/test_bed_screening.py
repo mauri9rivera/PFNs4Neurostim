@@ -155,7 +155,7 @@ def test_runner_end_to_end_and_replot(tmp_path: Any, monkeypatch: pytest.MonkeyP
     cfg_path = tmp_path / "bed_screening_synthetic.yaml"
     cfg_path.write_text(yaml.safe_dump({
         "experiment": "bed_screening", "loader": {"name": "synthetic", "args": {}}, "data_root": str(tmp_path),
-        "output_root": str(tmp_path / "out"), "tag": "baseline", "seed": 42,
+        "output_root": str(tmp_path / "out"), "condition": None, "tag": "baseline", "seed": 42,
         "analysis": {"n_splits": 10, "min_repeated_fraction": 0.5, "min_sites": 3, "min_order_trials": 10,
                      "population_grid_points": 50, "population_min_subject_fraction": 0.5},
         "figures": {"focus": {"subject": None, "condition": None, "channel": None}, "formats": ["svg"]},
@@ -238,7 +238,7 @@ def test_runner_splits_d3_into_a_folder_of_tasks(tmp_path: Any, monkeypatch: pyt
     monkeypatch.setitem(registry.LOADERS, "synthetic", lambda **kw: make_table(reps=6))
     cfg = {
         "experiment": "bed_screening", "loader": {"name": "synthetic", "args": {}}, "data_root": str(tmp_path),
-        "output_root": str(tmp_path / "out"), "tag": "baseline", "seed": 42,
+        "output_root": str(tmp_path / "out"), "condition": None, "tag": "baseline", "seed": 42,
         "analysis": {"n_splits": 10, "min_repeated_fraction": 0.5, "min_sites": 3, "min_order_trials": 10,
                      "population_grid_points": 50, "population_min_subject_fraction": 0.5,
                      "d3_split_by": [{"column": "pw", "format": "P{:g}"}]},
@@ -317,7 +317,7 @@ def test_runner_d5_row_axis_records_rows_and_replots(tmp_path: Any, monkeypatch:
     monkeypatch.setitem(registry.LOADERS, "synthetic", lambda **kw: make_between_subject_table())
     cfg = {
         "experiment": "bed_screening", "loader": {"name": "synthetic", "args": {}}, "data_root": str(tmp_path),
-        "output_root": str(tmp_path / "out"), "tag": "baseline", "seed": 42,
+        "output_root": str(tmp_path / "out"), "condition": None, "tag": "baseline", "seed": 42,
         "analysis": {"n_splits": 10, "min_repeated_fraction": 0.5, "min_sites": 3, "min_order_trials": 10,
                      "population_grid_points": 50, "population_min_subject_fraction": 0.5, "d5_row_axis": "freq"},
         "figures": {"focus": {"subject": None, "condition": None, "channel": None}, "formats": ["svg"]},
@@ -385,7 +385,7 @@ def test_runner_per_channel_writes_one_task_per_channel(tmp_path: Any, monkeypat
     monkeypatch.setitem(registry.LOADERS, "synthetic", lambda **kw: make_waveform_table())
     cfg = {
         "experiment": "bed_screening", "loader": {"name": "synthetic", "args": {}}, "data_root": str(tmp_path),
-        "output_root": str(tmp_path / "out"), "tag": "baseline", "seed": 42,
+        "output_root": str(tmp_path / "out"), "condition": None, "tag": "baseline", "seed": 42,
         "analysis": {"n_splits": 10, "min_repeated_fraction": 0.5, "min_sites": 3, "min_order_trials": 10,
                      "population_grid_points": 50, "population_min_subject_fraction": 0.5,
                      "pulse_count_axes": {"frequency": "frequency", "duration": "train_duration",

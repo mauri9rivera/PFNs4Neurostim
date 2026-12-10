@@ -270,7 +270,7 @@ def _write_config(tmp_path: Any, **override: Any) -> str:
         "experiment": "bed_reconstruction",
         "tasks": {"builder": "toy", "args": {}, "select": {"subject": None}, "max_tasks": None},
         "data_root": str(tmp_path), "output_root": str(tmp_path / "out"), "cells_root": str(tmp_path / "cells"),
-        "tag": "t", "seed": SEED, "device": "cpu", "n_reps": 2, "held_out": {"fraction": 0.25}, "requery": False,
+        "condition": None, "tag": "t", "seed": SEED, "device": "cpu", "n_reps": 2, "held_out": {"fraction": 0.25}, "requery": False,
         "online_y_scaler": "minmax", "budget": 6, "n_init": 2,
         "model_params": {"gp_naive": GP_FIXED}, "reconstructors": ["gp_naive", "observed_mean"],
         "designs": [
