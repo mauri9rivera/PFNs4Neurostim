@@ -35,6 +35,17 @@ set -euo pipefail
 
 REPO_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
 cd "${REPO_DIR}"
+# Outside an array (one job per `narval.sh do sbatch` call, which has no --array): pass the run as arguments,
+#   <sweep> <index> [--overwrite] [key=value ...]   e.g.  crps 1 output_root=output/recruitment_prior/finetune
+# The key=value pairs are appended to --set. With no arguments the array task id selects the run, as before.
+EXTRA_SETS=()
+if [ "$#" -gt 0 ]; then
+  [ "$#" -ge 2 ] || { echo "usage: $0 <sweep> <index> [--overwrite] [key=value ...]" >&2; exit 2; }
+  export RECRUITMENT_SWEEP="$1" RECRUITMENT_INDEX="$2"; shift 2
+  if [ "${1:-}" = "--overwrite" ]; then OVERWRITE=1; shift; fi
+  EXTRA_SETS=("$@")
+fi
+
 # shellcheck disable=SC1091
 source "${REPO_DIR}/scripts/_job_common.sh"
 # shellcheck disable=SC1091
@@ -42,11 +53,11 @@ source "${REPO_DIR}/scripts/_recruitment_step7.sh"
 
 TAG="$(recruitment_tag)"
 read -r -a SETS <<< "$(recruitment_sets)"
-echo "[rcft_finetune] node=$(hostname) job=${SLURM_JOB_ID:-none} array_task=${SLURM_ARRAY_TASK_ID} sweep=${RECRUITMENT_SWEEP} tag=${TAG} sets=${SETS[*]} config=${RECRUITMENT_CONFIG}"
+echo "[rcft_finetune] node=$(hostname) job=${SLURM_JOB_ID:-none} array_task=${SLURM_ARRAY_TASK_ID:-none} index=$(recruitment_index) sweep=${RECRUITMENT_SWEEP} tag=${TAG} sets=${SETS[*]} config=${RECRUITMENT_CONFIG}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 recruitment_prepare
 job_activate
 FLAGS=()
 if [ "${OVERWRITE:-0}" = "1" ]; then FLAGS+=(--overwrite); fi
-srun python -m pfns4neurostim finetune_recruitment finetune --config "${RECRUITMENT_CONFIG}" --set "${SETS[@]}" "tag=${TAG}" ${FLAGS[@]+"${FLAGS[@]}"}
+srun python -m pfns4neurostim finetune_recruitment finetune --config "${RECRUITMENT_CONFIG}" --set "${SETS[@]}" "tag=${TAG}" ${EXTRA_SETS[@]+"${EXTRA_SETS[@]}"} ${FLAGS[@]+"${FLAGS[@]}"}
 echo "[rcft_finetune] done: ${TAG}"

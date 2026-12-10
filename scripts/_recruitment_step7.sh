@@ -34,8 +34,8 @@ recruitment_array_range() {   # the --array range covering every run of the swee
   echo "0-$((${#RECRUITMENT_TAGS[@]} - 1))"
 }
 
-recruitment_index() {   # this array task's index into the sweep (SLURM_ARRAY_TASK_ID), checked
-  local idx="${SLURM_ARRAY_TASK_ID:?submit as an array: sbatch --array=0-2 ...}"
+recruitment_index() {   # this job's index into the sweep (RECRUITMENT_INDEX, else SLURM_ARRAY_TASK_ID), checked
+  local idx="${RECRUITMENT_INDEX:-${SLURM_ARRAY_TASK_ID:?submit as an array (sbatch --array=0-2 ...) or pass <sweep> <index>}}"
   if [ "${idx}" -lt 0 ] || [ "${idx}" -ge "${#RECRUITMENT_TAGS[@]}" ]; then
     echo "array index ${idx} outside 0-$((${#RECRUITMENT_TAGS[@]} - 1))" >&2
     return 1
