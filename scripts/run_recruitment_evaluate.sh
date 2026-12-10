@@ -2,9 +2,10 @@
 # Step 7 (c): evaluate one finetuned run on the held-out synthetic TEST split, ONE JOB PER LEARNING RATE (array task i =
 # RECRUITMENT_LRS[i]; the same index as the finetune task it follows).
 #
-# Resource estimate (measured 2026-12-08 on a local RTX-class GPU, real TabPFN-2.5, 120 test tasks): about 0.28 s per
-# task and model (fit + predict on context, query and grid), so 10,002 x 2 x 0.28 s = about 95 min. Requested: 1 GPU,
-# 4 CPUs, 6 GB, 04:00:00 (about 2.5x). Adjust after the first run's seff.
+# Resources, measured on Narval 2026-12-09 (job 11866721, array 0-2, one a100_2g.10gb slice each): 0.27 s per task and
+# model (fit + predict on context, query and grid), 10,002 x 2 pairs in 1 h 31-34 min; peak RSS 1.7-1.9 GB; CPU
+# efficiency 52 % of 2 cores (the earlier run on 4 cores was 28 % and only 3 % faster). Requested: 1 GPU (2g slice is
+# ample: NARVAL_GPU=a100_2g.10gb), 2 CPUs, 4 GB (2x the peak), 02:30:00 (1.6x).
 #
 # The command is complete as written: evaluate reads its settings from the `evaluate:` block of the experiment YAML and
 # scores <run_dir>/best.ckpt of the run named by tag=lr_<lr> (evaluate.checkpoint: null). Off-the-shelf TabPFN-2.5 is
@@ -17,10 +18,10 @@
 #SBATCH --error=logs/rcft_evaluate_%A_%a.err
 # Partition/account/GPU type are cluster-specific and come from the command line (scripts/cluster.sh flags gpu).
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=2
 #SBATCH --gres=gpu:1
-#SBATCH --mem=6G
-#SBATCH --time=04:00:00
+#SBATCH --mem=4G
+#SBATCH --time=02:30:00
 set -euo pipefail
 
 REPO_DIR="${SLURM_SUBMIT_DIR:-$PWD}"

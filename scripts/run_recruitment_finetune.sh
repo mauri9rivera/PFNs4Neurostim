@@ -4,15 +4,14 @@
 # <output_root>/<generator_id>/lr_<lr>/ holds train_log.csv, validation_log.csv, best.ckpt, final.ckpt and the resolved
 # config.yaml.
 #
-# Resource estimate (one RTX-class GPU, measured ~0.3 s per training task = 2 estimators, forward + backward, 16-task
-# accumulation): 100,000 tasks / 16 = 6,250 steps; at most 100,000 x 0.3 s = 30,000 s = 8.3 h (tasks flagged flat, about
-# 10-19 % of the prior, are skipped, so the real figure is lower). Validation every 500 steps on 1,000 tasks, plus the
-# step-0 and the final pass: 14 passes x 1,000 tasks x ~0.15 s (no backward; unmeasured) = 0.6 h. Total <= 8.9 h;
-# requested 12:00:00 (1.35x). The loop has no resume, so there is no --requeue and no --signal: a job that hits the limit
-# loses the run, which is why the margin is generous. best.ckpt is rewritten at every validation improvement, so a killed
-# run still leaves the best checkpoint so far. Host memory 6 GB (one TabPFN process peaked 1.4-2.3 GB RSS in earlier jobs;
-# this loop streams the tasks; unmeasured for this job), 4 CPUs (the per-task preprocessing is CPU work). GPU memory is
-# small (a 10 M-parameter model, one task per forward pass).
+# Resources, measured on Narval 2026-12-08/09 (jobs 11810168_1, 11818094_0, 11818094_2; one a100_2g.10gb slice each):
+# 6,113 steps of 16 tasks (100,000 tasks; 2.2 % flagged flat and skipped) at 3.3-3.4 s per step, plus 14 validation
+# passes of 1,000 tasks at about 115 s each: 5 h 55 min to 6 h 10 min per learning rate. Peak RSS 2.0-2.2 GB; CPU
+# efficiency 24 % of 4 cores (about one busy core: the per-task preprocessing is single-threaded). GPU memory 0.5 GiB
+# (local RTX 3060 shadow test), so a 2g MIG slice is ample: NARVAL_GPU=a100_2g.10gb. Requested: 2 CPUs, 4 GB (1.8x the
+# peak), 09:00:00 (1.45x the slowest run). The loop has no resume, so there is no --requeue and no --signal: a job that
+# hits the limit loses its final checkpoint; best.ckpt is rewritten at every validation improvement, so a killed run
+# still leaves the best checkpoint so far.
 # Narval compute nodes are offline: pre-download the base checkpoint on the login node first
 # (bash scripts/narval_setup.sh weights main).
 #
@@ -25,10 +24,10 @@
 #SBATCH --error=logs/rcft_finetune_%A_%a.err
 # Partition/account/GPU type are cluster-specific and come from the command line (scripts/cluster.sh flags gpu).
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=2
 #SBATCH --gres=gpu:1
-#SBATCH --mem=6G
-#SBATCH --time=12:00:00
+#SBATCH --mem=4G
+#SBATCH --time=09:00:00
 set -euo pipefail
 
 REPO_DIR="${SLURM_SUBMIT_DIR:-$PWD}"

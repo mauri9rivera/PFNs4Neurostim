@@ -6,7 +6,8 @@
 #   SKIP_GENERATE=1 bash scripts/submit_recruitment_step7.sh      # shards already written: no generate job, no dependency
 #
 # Runs unchanged on Mila and Narval: the cluster-specific sbatch flags come from scripts/cluster.sh. Resource estimates are
-# in the header of each run_recruitment_*.sh (generate ~4 min; finetune <= 8.9 h per learning rate; evaluate ~95 min).
+# in the header of each run_recruitment_*.sh, measured on Narval (generate 6 min; finetune about 6 h per learning rate;
+# evaluate about 1 h 35 min). On Narval submit with NARVAL_GPU=a100_2g.10gb: the jobs use 0.5 GiB of GPU memory.
 # On Mila `main` caps a user at 2 GPUs, so the third finetune task waits in the queue. Watch with `squeue --me`.
 # Dependencies: finetune needs generate to finish OK (afterok); evaluate i needs finetune i to finish OK (aftercorr), so a
 # failed learning rate does not cancel the other two.
