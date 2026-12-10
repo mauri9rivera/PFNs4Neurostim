@@ -24,8 +24,10 @@
 #   from TabPFN's own loss code. crps_scale (c) is measured once on the pretrained model with `loss-scale` (median ratio of
 #   the two terms' step-gradient norms) and written below before any crps_alpha > 0 run, so the learning rate carries over.
 #   Arms: crps_alpha 0 (the Step 7 lr_1.0e-5 run), 0.5 and 1, each at learning_rate 1.0e-5. Each arm keeps its best checkpoint
-#   on its own validation objective; the arms are compared on the test set only (ELPD, with 90 % coverage inside a band
-#   declared before the runs), never on their validation losses, which are different objectives.
+#   on its own validation objective; the arms are compared on the test set only, never on their validation losses, which
+#   are different objectives. Rule declared 2026-12-10 (user), before any arm's coverage was seen: eligible if pooled
+#   cover_90 is in [0.85, 0.95]; among eligible arms, highest pooled mean ELPD; none eligible -> the arm closest to 0.90,
+#   rule reported as failed (plan.md Step 9).
 #
 # FIGURES (user, 2026-12-09): `figures` draws *Finetuning on the synthetic recruitment prior* from the finished runs' logs and
 #   evaluate/summary.csv (nothing is recomputed) into <output_root>/<generator_id>/<figures.output_dir>/. The statistic each

@@ -245,6 +245,13 @@ against the Step 7 checkpoint at the same compute (100,000 tasks), and both sele
   - Evaluation: add interval coverage (50 % and 90 %) and CRPS to `evaluation/recruitment_test.py`, then the Step 7
     test set. Choose α on ELPD, with 90 % coverage within a band declared before the runs. Replay the chosen arm on
     the Step 8 datasets.
+  - **Selection rule, declared 2026-12-10 (user) before any arm's coverage was seen** (no arm, α = 0 included, had
+    been scored for coverage; the Step 7 evaluation predates the metric):
+    1. An arm is eligible when its `cover_90` on the synthetic test set, pooled over all context sizes
+       (`context_size = all` in `evaluate/summary.csv`, mean over tasks), lies in **[0.85, 0.95]**.
+    2. Among eligible arms, the one with the highest mean ELPD (same pooled row) is chosen.
+    3. If no arm is eligible, the arm whose `cover_90` is closest to 0.90 is kept, and the rule is reported as failed.
+    4. `cover_50`, CRPS and the per-context-size coverages are reported next to the choice but do not decide it.
   - *Built 2026-12-10, not yet run on the cluster.* Loop: `objective`, `batch_loss_terms` and `measure_loss_scale` in
     `models/pfn/finetune/loop.py`; both terms in the train and validation logs (`ce`, `crps`). Config keys
     `finetune.crps_alpha`, `crps_scale`, `loss_scale_steps`; a CRPS run with `crps_scale: null` is refused. Evaluation:
