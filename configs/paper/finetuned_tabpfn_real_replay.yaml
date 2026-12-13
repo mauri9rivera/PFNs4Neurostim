@@ -14,7 +14,8 @@
 #   averaged per task), the read-out window (5-12 queries) shaded; (3) the median paired difference RC minus TabPFN-2.5
 #   over tasks (R^2 > 0 and nRMSE < 0 favour RC) at 5 / 8 / 10 / 12 queries, with a percentile-bootstrap CI over tasks;
 #   (4) ELPD (mean +/- SEM over the (task, rep) cells) at 25 / 50 / 75 / 100 % of the budget.
-# Figure 2 (active_designs): each surrogate on its OWN max-variance design (the same criterion driven by each model), solid
+# Figures 2-4 (active_designs.figures, one per criterion: max-variance, EIG, max-entropy; user 2026-12-10: IMSE and EPIG
+#   are not run for the RC row): each surrogate on its OWN design for that criterion (driven by each model), solid
 #   with a band, and on the random reference (light, no band); rows: R^2, nRMSE, and E2 (share of tasks x reps that
 #   reached R^2 >= tau by each query count; tau from each dataset's experiment config, first crossing).
 kind: finetuned_replay
@@ -40,12 +41,22 @@ random_design:
   height: 8.6                # inches
   row_heights: [1.15, 1.15, 1.0, 1.0]
 active_designs:
-  name: active_designs_with_finetuned_tabpfn
   reference_design: random
-  systems:                   # each surrogate on its own max-variance design (named, not resolved by the best-design rule)
-    - {reconstructor: tabpfn_v2_5_rcft, design: max_variance_rcft}
-    - {reconstructor: tabpfn_v2_5, design: max_variance}
-    - {reconstructor: gp_mll, design: max_variance_gp}
+  figures:                   # one figure per criterion; each surrogate on its own design (named, not best-design rule)
+    - name: active_designs_with_finetuned_tabpfn
+      systems:               # max-variance
+        - {reconstructor: tabpfn_v2_5_rcft, design: max_variance_rcft}
+        - {reconstructor: tabpfn_v2_5, design: max_variance}
+        - {reconstructor: gp_mll, design: max_variance_gp}
+    - name: active_designs_with_finetuned_tabpfn_eig
+      systems:               # EIG, K = 32 strata for both PFNs (the frozen GP's EIG is closed form)
+        - {reconstructor: tabpfn_v2_5_rcft, design: eig_rcft}
+        - {reconstructor: tabpfn_v2_5, design: eig}
+        - {reconstructor: gp_mll, design: eig_gp}
+    - name: active_designs_with_finetuned_tabpfn_max_entropy
+      systems:               # max-entropy; no GP row: a Gaussian's entropy ranks sites exactly as its variance does,
+        - {reconstructor: tabpfn_v2_5_rcft, design: max_entropy_rcft}   # so GP max-entropy is max_variance_gp above
+        - {reconstructor: tabpfn_v2_5, design: max_entropy}
   readouts: {r2: r2_all, nrmse: rmse_norm_all}
   floor: 0.0
   reach: {readout: r2_all, crossing: first, ylim: [0, 100]}

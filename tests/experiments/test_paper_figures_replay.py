@@ -21,7 +21,9 @@ RC, BASE, GP = "tabpfn_v2_5_rcft", "tabpfn_v2_5", "gp_mll"
 #: (reconstructor, design, design_label, offset of the R^2 curve): RC is better than the base by 0.05.
 SYSTEMS = [(BASE, "random", "random", 0.0), (RC, "random", "random", 0.05), (GP, "random", "random", -0.1),
            (BASE, "max_variance", "max_variance:tabpfn_v2_5", 0.02), (RC, "max_variance_rcft", "max_variance_rcft:rcft", 0.07),
-           (GP, "max_variance_gp", "max_variance_gp:gp_mll", -0.05)]
+           (GP, "max_variance_gp", "max_variance_gp:gp_mll", -0.05),
+           (BASE, "eig", "eig:tabpfn_v2_5", 0.03), (RC, "eig_rcft", "eig_rcft:rcft", 0.08), (GP, "eig_gp", "eig_gp:gp_mll", -0.04),
+           (BASE, "max_entropy", "max_entropy:tabpfn_v2_5", 0.01), (RC, "max_entropy_rcft", "max_entropy_rcft:rcft", 0.06)]
 
 
 def _run(root: Path, name: str, *, with_rc: bool, seed: int) -> str:
@@ -67,20 +69,24 @@ def _config(tmp_path: Path, *, with_rc: bool) -> str:
 def test_the_real_replay_config_loads_and_writes_svg_only() -> None:
     cfg = pf.load_paper_config(str(REPO / "configs" / "paper" / "finetuned_tabpfn_real_replay.yaml"))
     assert cfg["formats"] == ["svg"] and len(cfg["datasets"]) == 4
-    assert [s["design"] for s in cfg["active_designs"]["systems"]] == ["max_variance_rcft", "max_variance", "max_variance_gp"]
+    figures = {f["name"]: [s["design"] for s in f["systems"]] for f in cfg["active_designs"]["figures"]}
+    assert figures == {"active_designs_with_finetuned_tabpfn": ["max_variance_rcft", "max_variance", "max_variance_gp"],
+                       "active_designs_with_finetuned_tabpfn_eig": ["eig_rcft", "eig", "eig_gp"],
+                       "active_designs_with_finetuned_tabpfn_max_entropy": ["max_entropy_rcft", "max_entropy"]}
 
 
 def test_replay_renders_both_figures_when_the_finetuned_rows_exist(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     written = pf.render(_config(tmp_path, with_rc=True))
     assert sorted(os.path.basename(p) for p in written) == [
-        "active_designs_with_finetuned_tabpfn.svg", "finetuned_tabpfn_vs_untouched_random_design.svg"]
+        "active_designs_with_finetuned_tabpfn.svg", "active_designs_with_finetuned_tabpfn_eig.svg",
+        "active_designs_with_finetuned_tabpfn_max_entropy.svg", "finetuned_tabpfn_vs_untouched_random_design.svg"]
     assert all(os.path.getsize(p) > 0 for p in written)
     assert "no tabpfn_v2_5_rcft rows" not in capsys.readouterr().out
 
 
 def test_replay_runs_without_the_finetuned_rows_and_says_so(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     written = pf.render(_config(tmp_path, with_rc=False))
-    assert len(written) == 2
+    assert len(written) == 4
     out = capsys.readouterr().out
     assert out.count("no tabpfn_v2_5_rcft rows on design 'random'") == 2          # once per run
     assert out.count("no tabpfn_v2_5_rcft rows on design 'max_variance_rcft'") == 2

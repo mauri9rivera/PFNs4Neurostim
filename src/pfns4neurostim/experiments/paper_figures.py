@@ -628,22 +628,41 @@ def _render_replay_random(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
 
 
 def _render_replay_active(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
-    """*Active designs with TabPFN-2.5-RC*: R^2 and nRMSE against queries, and E2, one column per dataset.
+    """*Active designs with TabPFN-2.5-RC*, one figure per entry of ``active_designs.figures`` (one per criterion).
 
-    Each system of ``active_designs.systems`` is a reconstructor on its OWN max-variance design (named explicitly, not
-    resolved by the best-design rule: the three are the same criterion run by each surrogate), drawn solid; each
+    Args:
+        cfg: The ``finetuned_replay`` config; ``active_designs`` holds the shared settings and ``figures``, a list of
+            ``{name, systems}``.
+        out_dir: Destination directory.
+
+    Returns:
+        Written paths, in the order of ``figures``.
+    """
+    shared = {k: v for k, v in cfg["active_designs"].items() if k != "figures"}
+    written: list[str] = []
+    for fig_spec in cfg["active_designs"]["figures"]:
+        written += _render_replay_active_one(cfg, {**shared, **fig_spec}, out_dir)
+    return written
+
+
+def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], out_dir: str) -> list[str]:
+    """One active-design figure: R^2 and nRMSE against queries, and E2, one column per dataset.
+
+    Each system of ``blk["systems"]`` is a reconstructor on its OWN design for one criterion (named explicitly, not
+    resolved by the best-design rule: the same criterion run by each surrogate), drawn solid; each
     system's reconstructor on the shared reference design (random) is drawn lighter and thinner. Row 3 is E2: the share of
     tasks (x reps) at ``R^2 >= tau`` by each query count, ``tau`` from the dataset's experiment config. A system with no
     rows in a run (not computed yet) is left out of that column, with a printed note.
 
     Args:
         cfg: The ``finetuned_replay`` config.
+        blk: The shared ``active_designs`` settings merged with one ``figures`` entry (``name``, ``systems``).
         out_dir: Destination directory.
 
     Returns:
         Written paths.
     """
-    blk, datasets = cfg["active_designs"], list(cfg["datasets"])
+    datasets = list(cfg["datasets"])
     reach_cfg, ref_design = blk["reach"], str(blk["reference_design"])
     readouts = dict(blk["readouts"])
     fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(blk["height"])), layout=S.LAYOUT_ENGINE)
@@ -672,6 +691,12 @@ def _render_replay_active(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
                                "linestyle": "-", "reference": True,
                                "legend": S.PAPER_REPLAY_REFERENCE_LEGEND.format(model=S.model_label(recon),
                                                                                 design=ref_design)})
+        if not systems:                                              # none of this figure's systems is in the run yet
+            names = ", ".join(S.model_label(str(spec["reconstructor"])) for spec in blk["systems"])
+            for row in axes:
+                P.placeholder(row[j], S.PAPER_REPLAY_NO_ROWS_TEXT.format(model=names))
+            axes[0][j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
+            continue
         P.draw_convergence(axes[0][j], steps, series, value=readouts["r2"], ylabel=S.axis_label("r2_all_median"),
                            ylim=[float(blk["floor"]), 1.0])
         P.draw_convergence(axes[1][j], steps, series, value=readouts["nrmse"],

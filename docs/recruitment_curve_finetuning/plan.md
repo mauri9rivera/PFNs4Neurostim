@@ -252,6 +252,16 @@ against the Step 7 checkpoint at the same compute (100,000 tasks), and both sele
     2. Among eligible arms, the one with the highest mean ELPD (same pooled row) is chosen.
     3. If no arm is eligible, the arm whose `cover_90` is closest to 0.90 is kept, and the rule is reported as failed.
     4. `cover_50`, CRPS and the per-context-size coverages are reported next to the choice but do not decide it.
+  - *Result 2026-12-11 (α = 0 and 0.5; α = 1 held back by the user pending these).* Narval jobs 11985897 (finetune
+    `crps_0.5`, 6 h 09), 11985924 and 12047994 (evaluations; the α = 0 re-score replaced its Step 7 `evaluate/`, kept in
+    `output/.pull_backup/2026-12-11_step7_evaluate/`). Pooled over the 10,002 test tasks:
+    | α | cover_90 | cover_50 | ELPD (95 % CI) | CRPS / range | median R² |
+    |---|---|---|---|---|---|
+    | 0 (`lr_1.0e-5`) | 0.890 | 0.489 | 0.582 (0.566–0.599) | 0.1178 | 0.747 |
+    | 0.5 (`crps_0.5`) | 0.888 | 0.485 | 0.579 (0.563–0.595) | 0.1178 | 0.746 |
+    Both arms are eligible (cover_90 0.884–0.895 at every context size). Paired per task, α = 0.5 − α = 0 is
+    −0.0034 nats ELPD (bootstrap 95 % CI −0.0040 to −0.0028) and 0.0000 CRPS. **Under the rule, α = 0 is chosen** among the
+    two arms run; the CRPS term at α = 0.5 changed neither calibration nor CRPS. Whether α = 1 is run is open.
   - *Built 2026-12-10, not yet run on the cluster.* Loop: `objective`, `batch_loss_terms` and `measure_loss_scale` in
     `models/pfn/finetune/loop.py`; both terms in the train and validation logs (`ce`, `crps`). Config keys
     `finetune.crps_alpha`, `crps_scale`, `loss_scale_steps`; a CRPS run with `crps_scale: null` is refused. Evaluation:
