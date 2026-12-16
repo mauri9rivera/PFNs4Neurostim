@@ -31,6 +31,11 @@ the scale ``k`` is solved in closed form (the same device as the closed-form dB 
 (the rise passes through deterministically) and the floor SD is drawn log-uniformly from ``beyond_floor_sd`` (rise
 units). Their knob and parameter records simply omit the SNR-related keys (``None`` in the dataclass, absent in
 :meth:`NoiseParams.record`); NaN is never emitted.
+
+**Noise-free curves** (optional key ``noise_free_share``, added 2026-12-15): that share of the curves with a rise has no
+noise at all, ``y = mu`` exactly (Gamma part off, floor mean 0), so their SNR is infinite and the SNR keys are absent; the
+record carries ``noise_free = 1``. Beyond-range curves are never noise-free: a flat noise-free task is a constant. A config
+without the key draws nothing extra, so the tasks and the id of the earlier generators are unchanged.
 """
 from __future__ import annotations
 
@@ -77,6 +82,7 @@ class NoiseParams:
         floor_share: Share of the noise variance carried by the floor; ``None`` for beyond-range curves.
         c1_over_c2: Ratio ``c1 / c2`` drawn for this curve; ``None`` for beyond-range curves.
         beyond_floor_sd: Floor SD drawn for a beyond-range curve; ``None`` otherwise.
+        noise_free: Whether the curve has no noise (then ``floor_mean`` is 0 and the Gamma part is off).
     """
 
     c1: Optional[float]
@@ -88,6 +94,7 @@ class NoiseParams:
     floor_share: Optional[float] = None
     c1_over_c2: Optional[float] = None
     beyond_floor_sd: Optional[float] = None
+    noise_free: bool = False
 
     @property
     def gamma_on(self) -> bool:
@@ -105,13 +112,15 @@ class NoiseParams:
         Returns:
             Dict with ``sigma_floor``, ``floor_mean``, ``floor_cv`` always, plus ``snr_db_target``, ``floor_share``,
             ``c1_over_c2``, ``c1``, ``c2`` for curves with a Gamma part, or ``beyond_floor_sd`` for beyond-range
-            curves. Keys that do not exist are absent (never NaN).
+            curves, or ``noise_free`` (1.0) for noise-free curves. Keys that do not exist are absent (never NaN).
         """
         out: dict[str, float] = {"sigma_floor": self.floor_sd, "floor_mean": self.floor_mean,
                                  "floor_cv": self.floor_cv}
         optional = {"snr_db_target": self.snr_db, "floor_share": self.floor_share, "c1_over_c2": self.c1_over_c2,
                     "c1": self.c1, "c2": self.c2, "beyond_floor_sd": self.beyond_floor_sd}
         out.update({key: float(value) for key, value in optional.items() if value is not None})
+        if self.noise_free:
+            out["noise_free"] = 1.0
         return out
 
 
@@ -143,7 +152,8 @@ def _rise(mu: np.ndarray, offset: float, rise_eps: float) -> np.ndarray:
 def sample_noise_knobs(noise_cfg: dict[str, Any], moment_case: str, rng: np.random.Generator) -> dict[str, float]:
     """Draw the per-curve noise knobs of Axis 5.
 
-    Draw order is fixed (``snr_db``, ``floor_share``, ``c1_over_c2``) so a seed reproduces them.
+    Draw order is fixed (the noise-free coin when ``noise_free_share`` is declared, then ``snr_db``, ``floor_share``,
+    ``c1_over_c2``) so a seed reproduces them.
 
     Args:
         noise_cfg: The ``noise`` block of the generator config.
@@ -152,7 +162,8 @@ def sample_noise_knobs(noise_cfg: dict[str, Any], moment_case: str, rng: np.rand
 
     Returns:
         ``{'beyond_floor_sd'}`` for ``'beyond'`` curves (SNR undefined), otherwise ``{'snr_db', 'floor_share',
-        'c1_over_c2'}`` with the SNR uniform in dB, the floor share uniform and the ratio log-uniform.
+        'c1_over_c2'}`` with the SNR uniform in dB, the floor share uniform and the ratio log-uniform, or
+        ``{'noise_free'}`` with probability ``noise_free_share``.
 
     Raises:
         ValueError: If ``moment_case`` is not a known case or a declared range is invalid.
@@ -161,6 +172,12 @@ def sample_noise_knobs(noise_cfg: dict[str, Any], moment_case: str, rng: np.rand
         raise ValueError(f"noise: unknown moment_case {moment_case!r}; expected one of {MOMENT_CASES}.")
     if moment_case == _BEYOND_CASE:
         return {"beyond_floor_sd": draw_log_uniform(noise_cfg["beyond_floor_sd"], rng, "noise.beyond_floor_sd")}
+    if "noise_free_share" in noise_cfg:
+        free_share = float(noise_cfg["noise_free_share"])
+        if not 0.0 <= free_share <= 1.0:
+            raise ValueError(f"noise: noise_free_share must be in [0, 1], got {free_share}.")
+        if float(rng.random()) < free_share:
+            return {"noise_free": 1.0}
     snr_lo, snr_hi = (float(v) for v in noise_cfg["snr_db"])
     share_lo, share_hi = (float(v) for v in noise_cfg["floor_share"])
     if not (snr_lo <= snr_hi and 0.0 < share_lo <= share_hi < 1.0):   # a degenerate range fixes the axis
@@ -178,7 +195,8 @@ def solve_noise(mu_grid: np.ndarray, offset: float, knobs: dict[str, float], noi
         mu_grid: Noise-free mean on the signal grid, shape [n_grid]; the SNR variance is taken over it.
         offset: Baseline ``g`` of the curve.
         knobs: Output of :func:`sample_noise_knobs`. The presence of ``'beyond_floor_sd'`` selects the beyond-range
-            branch; otherwise ``snr_db``, ``floor_share`` and ``c1_over_c2`` are all required.
+            branch and ``'noise_free'`` the noiseless one; otherwise ``snr_db``, ``floor_share`` and ``c1_over_c2`` are all
+            required.
         noise_cfg: The ``noise`` block (uses ``floor_cv`` and ``rise_eps``).
 
     Returns:
@@ -204,6 +222,12 @@ def solve_noise(mu_grid: np.ndarray, offset: float, knobs: dict[str, float], noi
             raise RuntimeError(f"noise: non-positive beyond floor SD {sd}.")
         return NoiseParams(c1=None, c2=None, floor_mean=sd / floor_cv, floor_cv=floor_cv, rise_eps=rise_eps,
                            beyond_floor_sd=sd)
+
+    if "noise_free" in knobs:
+        extra = set(knobs) - {"noise_free"}
+        if extra:
+            raise ValueError(f"noise: noise-free knobs carry no other keys, got extra {sorted(extra)}.")
+        return NoiseParams(c1=None, c2=None, floor_mean=0.0, floor_cv=floor_cv, rise_eps=rise_eps, noise_free=True)
 
     missing = {"snr_db", "floor_share", "c1_over_c2"} - set(knobs)
     if missing:
@@ -312,8 +336,10 @@ def analytic_snr_db(mu_grid: np.ndarray, offset: float, params: NoiseParams) -> 
         ``10 log10(Var_grid(mu) / mean_grid(noise_variance))``.
 
     Raises:
-        ValueError: If the grid is flat (SNR undefined, e.g. a beyond-range curve).
+        ValueError: If the grid is flat (SNR undefined, e.g. a beyond-range curve) or the curve is noise-free (infinite).
     """
+    if params.noise_free:
+        raise ValueError("noise: the SNR of a noise-free curve is infinite.")
     shifted = expected_response(mu_grid, params)                    # [n_grid]
     if float(np.ptp(shifted)) <= params.rise_eps:
         raise ValueError("noise: the SNR of a flat mean is undefined.")
@@ -327,7 +353,8 @@ def draw_responses(mu: np.ndarray, offset: float, params: NoiseParams, rng: np.r
 
     Where the Gamma part is on, ``r ~ Gamma(shape = beta d, rate = beta)`` with ``beta = 1/c1 + 1/(c2 d)`` on sites
     with ``d >= rise_eps`` and ``r = 0`` elsewhere. Where it is off (beyond-range curves) ``r = d`` deterministically,
-    so ``E[y] = mu + m0`` holds in every case. The Gamma draws come first, then the floor, so a seed reproduces both.
+    so ``E[y] = mu + m0`` holds in every case. The Gamma draws come first, then the floor, so a seed reproduces both. A
+    noise-free curve returns ``mu`` itself and draws nothing.
 
     Args:
         mu: Noise-free curve mean at the trial intensities, shape [n].
@@ -343,6 +370,11 @@ def draw_responses(mu: np.ndarray, offset: float, params: NoiseParams, rng: np.r
         RuntimeError: If a drawn response is non-positive or non-finite.
     """
     d = _rise(mu, offset, params.rise_eps)                          # [n]
+    if params.noise_free:
+        y_free = float(offset) + d                                  # [n]
+        if not (y_free > 0.0).all():
+            raise RuntimeError(f"noise: a noise-free response is not positive (min = {float(y_free.min())}).")
+        return y_free
     if not (params.floor_mean > 0.0 and params.floor_cv > 0.0):
         raise ValueError(f"noise: floor_mean and floor_cv must be positive, got {params.floor_mean}, {params.floor_cv}.")
     g = float(offset)

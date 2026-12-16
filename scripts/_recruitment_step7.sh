@@ -10,6 +10,8 @@
 #
 # RECRUITMENT_SWEEP selects the run list (array index i = run i):
 #   lr    (default, Step 7): lr_3.0e-7, lr_1.0e-6, lr_1.0e-5, the learning-rate sweep.
+#   lr_high (2026-12-15): lr_3.0e-5, lr_1.0e-4. The Step 7 winner 1.0e-5 was the largest value tried, so the optimum was
+#         not bracketed. Same rule: chosen on held-out SYNTHETIC validation only.
 #   crps  (Step 9, user 2026-12-10): lr_1.0e-5 (crps_alpha 0, the Step 7 run: evaluate only, with --overwrite to add the
 #         CRPS and coverage metrics), crps_0.5 and crps_1.0 (crps_alpha 0.5 / 1 at learning rate 1.0e-5; crps_scale is
 #         declared in the experiment YAML).
@@ -25,8 +27,11 @@ case "${RECRUITMENT_SWEEP}" in
     RECRUITMENT_SETS=("finetune.learning_rate=1.0e-5"
                       "finetune.learning_rate=1.0e-5 finetune.crps_alpha=0.5"
                       "finetune.learning_rate=1.0e-5 finetune.crps_alpha=1.0") ;;
+  lr_high)
+    RECRUITMENT_TAGS=(lr_3.0e-5 lr_1.0e-4)
+    RECRUITMENT_SETS=("finetune.learning_rate=3.0e-5" "finetune.learning_rate=1.0e-4") ;;
   *)
-    echo "RECRUITMENT_SWEEP must be lr or crps, got ${RECRUITMENT_SWEEP}" >&2
+    echo "RECRUITMENT_SWEEP must be lr, lr_high or crps, got ${RECRUITMENT_SWEEP}" >&2
     return 1 2>/dev/null || exit 1 ;;
 esac
 

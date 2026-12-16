@@ -236,3 +236,28 @@ def test_noise_can_be_collapsed_to_a_single_snr(cfg: dict[str, Any]) -> None:
         mu, g = _logistic_mean(rng)
         params = nz.solve_noise(mu, g, nz.sample_noise_knobs(pinned, "in_range", rng), pinned)
         assert nz.analytic_snr_db(mu, g, params) == pytest.approx(5.0, abs=1e-6)
+
+
+def test_noise_free_share(cfg: dict[str, Any]) -> None:
+    """The declared share of curves has y = mu exactly; without the key nothing is drawn and nothing changes."""
+    noisy, free = cfg["noise"], {**cfg["noise"], "noise_free_share": 0.1}
+    rng = np.random.default_rng(12)
+    draws = [nz.sample_noise_knobs(free, "in_range", rng) for _ in range(4000)]
+    assert np.mean([d == {"noise_free": 1.0} for d in draws]) == pytest.approx(0.1, abs=0.02)
+    assert set(nz.sample_noise_knobs({**free, "noise_free_share": 1.0}, "beyond", rng)) == {"beyond_floor_sd"}
+    assert (nz.sample_noise_knobs(noisy, "late", np.random.default_rng(3))
+            != nz.sample_noise_knobs({**free, "noise_free_share": 0.0}, "late", np.random.default_rng(3)))   # one extra draw
+
+    mu, g = _logistic_mean(rng)
+    g = max(g, 0.05)
+    mu = mu - mu.min() + g
+    params = nz.solve_noise(mu, g, {"noise_free": 1.0}, free)
+    assert np.allclose(nz.draw_responses(mu, g, params, rng), mu, rtol=0, atol=1e-12)
+    assert np.array_equal(nz.expected_response(mu, params), mu) and not nz.noise_variance(mu, g, params).any()
+    assert params.record() == {"sigma_floor": 0.0, "floor_mean": 0.0, "floor_cv": noisy["floor_cv"], "noise_free": 1.0}
+    with pytest.raises(ValueError, match="infinite"):
+        nz.analytic_snr_db(mu, g, params)
+    with pytest.raises(ValueError, match="no other keys"):
+        nz.solve_noise(mu, g, {"noise_free": 1.0, "snr_db": 5.0}, free)
+    with pytest.raises(ValueError, match="noise_free_share"):
+        nz.sample_noise_knobs({**free, "noise_free_share": 1.5}, "in_range", rng)
