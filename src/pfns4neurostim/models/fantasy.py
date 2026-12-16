@@ -22,6 +22,19 @@ EPIG the GP gets the exact value, the K -> infinity limit of the strata estimato
 
   with (y_k, w_k) the K equal-mass strata of p(y_x | D). For a GP with frozen hyperparameters this equals the
   closed form 1/2 log(s_y^4 / (s_n^2 (s_y^2 + s_f^2))), s_y^2 = s_f^2 + s_n^2 (the Step 9 check).
+  For a model whose predictions are **not** coherent under its own updates (a PFN refit from scratch) this is not an
+  information quantity: EIG = JS + (H[y_x | D] - H[mixture]), JS the term below; the bracket has either sign
+  (:func:`eig_components`). Kept so that the stored designs stay reproducible; new PFN designs use ``eig_mixture``.
+* ``eig_mixture`` (2026-12-15): the same information from the K fantasy predictives alone::
+
+      EIG_mix(x) = H[ sum_k w_k p(y'_x | D + (x, y_k)) ] - sum_k w_k H[ p(y'_x | D + (x, y_k)) ]
+
+  a Jensen-Shannon divergence, so non-negative for any model: the mutual information of the joint
+  p(y_x | D) p(y'_x | D + (x, y_x)), up to the strata quadrature. It is ``epig`` with the single target q = x, and
+  equals ``eig`` (as K grows) for a coherent model such as the frozen GP.
+* ``imse_mixture`` (2026-12-15): mean_q Var_k[ E(y_q | D + (x, y_k)) ], the variance of y that the observation explains;
+  **higher is better**. For a coherent model the law of total variance makes it the prior variance minus ``imse``; for a
+  PFN the two differ by mean_q (Var[y_q | D] - Var[mixture_q]), which varies with x.
 * ``imse``: the predictive variance of y averaged over the integration sites Q after a fantasy observation at x,
   averaged over the strata; **lower is better**, so its acquisition score is the negative.
 * ``epig``: expected predictive information gain (Smith et al. 2023, AISTATS; the in-context form of Frey 2026,
@@ -60,7 +73,8 @@ import numpy as np
 from .predictive import BarSitePredictive, GaussianPredictive, SitePredictive
 
 __all__ = ["FantasyEngine", "GPFrozenEngine", "RefitEngine", "BatchedRefitEngine", "build_engine", "predictive_variance",
-           "predictive_entropy", "fantasy_eig", "fantasy_imse", "fantasy_epig", "gp_closed_form", "uses_gp_closed_form",
+           "predictive_entropy", "fantasy_eig", "fantasy_imse", "fantasy_epig", "fantasy_eig_mixture",
+           "fantasy_imse_mixture", "eig_components", "gp_closed_form", "uses_gp_closed_form",
            "GP_CLOSED_FORM_CRITERIA", "GP_CLOSED_FORM_ESTIMATOR", "GP_CLOSED_FORM_UNUSED_PARAMS", "EPIG_GRID_POINTS",
            "EPIG_GRID_HALF_WIDTH_SD", "BED_LOGGER_NAME"]
 
@@ -76,7 +90,7 @@ EPIG_GRID_POINTS: int = 2049
 EPIG_GRID_HALF_WIDTH_SD: float = 8.0
 
 #: BED criteria a GP-family surrogate scores in closed form instead of the K-strata estimator (user, 2026-12-01).
-GP_CLOSED_FORM_CRITERIA: tuple[str, ...] = ("eig", "imse", "epig")
+GP_CLOSED_FORM_CRITERIA: tuple[str, ...] = ("eig", "imse", "epig", "eig_mixture", "imse_mixture")
 #: Cell-identity tag of that estimator; change it whenever :func:`gp_closed_form` changes a value.
 GP_CLOSED_FORM_ESTIMATOR: str = "gp_closed_form_v1"
 #: BED parameters the closed form does not read; they leave the cell identity of such a design, so a later change of
@@ -424,6 +438,148 @@ def _grid_entropy(density: np.ndarray, y: np.ndarray) -> np.ndarray:
     return -np.trapz(integrand, y, axis=0)
 
 
+def _mixture_information(post: Sequence[SitePredictive], w: np.ndarray, tail_measure: str) -> np.ndarray:
+    """H[sum_k w_k p_k] - sum_k w_k H[p_k] at every site (nats), both entropies on one grid per site.
+
+    Args:
+        post: The K fantasy predictives, each over the same M sites.
+        w: Strata weights, shape [K].
+        tail_measure: Tail convention of a bar predictive.
+
+    Returns:
+        The generalised Jensen-Shannon divergence per site, shape [M].
+
+    Raises:
+        RuntimeError: On a non-positive fantasy variance.
+    """
+    mom = [p.moments(tail_measure) for p in post]
+    mean = np.stack([np.asarray(m, dtype=np.float64) for m, _ in mom])              # [K, M]
+    var = np.stack([np.asarray(v, dtype=np.float64) for _, v in mom])               # [K, M]
+    if not (var > 0.0).all():
+        raise RuntimeError("_mixture_information: non-positive fantasy variance.")
+    half = EPIG_GRID_HALF_WIDTH_SD * np.sqrt(var)                                   # [K, M]
+    lo, hi = (mean - half).min(0), (mean + half).max(0)                             # [M], [M]
+    y = lo[None, :] + (hi - lo)[None, :] * np.linspace(0.0, 1.0, EPIG_GRID_POINTS)[:, None]   # [G, M]
+    dens = np.stack([p.density(y, tail_measure) for p in post])                     # [K, G, M]
+    mix = np.tensordot(w, dens, axes=1)                                             # [G, M]
+    return _grid_entropy(mix, y) - w @ np.stack([_grid_entropy(d, y) for d in dens])   # [M]
+
+
+def eig_components(engine: FantasyEngine, X_cand: np.ndarray, n_strata: int, tail_measure: str
+                   ) -> dict[str, np.ndarray]:
+    """The exact split of ``eig`` into information and incoherence, and the description-length upper bracket.
+
+    With q_0 the predictive of y_x on D, q_k the predictive of a replicate on D + (x, y_k) and m = sum_k w_k q_k:
+
+    * ``eig`` = H[q_0] - sum_k w_k H[q_k] (the stored criterion);
+    * ``eig_mixture`` = H[m] - sum_k w_k H[q_k] >= 0;
+    * ``incoherence`` = ``eig`` - ``eig_mixture`` = H[q_0] - H[m], zero for a coherent model as K grows;
+    * ``eig_dl`` = sum_k w_k log( q_k(y_k) / q_0(y_k) ), the model-side expectation of the description-length reward of
+      Elmoznino et al. 2026 (arXiv 2606.19476, Eq. 4 with Eq. 6). For an exact Bayesian predictive their Theorem 4 and
+      data processing give ``eig_mixture`` <= I(y_x; theta | D) <= ``eig_dl``; a PFN is not guaranteed to satisfy this.
+      It is the one component allowed to be infinite or NaN: a log density ratio is undefined where a bar predictive
+      puts exactly zero mass, which happens when a stratum mean falls in a gap of a multimodal predictive.
+
+    Args:
+        engine: Fitted fantasy engine.
+        X_cand: Candidates, shape [N, D].
+        n_strata: K.
+        tail_measure: Tail convention of a bar predictive.
+
+    Returns:
+        The four quantities above in nats, each of shape [N].
+
+    Raises:
+        RuntimeError: On a non-finite value of any component but ``eig_dl``.
+    """
+    X_cand = np.asarray(X_cand, dtype=np.float64)                                  # [N, D]
+    base = engine.predictive(X_cand)
+    h0 = np.asarray(base.entropy(tail_measure), dtype=np.float64)                  # [N]
+    out = {k: np.empty(len(X_cand)) for k in ("eig", "eig_mixture", "incoherence", "eig_dl")}
+    nodes = [base.strata_nodes(i, int(n_strata), tail_measure) for i in range(len(X_cand))]
+    y_nodes = np.stack([np.asarray(ys, dtype=np.float64) for ys, _ in nodes], axis=1)   # [K, N]
+    with np.errstate(divide="ignore"):
+        log_q0 = np.log(base.density(y_nodes, tail_measure))                       # [K, N], -inf at zero density
+    for i, x in enumerate(X_cand):
+        ys, w = y_nodes[:, i], np.asarray(nodes[i][1], dtype=np.float64)            # [K], [K]
+        post = engine.fantasize(x, ys, x[None, :])                                  # K predictives at x
+        out["eig"][i] = h0[i] - float(np.dot(w, [float(p.entropy(tail_measure)[0]) for p in post]))
+        out["eig_mixture"][i] = float(_mixture_information(post, w, tail_measure)[0])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_qk = np.log([float(p.density(np.array([[yk]]), tail_measure)[0, 0]) for p, yk in zip(post, ys)])   # [K]
+            out["eig_dl"][i] = float(np.dot(w, log_qk - log_q0[:, i]))
+    out["incoherence"] = out["eig"] - out["eig_mixture"]
+    for name, v in out.items():
+        if name != "eig_dl" and not np.isfinite(v).all():
+            raise RuntimeError(f"eig_components: {int((~np.isfinite(v)).sum())} non-finite {name} value(s).")
+    return out
+
+
+def fantasy_eig_mixture(engine: FantasyEngine, X_cand: np.ndarray, n_strata: int, tail_measure: str) -> np.ndarray:
+    """Replicate information from the fantasy predictives alone, H[mixture] - mean H, shape [N]; never negative.
+
+    Args:
+        engine: Fitted fantasy engine.
+        X_cand: Candidates, shape [N, D].
+        n_strata: K.
+        tail_measure: Tail convention of a bar predictive.
+
+    Returns:
+        EIG_mix per candidate (nats).
+
+    Raises:
+        RuntimeError: On a non-finite value or a non-positive fantasy variance.
+    """
+    X_cand = np.asarray(X_cand, dtype=np.float64)                                  # [N, D]
+    base = engine.predictive(X_cand)
+    out = np.empty(len(X_cand))                                                    # [N]
+    t_start = time.perf_counter()
+    for i, x in enumerate(X_cand):
+        t0 = time.perf_counter()
+        ys, w = base.strata_nodes(i, int(n_strata), tail_measure)                   # [K], [K]
+        post = engine.fantasize(x, ys, x[None, :])                                  # K predictives at x
+        out[i] = float(_mixture_information(post, np.asarray(w, dtype=np.float64), tail_measure)[0])
+        _log_candidate("eig_mixture", engine, i, len(X_cand), int(n_strata), t0, t_start)
+    if not np.isfinite(out).all():
+        raise RuntimeError(f"fantasy_eig_mixture: {int((~np.isfinite(out)).sum())} non-finite value(s).")
+    return out
+
+
+def fantasy_imse_mixture(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_strata: int,
+                         tail_measure: str) -> np.ndarray:
+    """Explained variance mean_q Var_k[E(y_q | D + (x, y_k))] at each candidate, shape [N]; **higher is better**.
+
+    Args:
+        engine: Fitted fantasy engine.
+        X_cand: Candidates, shape [N, D].
+        Q: Integration sites, shape [M, D].
+        n_strata: K.
+        tail_measure: Tail convention of a bar predictive.
+
+    Returns:
+        Explained variance per candidate, in squared y units.
+
+    Raises:
+        RuntimeError: On a non-finite value.
+    """
+    X_cand = np.asarray(X_cand, dtype=np.float64)                                  # [N, D]
+    Q = np.asarray(Q, dtype=np.float64)                                            # [M, D]
+    base = engine.predictive(X_cand)
+    out = np.empty(len(X_cand))                                                    # [N]
+    t_start = time.perf_counter()
+    for i, x in enumerate(X_cand):
+        t0 = time.perf_counter()
+        ys, w = base.strata_nodes(i, int(n_strata), tail_measure)                   # [K], [K]
+        w = np.asarray(w, dtype=np.float64)                                         # [K]
+        mean = np.stack([np.asarray(p.moments(tail_measure)[0], dtype=np.float64)
+                         for p in engine.fantasize(x, ys, Q)])                      # [K, M]
+        out[i] = float(np.mean(w @ (mean - w @ mean) ** 2))
+        _log_candidate("imse_mixture", engine, i, len(X_cand), int(n_strata), t0, t_start)
+    if not np.isfinite(out).all():
+        raise RuntimeError(f"fantasy_imse_mixture: {int((~np.isfinite(out)).sum())} non-finite value(s).")
+    return out
+
+
 def fantasy_epig(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_strata: int,
                  tail_measure: str) -> np.ndarray:
     """EPIG(x) = mean_q I(y_x; y_q) by the fantasy estimator (module docstring, ``epig``), shape [N] (nats).
@@ -444,7 +600,6 @@ def fantasy_epig(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_str
     X_cand = np.asarray(X_cand, dtype=np.float64)                                  # [N, D]
     Q = np.asarray(Q, dtype=np.float64)                                            # [M, D]
     base = engine.predictive(X_cand)
-    u = np.linspace(0.0, 1.0, EPIG_GRID_POINTS)                                    # [G]
     out = np.empty(len(X_cand))                                                    # [N]
     t_start = time.perf_counter()
     for i, x in enumerate(X_cand):
@@ -452,18 +607,7 @@ def fantasy_epig(engine: FantasyEngine, X_cand: np.ndarray, Q: np.ndarray, n_str
         ys, w = base.strata_nodes(i, int(n_strata), tail_measure)                   # [K], [K]
         w = np.asarray(w, dtype=np.float64)                                         # [K]
         post = engine.fantasize(x, ys, Q)                                           # K predictives at Q
-        mom = [p.moments(tail_measure) for p in post]
-        mean = np.stack([np.asarray(m, dtype=np.float64) for m, _ in mom])          # [K, M]
-        var = np.stack([np.asarray(v, dtype=np.float64) for _, v in mom])           # [K, M]
-        if not (var > 0.0).all():
-            raise RuntimeError(f"fantasy_epig: non-positive fantasy variance at candidate {i}.")
-        half = EPIG_GRID_HALF_WIDTH_SD * np.sqrt(var)                               # [K, M]
-        lo, hi = (mean - half).min(0), (mean + half).max(0)                         # [M], [M]
-        y = lo[None, :] + (hi - lo)[None, :] * u[:, None]                           # [G, M]
-        dens = np.stack([p.density(y, tail_measure) for p in post])                 # [K, G, M]
-        mix = np.tensordot(w, dens, axes=1)                                         # [G, M]
-        h_comp = np.stack([_grid_entropy(d, y) for d in dens])                      # [K, M]
-        out[i] = float(np.mean(_grid_entropy(mix, y) - w @ h_comp))
+        out[i] = float(np.mean(_mixture_information(post, w, tail_measure)))
         _log_candidate("epig", engine, i, len(X_cand), int(n_strata), t0, t_start)
     if not np.isfinite(out).all():
         raise RuntimeError(f"fantasy_epig: {int((~np.isfinite(out)).sum())} non-finite value(s).")
@@ -480,7 +624,9 @@ def gp_closed_form(engine: GPFrozenEngine, criterion: str, X_cand: np.ndarray, Q
     * ``imse``: mean_q (C_qq - C_qx^2 / (C_xx + s_n^2)) + s_n^2, equal to :func:`fantasy_imse` at any K (lower is better;
       the acquisition negates it, as for the strata estimator);
     * ``epig``: mean_q -1/2 log(1 - rho_xq^2), rho_xq^2 = C_qx^2 / ((C_qq + s_n^2)(C_xx + s_n^2)), the limit of
-      :func:`fantasy_epig` as K grows.
+      :func:`fantasy_epig` as K grows;
+    * ``eig_mixture``: the same value as ``eig`` (a GP is coherent); ``imse_mixture``: mean_q C_qx^2 / (C_xx + s_n^2),
+      the limits of their strata estimators as K grows (higher is better for both).
 
     Args:
         engine: Fitted :class:`GPFrozenEngine`.
@@ -501,7 +647,7 @@ def gp_closed_form(engine: GPFrozenEngine, criterion: str, X_cand: np.ndarray, Q
     s_n2 = engine.noise_variance()
     if not s_n2 > 0.0:
         raise RuntimeError(f"gp_closed_form: non-positive noise variance {s_n2!r}.")
-    if criterion == "eig":
+    if criterion in ("eig", "eig_mixture"):
         s_f2 = np.diag(engine.latent_covariance(X_cand))                           # [N] latent
         s_y2 = s_f2 + s_n2                                                         # [N] predictive
         out = 0.5 * np.log(s_y2 ** 2 / (s_n2 * (s_y2 + s_f2)))                     # [N]
@@ -516,6 +662,8 @@ def gp_closed_form(engine: GPFrozenEngine, criterion: str, X_cand: np.ndarray, Q
             raise RuntimeError("gp_closed_form: non-positive predictive variance.")
         if criterion == "imse":
             out = np.mean(var[:M, None] - c_qx ** 2 / v_x[None, :], axis=0) + s_n2  # [N]
+        elif criterion == "imse_mixture":
+            out = np.mean(c_qx ** 2 / v_x[None, :], axis=0)                        # [N]
         else:
             rho2 = c_qx ** 2 / (v_q[:, None] * v_x[None, :])                       # [M, N]
             out = np.mean(-0.5 * np.log1p(-rho2), axis=0)                          # [N]

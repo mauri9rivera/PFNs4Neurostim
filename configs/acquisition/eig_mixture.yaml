@@ -1,0 +1,4 @@
+# BED criterion (Hyp D, 2026-12-15): the coherent mixture form of `eig` for PFNs; see models/fantasy.py.
+# Same defaults as eig.yaml.
+type: eig_mixture
+params: {n_strata: 32, tail_measure: central, n_candidates: 0, fantasy_engine: deployed}

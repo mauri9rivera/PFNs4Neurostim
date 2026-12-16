@@ -1,0 +1,14 @@
+# BED reconstruction with the corrected EIG (2026-12-15): the finetuning run of this dataset plus the EIG
+# designs scored by eig_mixture (models/fantasy.py), for TabPFN-2.5 and TabPFN-2.5-RC.
+# Why: the stored `eig` subtracts the fantasy entropies from a separately fitted prior entropy, which adds an
+# incoherence term of either sign for a PFN; eig_mixture has none. GP rows need no rerun (a GP is coherent).
+# Existing cells are cache hits; only the two designs below compute.
+#
+#   python -m pfns4neurostim bed_reconstruction --config configs/experiment/finetuning/bed_reconstruction_ninds_apb_mixture.yaml
+# IMSE and EPIG are dropped from the BED comparison (user, 2026-12-16), so `imse_mixture` is not run.
+extends: bed_reconstruction_ninds_apb.yaml
+tag: mixture
+append:
+  designs:
+    - {name: eig_mixture, kind: active, acquisition: eig_mixture, params: {n_strata: 32}, models: [tabpfn_v2_5]}
+    - {name: eig_mixture_rcft, kind: active, acquisition: eig_mixture, params: {n_strata: 32}, models: [tabpfn_v2_5_rcft]}

@@ -469,7 +469,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
                 "delta-method std, constant-mean fallback) v1 2026-11-26",
         family="baseline",
         factory=_build_boltzmann,
-        supports=("max_variance", "max_entropy", "eig", "imse", "epig", "random"),
+        supports=("max_variance", "max_entropy", "eig", "imse", "epig", "eig_mixture", "imse_mixture", "random"),
         notes=(
             "Parametric comparator of the NINDS TMS reconstruction (Sarkar et al. 2022's I/O sigmoid), fitted on the "
             "queried pulses only; not the ground truth. One stimulation axis. Report `boltzmann_fallback` next to any "

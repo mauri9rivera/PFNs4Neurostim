@@ -36,8 +36,8 @@ import numpy as np
 from scipy import stats
 
 from ..models.pfn.bar_acquisition import bar_ei, bar_pi, bar_ucb  # tabpfn is imported lazily inside
-from ..models.fantasy import (BED_LOGGER_NAME, GPFrozenEngine, fantasy_eig, fantasy_epig, fantasy_imse, gp_closed_form,
-                              predictive_entropy, predictive_variance, uses_gp_closed_form)
+from ..models.fantasy import (BED_LOGGER_NAME, GPFrozenEngine, fantasy_eig, fantasy_eig_mixture, fantasy_epig,
+                              fantasy_imse, fantasy_imse_mixture, gp_closed_form, predictive_entropy, predictive_variance, uses_gp_closed_form)
 from ..models.predictive import TAIL_MEASURES
 from ..models.protocol import marginals
 from .base import BOState
@@ -174,7 +174,7 @@ class NativeParams(AcqParams):
 
 
 #: The BED criteria (Hyp D): information-driven, scored through a fantasy engine.
-BED_ACQUISITIONS: tuple[str, ...] = ("max_variance", "max_entropy", "eig", "imse", "epig")
+BED_ACQUISITIONS: tuple[str, ...] = ("max_variance", "max_entropy", "eig", "imse", "epig", "eig_mixture", "imse_mixture")
 #: Fantasy engines a BED criterion may use. ``deployed`` = the family's deployed update: GP hyperparameters frozen
 #: within the step, PFN refit on D + (x, y) with the fantasy row last (one-pager, Hyp D "Fantasy engines").
 FANTASY_ENGINES: tuple[str, ...] = ("deployed",)
@@ -480,11 +480,15 @@ def _bed_score(
         vals = -fantasy_imse(engine, cand, X_pool, int(params.n_strata), params.tail_measure)
     elif criterion == "epig":
         vals = fantasy_epig(engine, cand, X_pool, int(params.n_strata), params.tail_measure)
+    elif criterion == "eig_mixture":
+        vals = fantasy_eig_mixture(engine, cand, int(params.n_strata), params.tail_measure)
+    elif criterion == "imse_mixture":
+        vals = fantasy_imse_mixture(engine, cand, X_pool, int(params.n_strata), params.tail_measure)
     else:
         raise ValueError(f"Unknown BED criterion {criterion!r}.")
     if timed:
         peak = f"{torch.cuda.max_memory_allocated() / 2 ** 20:.0f} MiB GPU peak" if cuda else "no CUDA"
-        k = ", closed form" if closed else (f", K = {int(params.n_strata)}" if criterion in ("eig", "imse", "epig")
+        k = ", closed form" if closed else (f", K = {int(params.n_strata)}" if criterion not in ("max_variance", "max_entropy")
                                             else "")
         log.info("%s step %d/%d: t = %d, %d candidate(s)%s, %.2f s on %s (%s), %s", criterion, state.step + 1,
                  state.n_steps, len(y), len(cand), k, time.perf_counter() - t_start, engine.name,
@@ -522,6 +526,18 @@ def _score_epig(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.rand
                 params: BEDParams) -> np.ndarray:
     """EPIG = mean over the pool of I(y_x; y_q) by the fantasy estimator (BED integrated criterion)."""
     return _bed_score(surrogate, X_pool, state, rng, params, "epig")
+
+
+def _score_eig_mixture(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator,
+                       params: BEDParams) -> np.ndarray:
+    """Replicate information from the fantasy mixture, never negative (BED site-local criterion, 2026-12-15)."""
+    return _bed_score(surrogate, X_pool, state, rng, params, "eig_mixture")
+
+
+def _score_imse_mixture(surrogate: Any, X_pool: np.ndarray, state: BOState, rng: np.random.Generator,
+                        params: BEDParams) -> np.ndarray:
+    """Variance over the pool explained by a fantasy observation (BED integrated criterion, 2026-12-15)."""
+    return _bed_score(surrogate, X_pool, state, rng, params, "imse_mixture")
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +609,10 @@ ACQUISITION_REGISTRY: dict[str, AcquisitionSpec] = {
                             description="BED: minimum integrated predictive variance after a fantasy observation"),
     "epig": AcquisitionSpec("epig", BEDParams, _score_epig,
                             description="BED: expected predictive information gain about y over the pool"),
+    "eig_mixture": AcquisitionSpec("eig_mixture", BEDParams, _score_eig_mixture,
+                                   description="BED: replicate information I(y_x; y'_x), coherent mixture form"),
+    "imse_mixture": AcquisitionSpec("imse_mixture", BEDParams, _score_imse_mixture,
+                                    description="BED: maximum variance over the pool explained by a fantasy observation"),
 }
 
 

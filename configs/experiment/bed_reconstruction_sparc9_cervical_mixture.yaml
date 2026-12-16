@@ -1,0 +1,12 @@
+# BED reconstruction of SPARC 9 cervical with the corrected EIG (2026-12-15): the baseline run's config plus
+# TabPFN-2.5's design scored by eig_mixture. Why: docs/bed_eig_bias.md (the stored `eig` assumes
+# that the fantasy predictives average back to the current one, which holds for a GP and not for a PFN). GP rows need no
+# rerun. Existing cells are cache hits; only the design below computes.
+#
+#   python -m pfns4neurostim bed_reconstruction --config configs/experiment/bed_reconstruction_sparc9_cervical_mixture.yaml
+# IMSE and EPIG are dropped from the BED comparison (user, 2026-12-16), so `imse_mixture` is not run.
+extends: bed_reconstruction_sparc9_cervical.yaml
+tag: mixture
+append:
+  designs:
+    - {name: eig_mixture, kind: active, acquisition: eig_mixture, params: {n_strata: 32}, models: [tabpfn_v2_5]}

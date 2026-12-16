@@ -20,7 +20,8 @@ from pfns4neurostim.acquisition.base import BOState, acquire
 from pfns4neurostim.acquisition.registry import ACQUISITION_REGISTRY, BED_ACQUISITIONS, build_acquisition
 from pfns4neurostim.models import predictive as P
 from pfns4neurostim.models.fantasy import (GP_CLOSED_FORM_ESTIMATOR, GP_CLOSED_FORM_UNUSED_PARAMS, GPFrozenEngine,
-                                           fantasy_eig, fantasy_epig, fantasy_imse, gp_closed_form, uses_gp_closed_form)
+                                           eig_components, fantasy_eig, fantasy_eig_mixture, fantasy_epig, fantasy_imse,
+                                           fantasy_imse_mixture, gp_closed_form, predictive_variance, uses_gp_closed_form)
 from pfns4neurostim.models.registry import build_surrogate
 
 GP_FIXED = {"lengthscale": 0.3, "outputscale": 1.0, "noise": 0.05}
@@ -292,7 +293,10 @@ class ToyEngine:
 
 
 def _toy_expected_eig() -> float:
-    """H[N(0,1)] - E_y[1/2 log(2 pi e (exp(-y^2) + 0.1))], y ~ N(0, 1), by dense quadrature."""
+    """H[N(0,1)] - E_y[1/2 log(2 pi e (exp(-y^2) + 0.1))], y ~ N(0, 1), by dense quadrature.
+
+    The K -> infinity limit of the stored ``eig`` formula, not a mutual information: ToyEngine is incoherent.
+    """
     y = np.linspace(-9, 9, 200001)
     pdf = np.exp(-0.5 * y ** 2) / np.sqrt(2 * np.pi)
     h1 = np.trapz(pdf * 0.5 * np.log(2 * np.pi * np.e * (np.exp(-y ** 2) + 0.1)), y)
@@ -304,6 +308,47 @@ def test_strata_averaging_converges_on_a_y_dependent_fantasy() -> None:
     exact = _toy_expected_eig()
     errs = {K: abs(fantasy_eig(ToyEngine(), X, K, "central")[0] - exact) for K in (1, 8, 64)}
     assert errs[64] < 0.01 < errs[1] and errs[64] < errs[8] < errs[1]
+
+
+def test_mixture_criteria_converge_to_the_gp_closed_forms() -> None:
+    gp, pool, obs, y = _fitted_gp()
+    engine = GPFrozenEngine(gp._model)
+    engine.fit(pool[obs], y)
+    for fn, name in ((lambda k: fantasy_eig_mixture(engine, pool, k, "central"), "eig_mixture"),
+                     (lambda k: fantasy_imse_mixture(engine, pool, pool, k, "central"), "imse_mixture")):
+        exact = gp_closed_form(engine, name, pool, pool)
+        err = {k: float(np.abs(fn(k) / exact - 1.0).max()) for k in (8, 32, 128)}
+        assert err[128] < err[32] < err[8] and err[128] < 0.01
+    prior_var = float(np.mean(predictive_variance(engine, pool, "central")))
+    np.testing.assert_allclose(gp_closed_form(engine, "imse_mixture", pool, pool),
+                               prior_var - gp_closed_form(engine, "imse", pool, pool), rtol=1e-9)   # total variance
+    np.testing.assert_allclose(gp_closed_form(engine, "eig_mixture", pool, pool),
+                               gp_closed_form(engine, "eig", pool, pool))
+
+
+def test_eig_components_bracket_the_latent_information_of_a_gp() -> None:
+    """Replicate information <= I(y_x; f_x) <= description-length value, and no incoherence, for an exact GP."""
+    gp, pool, obs, y = _fitted_gp()
+    engine = GPFrozenEngine(gp._model)
+    engine.fit(pool[obs], y)
+    c = eig_components(engine, pool, 256, "central")
+    s_n2 = engine.noise_variance()
+    rho = 1.0 - s_n2 / predictive_variance(engine, pool, "central")               # [N] s_f^2 / s_y^2
+    latent = -0.5 * np.log1p(-rho)
+    np.testing.assert_allclose(c["eig_dl"], -0.5 * np.log1p(-rho ** 2) + rho / (1.0 + rho), rtol=0.01)
+    assert (c["eig_mixture"] <= latent).all() and (latent <= c["eig_dl"]).all()
+    assert np.abs(c["incoherence"]).max() < 0.01
+
+
+def test_incoherent_engine_biases_eig_but_not_the_mixture_form() -> None:
+    """ToyEngine's fantasies never move the mean and average a variance of about 0.68, against 1 before: incoherent."""
+    c = eig_components(ToyEngine(), np.zeros((1, 1)), 64, "central")
+    assert c["eig_mixture"][0] >= 0.0 and c["incoherence"][0] > 0.1
+    assert c["eig"][0] == pytest.approx(c["eig_mixture"][0] + c["incoherence"][0])
+    X = np.zeros((1, 1))
+    np.testing.assert_allclose(fantasy_eig_mixture(ToyEngine(), X, 16, "central"),
+                               fantasy_epig(ToyEngine(), X, X, 16, "central"))     # EPIG with the single target x
+    assert fantasy_imse_mixture(ToyEngine(), X, X, 16, "central")[0] == 0.0        # no mean ever moves
 
 
 # ---------------------------------------------------------------------------
