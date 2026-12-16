@@ -1,0 +1,16 @@
+# onMEP comparator (arXiv 2610.15000) on RECORDED pools: the NINDS TMS APB tasks of our BED reconstruction run.
+# Same rules as onmep_pool_hbmep_bipolar.yaml, except x: the intensities are already % MSO, the unit of the priors.
+#
+# y_rule: identity, the paper's own setting: the responses are already in mV, the unit of the priors. The .cfs channels
+# declare "V", but the release's README (https://data.ninds.nih.gov/Hallett/NThirugnanasambandam/Sarkar_et_al/README.txt,
+# read 2026-12-15) states an amplifier gain of 1000, so 1 V recorded = 1 mV of EMG. Task maxima 2.3 / 6.6 / 9.3 mV (min /
+# median / max over 19 tasks).
+#
+#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/finetuning/onmep_pool_ninds_apb.yaml
+extends: onmep_pool_hbmep_bipolar.yaml
+condition: ninds-tms-apb
+model:
+  y_rule: identity
+pool:
+  bed_config: configs/experiment/bed_reconstruction_ninds_apb.yaml
+  x_rule: identity

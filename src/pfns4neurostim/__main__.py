@@ -172,6 +172,20 @@ def _finetune_recruitment(argv: list[str]) -> int:
     return runner(argv)
 
 
+def _onmep_benchmark(argv: list[str]) -> int:
+    """Dispatch to the onMEP comparator (arXiv 2610.15000; runs in the ``pfns4neurostim-hbmep`` environment).
+
+    Args:
+        argv: Remaining CLI arguments.
+
+    Returns:
+        Process exit code.
+    """
+    from .experiments.onmep_benchmark import main as runner  # noqa: PLC0415 - lazy
+
+    return runner(argv)
+
+
 #: Registered experiment runners, keyed by CLI name.
 EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "bo_benchmark": _bo_benchmark,
@@ -185,6 +199,7 @@ EXPERIMENTS: dict[str, Callable[[list[str]], int]] = {
     "bed_reconstruction": _bed_reconstruction,
     "bed_sizing": _bed_sizing,
     "finetune_recruitment": _finetune_recruitment,
+    "onmep_benchmark": _onmep_benchmark,
 }
 
 

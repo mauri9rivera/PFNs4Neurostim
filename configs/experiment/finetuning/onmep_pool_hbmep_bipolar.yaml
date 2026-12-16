@@ -1,0 +1,25 @@
+# onMEP comparator (arXiv 2610.15000) on RECORDED pools: the hbMEP rat bipolar tasks of our BED reconstruction run.
+# Overlay of onmep_simulated.yaml (sources of the shared values are there). The tasks, budget, initial design, requery rule
+# and seed are read from the BED config, so the initial amplitudes are the very ones every other design of that run got.
+#
+# Departures from the paper forced by recorded data (all ours):
+#   * candidates = the amplitudes recorded for the task, not a 101-point grid; a site is masked once its trials are used;
+#   * the BED run's own initial design (5 random amplitudes) and no zero-intensity samples, for a like-for-like comparison;
+#   * the priors are written for % MSO and mV: x = 100 * amplitude / largest amplitude of the task (0 stays "no
+#     stimulation"), y divided by the largest response observed so far (causal);
+#   * no ML-PEST (its 50 uV cutoff has no meaning for rat EMG areas) and no true curve: R2, nRMSE and log density instead.
+# The outlier mixture is what the paper uses on real data (Results 2.5, Supp Fig S4).
+#
+#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/finetuning/onmep_pool_hbmep_bipolar.yaml
+extends: onmep_simulated.yaml
+protocol: pool
+condition: hbmep-rat-bipolar
+model:
+  mixture: {q_max: 0.05, outlier_scale: 10.0}   # Supp Fig S4: q ~ Uniform(0, 0.05), outlier normal+(10)
+  y_rule: observed_max
+pool:
+  bed_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml
+  x_rule: fraction_of_max                 # 100 * x / max(x of the task's sites)
+  n_reps: null                            # null = the BED config's
+  max_tasks: null
+run_designs: [eig, uniform, fig, evr]

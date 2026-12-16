@@ -1,0 +1,88 @@
+# onMEP comparator (Tyagi et al. 2026, "Bayesian adaptive design for neural recruitment curves", arXiv 2610.15000v1) on
+# the paper's SIMULATED-TRUTH protocol, one muscle. Independent implementation from the paper's equations
+# (models/baselines/onmep.py); their own repositories are all rights reserved and were not read.
+#
+# Every value carries its source. "UNSTATED" = the paper gives no value; the one here is our choice, with its reason.
+# No Gaussian process and no acquisition optimiser appear in the method (grid argmax).
+#
+#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/finetuning/onmep_simulated.yaml
+# (pfns4neurostim-hbmep environment, from the repository root; --set key=value, --subjects START:STOP to split a run)
+experiment: onmep_benchmark
+protocol: simulated
+seed: 42                                  # UNSTATED; repository default
+data_root: ./data
+output_root: output/bed/finetuning/onmep-benchmark
+condition: simulated
+tag: baseline
+runtime:
+  num_cores: 4                            # process affinity (ours); the paper: NUTS on an i9-13900K CPU, acquisition on an RTX 4090 (section 4.5)
+
+model:                                    # Supp Fig S3c (the model of Figs 2-4); x in % MSO, y in mV
+  priors:
+    a: {family: truncated_normal, args: [50.0, 50.0]}   # Supp Fig S3c: truncated normal(50, 50) on (0, inf)
+    b: {family: half_normal, args: [1.0]}               # Supp Fig S3c: normal+(1)
+    g: {family: half_normal, args: [0.1]}               # Supp Fig S3c: normal+(0.1)
+    h: {family: half_normal, args: [5.0]}               # Supp Fig S3c: normal+(5)
+    v: {family: half_normal, args: [5.0]}               # Supp Fig S3c: normal+(5)
+    c1: {family: half_normal, args: [5.0]}              # Supp Fig S3c: normal+(5)
+    c2: {family: half_normal, args: [0.5]}              # Supp Fig S3c: normal+(0.5)
+  eps: 1.0e-3                             # UNSTATED. Eq 12 prints a hard max; section 4.5 says the model is implemented in hbMEP, whose StandardHB smooths the rectifier with 1e-3 (mV)
+  mixture: null                           # section 4.3: no outlier component in the simulations
+  num_chains: 4                           # section 4.4
+  num_warmup: 400                         # section 4.4
+  num_samples: 400                        # section 4.4 (1600 draws in all)
+  target_accept_prob: 0.8                 # UNSTATED; NumPyro default
+  max_tree_depth: 10                      # UNSTATED; NumPyro default
+  chain_method: parallel                  # UNSTATED; same draws as vectorized, faster on 4 cores
+  max_obs: 72                             # ours: masked padding to 8 + 64 rows, one compilation per run
+
+grid: {x_min: 0, x_max: 100, n_points: 101}   # section 3: "101 integral values over [0, 100]% MSO"
+
+initial:
+  n_zero: 8                               # section 4.4: eight samples at zero intensity, not counted in n
+  n_uniform: 3                            # section 4.4: the first three stimuli of the uniform sequence
+budget: 64                                # section 4.3: n = 3 .. 64 (counted stimuli, initial three included)
+score_at: [3, 5, 8, 16, 24, 32, 40, 48, 56, 64]   # ticks of Fig 2a,b and rows of Supp Fig S8 (the paper also uses every n for Fig 2c)
+
+uniform: {n_bits: 7, shift: 77}           # sequence UNSTATED ("nested quasi-random sequences in SciPy", section 4.4.2); this rule gives exactly the sets plotted in Supp Fig S8
+
+designs:                                  # Fig 2: uniform, ML-PEST, EIG, FIG; Supp Fig S2: EVR
+  eig: {kind: eig}                                        # Eq 3, all seven parameters
+  uniform: {kind: uniform}                                # section 4.4.2
+  ml_pest:                                                # section 4.4.2, Supp Fig S9; the rest from the paper's reference [39]
+    kind: ml_pest
+    cutoff: 0.05                                          # mV; Supp Fig S9 (50 uV)
+    relative_spread: 0.07                                 # [39] (s = 0.07 t), not stated in this paper
+    t_step: 0.1                                           # [39]: 0.001 of the range
+    plateau_tol: 1.0e-9                                   # [39]: mean of t over a likelihood plateau; the numerical tolerance is ours
+  fig: {kind: focused_eig, focus: [a]}                    # Eq 4-5, section 4.4.1
+  evr: {kind: evr, focus: [a]}                            # Eq 6-7, f(theta) = a
+run_designs: null                         # null = all of the above
+
+acquisition:
+  n_inner: null                           # section 4.4: S1 = S3 = 1600 = every draw
+  n_outer: null                           # section 4.4: S2 = 1600 = every draw
+  batch_size: 8                           # section 4.4 batches over candidates; the size is UNSTATED (memory only)
+  common_random_numbers: true             # UNSTATED; one set of random numbers for all candidates gives a smoother curve
+
+truth:                                    # Results 2.1: hierarchical model estimated on 14 uninjured TMS participants [44] (Tyagi et al. 2025)
+  n_subjects: 2000                        # section 4.3
+  source: population                      # population (below) | fixed (truth.fixed for every subject; tests only)
+  fixed: null
+  population:                             # the fit is redone here: the paper does not print the population parameters
+    csv: external/hbmep_human/raw/primary/human_tms.csv   # under data_root; Zenodo 15875078 (CC BY 4.0), the data of [44]
+    condition: Uninjured                  # Results 2.1 (14 participants)
+    response: PKPK_APB                    # UNSTATED here; [44] section 4.3.1 uses the APB muscle, peak-to-peak in mV
+    num_chains: 4                         # [44] section 4.3.2
+    num_warmup: 1000                      # UNSTATED
+    num_samples: 1000                     # [44] section 4.3.2
+    target_accept_prob: 0.8               # UNSTATED; NumPyro default
+    max_tree_depth: 10                    # UNSTATED; NumPyro default
+  g_max: 0.05                             # mV; section 4.4.2: simulated baseline kept below the 50 uV cutoff (how is UNSTATED: rejection here)
+  a_range: [0.0, 100.0]                   # section 4.3: true threshold assumed in (0, 100) (rejection here)
+  max_tries: 10000                        # ours: redraws per subject before an error
+
+endpoints:
+  n_grid: 501                             # section 4.3: trapezoid points over [0, 100] % MSO
+heldout:                                  # ours: log predictive density of fresh noisy responses, so other models can be added
+  n: 128
