@@ -192,8 +192,8 @@ def cells() -> pd.DataFrame:
     """Two surrogates with two own designs each, a cross-design cell, random for everyone, and a comparator."""
     return _cells({
         (PFN, "eig:tabpfn_v2_5"): 0.12, (PFN, "max_variance:tabpfn_v2_5"): 0.15, (PFN, "random"): 0.20,
-        (GP, "eig_gp:gp_mll"): 0.14, (GP, "imse_gp:gp_mll"): 0.11, (GP, "random"): 0.21,
-        (PFN, "imse_gp:gp_mll"): 0.01,        # a cross cell (GP's design read by the PFN): never the PFN's own design
+        (GP, "eig_gp:gp_mll"): 0.14, (GP, "max_variance_gp:gp_mll"): 0.11, (GP, "random"): 0.21,
+        (PFN, "max_variance_gp:gp_mll"): 0.01,        # a cross cell (GP's design read by the PFN): never the PFN's own design
         (HB, "random"): 0.001,                # a comparator: must neither win nor appear
         ("observed_mean", "random"): 0.3})
 
@@ -202,10 +202,10 @@ def test_resolve_systems_picks_each_surrogates_best_own_design(cells: pd.DataFra
     out = pf.resolve_systems(cells, [PFN, GP], SELECTION)
     assert list(out.columns) == ["reconstructor", "design_label", "design", "role", "acq_type"]
     got = list(zip(out["reconstructor"], out["design_label"], out["role"]))
-    assert got == [(PFN, "eig:tabpfn_v2_5", "best"), (GP, "imse_gp:gp_mll", "best"),
+    assert got == [(PFN, "eig:tabpfn_v2_5", "best"), (GP, "max_variance_gp:gp_mll", "best"),
                    (PFN, "random", "reference"), (GP, "random", "reference")]
-    assert out["acq_type"].tolist() == ["eig", "imse", "random", "random"]
-    assert out["design"].tolist() == ["eig", "imse_gp", "random", "random"]
+    assert out["acq_type"].tolist() == ["eig", "max_variance", "random", "random"]
+    assert out["design"].tolist() == ["eig", "max_variance_gp", "random", "random"]
 
 
 def test_resolve_systems_follows_the_drawing_order_and_the_metric_direction(cells: pd.DataFrame) -> None:
@@ -268,7 +268,7 @@ def test_system_series_formats_the_legend_by_role(cells: pd.DataFrame) -> None:
                                             "TabPFN-2.5, random design", "GP-MLL, random design"]
     assert [s["reference"] for s in series] == [False, False, True, True]
     assert [s["linestyle"] for s in series] == ["-", "-", ":", ":"]
-    assert series[1]["design"] == "imse_gp" and series[1]["design_label"] == "imse_gp:gp_mll"
+    assert series[1]["design"] == "max_variance_gp" and series[1]["design_label"] == "max_variance_gp:gp_mll"
 
 
 def _steps(rows: list[tuple[str, str, int, int, float]]) -> pd.DataFrame:
@@ -282,18 +282,18 @@ def test_reach_by_system_counts_censored_cells_in_the_denominator() -> None:
     rows = []
     for t, curve in enumerate(({5: 0.5, 10: 0.95, 15: 0.96}, {5: 0.5, 10: 0.6, 15: 0.92}, {5: 0.5, 10: 0.6, 15: 0.7})):
         rows += [(PFN, "eig:tabpfn_v2_5", t, n, v) for n, v in curve.items()]
-        rows += [(GP, "imse_gp:gp_mll", t, n, 0.99) for n in curve]
+        rows += [(GP, "max_variance_gp:gp_mll", t, n, 0.99) for n in curve]
         rows += [(PFN, "other:tabpfn_v2_5", t, n, 0.99) for n in curve]          # not a drawn system: ignored
     systems = pd.DataFrame([{"reconstructor": PFN, "design_label": "eig:tabpfn_v2_5", "design": "eig", "role": "best",
                              "acq_type": "eig"},
-                            {"reconstructor": GP, "design_label": "imse_gp:gp_mll", "design": "imse_gp", "role": "best",
-                             "acq_type": "imse"}])
+                            {"reconstructor": GP, "design_label": "max_variance_gp:gp_mll", "design": "max_variance_gp", "role": "best",
+                             "acq_type": "max_variance"}])
     out = pf.reach_by_system(_steps(rows), systems, "r2_all", 0.9, "first")
     pfn = out[out["reconstructor"] == PFN].sort_values("n_queries")
     np.testing.assert_allclose(pfn["share"], [0.0, 1 / 3, 2 / 3])
     gp = out[out["reconstructor"] == GP].sort_values("n_queries")
     np.testing.assert_allclose(gp["share"], [1.0, 1.0, 1.0])
-    assert set(out["design_label"]) == {"eig:tabpfn_v2_5", "imse_gp:gp_mll"} and set(out["n_cells"]) == {3}
+    assert set(out["design_label"]) == {"eig:tabpfn_v2_5", "max_variance_gp:gp_mll"} and set(out["n_cells"]) == {3}
 
 
 def test_reach_by_system_raises_on_an_unknown_crossing() -> None:

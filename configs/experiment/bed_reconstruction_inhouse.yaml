@@ -1,3 +1,5 @@
+# 2026-12-16 (user): IMSE and EPIG are dropped from the BED comparison, for every model. The candidates are EIG,
+#   max-variance and max-entropy. Their designs stay listed below only so that this run can be reassembled.
 # Amended 2026-12-01 (user): one merged run per task, tag baseline (was criteria): every design, the BED criteria
 #   included, lands in one tables/ and figures/ copy. Figures: no IQR band on the error curves; median lines
 #   25 % thicker; illustrations of every design and task, one sub-folder per design, 25/50/75/100 % of the

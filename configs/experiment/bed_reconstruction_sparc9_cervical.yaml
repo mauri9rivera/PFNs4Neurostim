@@ -1,3 +1,5 @@
+# 2026-12-16 (user): IMSE and EPIG are dropped from the BED comparison, for every model. The candidates are EIG,
+#   max-variance and max-entropy. Their designs stay listed below only so that this run can be reassembled.
 # Amended 2026-12-05 (user): E2 (memo §5) turned on, same rule as NINDS (2026-12-04). Endpoint: per cell, the queries
 #   to R^2 (all sites) >= tau (declared 0.5 and 0.6 on 2026-11-30; the reach figure draws 0.6 and the sweep carries 0.5), as the FIRST crossing (endpoint) and the SUSTAINED crossing (secondary);
 #   never reached = censored at the budget and kept in every denominator. Systems: each surrogate on its best own

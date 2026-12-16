@@ -1593,7 +1593,7 @@ PAPER_REPLAY_PAIRED_LABELS: dict[str, str] = {"r2": "$R^2$ (> 0: {model} better)
 PAPER_REPLAY_PAIRED_MARKERS: dict[str, str] = {"r2": "o", "nrmse": "s"}
 PAPER_REPLAY_PAIRED_OFFSET: float = 0.12
 PAPER_REPLAY_ELPD_YLABEL: str = "ELPD, mean $\\pm$ SEM\n(nats per held-out trial)"
-PAPER_REPLAY_ELPD_XLABEL: str = "Share of the query budget (%)"
+PAPER_REPLAY_ELPD_XLABEL: str = "Share of the\nquery budget (%)"
 PAPER_REPLAY_ELPD_PERCENT: float = 100.0
 #: Panel text where a dataset has no row of the finetuned model yet (the run has not been reconstructed with it).
 PAPER_REPLAY_NO_ROWS_TEXT: str = "no {model}\nrows yet"

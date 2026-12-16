@@ -49,14 +49,14 @@ def test_marginal_errors_zero_on_truth_and_scaled_by_map_range() -> None:
 
 def test_best_designs_own_only_and_direction() -> None:
     rows = []
-    for label, model, recon, auc in (("random", None, "a", 0.30), ("eig:a", "a", "a", 0.10), ("imse:a", "a", "a", 0.20),
+    for label, model, recon, auc in (("random", None, "a", 0.30), ("eig:a", "a", "a", 0.10), ("max_variance:a", "a", "a", 0.20),
                                      ("eig:a", "a", "b", 0.01),            # cross cell: never picked for b
                                      ("eig_gp:b", "b", "b", 0.25), ("random", None, "b", 0.20),
                                      ("random", None, "obs", 0.05)):
         rows.append({"design_label": label, "design": label.split(":")[0], "design_model": model,
                      "design_kind": "active", "reconstructor": recon, "auc": auc, "acq_type": label.split(":")[0]})
     best = wc.best_designs(pd.DataFrame(rows), "auc", True, exclude=["obs"]).set_index("reconstructor")
-    assert best.loc["a", "design_label"] == "eig:a" and best.loc["a", "runner_up"] == "imse:a"
+    assert best.loc["a", "design_label"] == "eig:a" and best.loc["a", "runner_up"] == "max_variance:a"
     assert best.loc["b", "design_label"] == "random"
     assert "obs" not in best.index
     high = wc.best_designs(pd.DataFrame(rows), "auc", False, exclude=["obs"]).set_index("reconstructor")
@@ -73,3 +73,17 @@ def test_marginal_reach_is_monotone_and_counts_censored() -> None:
                          "rmse_norm": e})
     share = wc.marginal_reach(pd.DataFrame(rows), 0.05).set_index("n_queries")["share"]
     assert share.to_dict() == {5: 0.0, 6: 0.5, 7: 0.5}
+
+
+def test_best_designs_leaves_out_dropped_and_superseded_criteria() -> None:
+    def row(recon: str, acq: str, auc: float) -> dict[str, object]:
+        return {"reconstructor": recon, "design_model": recon, "design_kind": "active", "design": acq,
+                "design_label": f"{recon}:{acq}", "acq_type": acq, "auc": auc}
+
+    pfn = [row("pfn", "epig", 0.1), row("pfn", "imse_mixture", 0.1), row("pfn", "eig", 0.2), row("pfn", "max_variance", 0.4)]
+    cells = pd.DataFrame(pfn + [row("gp", "imse", 0.1), row("gp", "eig", 0.2)])
+    best = wc.best_designs(cells, "auc", True).set_index("reconstructor")["acq_type"]
+    assert best.to_dict() == {"pfn": "eig", "gp": "eig"}
+    cells = pd.concat([cells, pd.DataFrame([row("pfn", "eig_mixture", 0.5)])], ignore_index=True)
+    best = wc.best_designs(cells, "auc", True).set_index("reconstructor")["acq_type"]
+    assert best.to_dict() == {"pfn": "max_variance", "gp": "eig"}            # the PFN's old eig no longer competes

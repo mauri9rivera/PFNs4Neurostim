@@ -1,3 +1,4 @@
+# DROPPED from the BED comparison 2026-12-16 (user); kept so that stored runs stay reproducible.
 # BED criterion (Hyp D, task plan Step 9): see BEDParams in acquisition/registry.py.
 # Defaults: K = 32 strata (user, 2026-12-01; was 64), G8 tail convention C (central), every candidate scored, the deployed fantasy engine.
 type: imse

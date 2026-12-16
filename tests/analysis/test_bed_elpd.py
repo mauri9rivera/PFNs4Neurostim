@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pfns4neurostim.analysis.bed_elpd import paired_elpd
+from pfns4neurostim.analysis.bed_elpd import elpd_by_system, paired_elpd
 
 # Four (task, rep) cells; per-cell lpd_mean of A, B, C at t = 10 (hand-computed statistics below).
 CELLS = [("t1", 0), ("t1", 1), ("t2", 0), ("t2", 1)]
@@ -127,3 +127,24 @@ def test_fewer_than_two_shared_cells_raise() -> None:
     frame = frame[frame["task_id"] == "t1"].iloc[:1]
     with pytest.raises(ValueError, match="fewer than two"):
         paired_elpd(frame, rows=["A"], snapshots=[10])
+
+
+def test_elpd_by_system_keeps_designs_of_one_model_apart_and_matches_hand_computation() -> None:
+    table = pd.concat([_frame({"A": VALUES_T10["A"]}, 10, 0.5), _frame({"A": VALUES_T10["B"]}, 10, 0.5, "own", "eig:A"),
+                       _frame({"A": VALUES_T10["C"]}, 10, 0.5, "own", "imse:A")], ignore_index=True)
+    systems = pd.DataFrame({"reconstructor": ["A", "A"], "design_label": ["eig:A", "random"]})
+    out = elpd_by_system(table, systems, [0.5])
+    assert out["design_label"].tolist() == ["eig:A", "random"] and out["n"].tolist() == [4, 4]
+    assert out["mean"].tolist() == pytest.approx([2.25, 2.5])
+    assert out["sem"].tolist() == pytest.approx([np.sqrt(14.75 / 3) / 2, np.sqrt(5 / 3) / 2])
+
+
+def test_elpd_by_system_fails_on_an_absent_system_or_snapshot_and_on_repeated_cells(elpd: pd.DataFrame) -> None:
+    absent = pd.DataFrame({"reconstructor": ["A"], "design_label": ["eig:A"]})
+    present = pd.DataFrame({"reconstructor": ["A"], "design_label": ["random"]})
+    with pytest.raises(ValueError, match="0 cell"):
+        elpd_by_system(elpd, absent, [0.5])
+    with pytest.raises(ValueError, match="0 cell"):
+        elpd_by_system(elpd, present, [0.25])
+    with pytest.raises(ValueError, match="repeated"):
+        elpd_by_system(pd.concat([elpd, elpd]), present, [0.5])

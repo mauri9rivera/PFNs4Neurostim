@@ -7,9 +7,11 @@
 # from the run's tables/cells.csv by the rule every run's config declares (analysis.bed_waveform_curves.best_designs:
 # lowest median AUC of all-site nRMSE over tasks x reps, own active designs only; chosen after the tables were read), never
 # a hardcoded design name. `random`, the shared model-free design, is drawn lighter and thinner as the reference.
-# Row 1: (A) a NINDS TMS APB recruitment curve, each surrogate refitted on its own best design (epig / epig_gp) at half
+# 2026-12-16 (user): IMSE and EPIG are dropped, for every model; best_designs chooses among EIG (eig_mixture for TabPFN-2.5
+# once its rerun is in), max-variance and max-entropy. Point `run` at the mixture runs when they exist (task plan 17f).
+# Row 1: (A) a NINDS TMS APB recruitment curve, each surrogate refitted on its own best design at half
 #        the budget (the run's illustration code; refits checked against steps.csv); the task is an example chosen for
-#        display (the two final R^2 on those designs: TabPFN-2.5 0.956, GP-MLL 0.965). (B-D) interaction curves after
+#        display. (B-D) interaction curves after
 #        Watson 2016, in-house 7x7x7x10 left triceps: the half-B truth map and each surrogate's stored map at 90 of 120
 #        queries (waveform_maps.csv; each on its best own design).
 # Row 2: R^2 vs queries per dataset, median and IQR over tasks (reps averaged per task first); the lines are each

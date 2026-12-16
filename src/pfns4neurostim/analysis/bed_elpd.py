@@ -18,7 +18,7 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 
-__all__ = ["SNAPSHOT_KEYS", "CELL_KEYS", "paired_elpd"]
+__all__ = ["SNAPSHOT_KEYS", "CELL_KEYS", "paired_elpd", "elpd_by_system"]
 
 #: Columns that can name a snapshot of ``elpd.csv`` (``t`` = queries made, ``frac`` = fraction of the budget).
 SNAPSHOT_KEYS: tuple[str, ...] = ("t", "frac")
@@ -102,4 +102,48 @@ def paired_elpd(elpd: pd.DataFrame, *, rows: Sequence[str], snapshots: Sequence[
                         "mean": float(means[recon]), "sem": float(wide[recon].std(ddof=1) / np.sqrt(n)),
                         "delta": delta, "delta_sem": delta_sem, "best": recon == best,
                         "clearly_worse": bool(recon != best and delta > 0.0 and delta >= n_sem * delta_sem)})
+    return pd.DataFrame(out)
+
+
+def elpd_by_system(elpd: pd.DataFrame, systems: pd.DataFrame, fractions: Sequence[float],
+                   metric: str = "lpd_mean") -> pd.DataFrame:
+    """Mean ELPD with its SEM per (reconstructor, design) system, **without** any paired difference.
+
+    For active designs each model chooses its own queries, so the recorded trials left to score differ between systems
+    (with one pulse per intensity they are exactly the intensities that system did not query). Two such means are not on
+    the same trials, so no difference or "clearly worse" flag is computed here; use :func:`paired_elpd` on a shared
+    design for a paired comparison.
+
+    Args:
+        elpd: ``tables/elpd.csv`` of a ``bed_reconstruction`` run.
+        systems: ``reconstructor, design_label``, one row per system drawn.
+        fractions: Snapshots, as fractions of the query budget; each must exist for every system.
+        metric: Per-cell score column (higher is better).
+
+    Returns:
+        One row per (system, snapshot): ``reconstructor, design_label, frac, t, n, mean, sem`` (SEM over the (task, rep)
+        cells, as in :func:`paired_elpd`).
+
+    Raises:
+        ValueError: On a missing column, a system or snapshot absent from the table, a repeated (task, rep) cell, fewer
+            than two cells, or a non-finite ``metric``.
+    """
+    missing = [c for c in (*_REQUIRED, metric) if c not in elpd.columns]
+    if missing:
+        raise ValueError(f"elpd table lacks column(s) {missing}.")
+    out: list[dict[str, object]] = []
+    for recon, label in systems[["reconstructor", "design_label"]].itertuples(index=False):
+        part = elpd[(elpd["reconstructor"] == recon) & (elpd["design_label"] == label)]
+        for frac in fractions:
+            here = part[np.isclose(part["frac"].to_numpy(dtype=float), float(frac))]
+            values = here[metric].to_numpy(dtype=float)                          # [n]
+            if len(values) < 2:
+                raise ValueError(f"elpd table has {len(values)} cell(s) of {recon} on {label!r} at frac={frac}; need 2.")
+            if here.duplicated(list(CELL_KEYS)).any():
+                raise ValueError(f"repeated (task, rep) cells of {recon} on {label!r} at frac={frac}.")
+            if not np.isfinite(values).all():
+                raise ValueError(f"non-finite {metric} of {recon} on {label!r} at frac={frac}.")
+            out.append({"reconstructor": recon, "design_label": label, "frac": float(frac), "t": int(here["t"].iloc[0]),
+                        "n": len(values), "mean": float(values.mean()),
+                        "sem": float(values.std(ddof=1) / np.sqrt(len(values)))})
     return pd.DataFrame(out)

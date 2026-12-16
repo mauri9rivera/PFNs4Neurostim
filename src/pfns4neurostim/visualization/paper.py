@@ -11,7 +11,8 @@ Figures are named by title, never by number. The orchestration (which runs, whic
 * :func:`r2_convergence` / :func:`draw_queries_reach` and their ``draw_*`` -- *Active reconstruction (BED)*: R^2 of
   the reconstructed map over all sites against the query count, and the share of tasks that reached a declared R^2
   threshold (E2) by each query count.
-* :func:`draw_convergence` / :func:`draw_paired_median_difference` / :func:`draw_elpd_by_fraction` -- *TabPFN-2.5-RC
+* :func:`draw_convergence` / :func:`draw_paired_median_difference` / :func:`draw_elpd_by_fraction` /
+  :func:`draw_elpd_by_system` -- *TabPFN-2.5-RC
   against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC*: any step readout vs queries,
   the median paired difference of two reconstructors with its bootstrap CI, and ELPD against the share of the budget.
 * :func:`draw_interaction_curves` -- Watson-style interaction curves (response vs one axis, one line per level of a
@@ -42,6 +43,7 @@ __all__ = [
     "draw_convergence",
     "draw_paired_median_difference",
     "draw_elpd_by_fraction",
+    "draw_elpd_by_system",
     "draw_interaction_curves",
     "placeholder",
 ]
@@ -410,5 +412,31 @@ def draw_elpd_by_fraction(ax: Any, table: pd.DataFrame, models: Sequence[str]) -
                     yerr=rows["sem"].to_numpy(dtype=float), color=st.color, linestyle=st.linestyle, marker=st.marker,
                     markersize=S.MARKER_SIZE, linewidth=S.LINE_WIDTH, capsize=0, zorder=st.zorder,
                     label=S.PAPER_REPLAY_MODEL_LEGEND.format(model=st.label))
+    ax.set_xlabel(S.PAPER_REPLAY_ELPD_XLABEL)
+    ax.set_ylabel(S.PAPER_REPLAY_ELPD_YLABEL)
+
+
+def draw_elpd_by_system(ax: Any, table: pd.DataFrame, series: Sequence[Mapping[str, Any]]) -> None:
+    """Mean ELPD +/- SEM of each (reconstructor, design) system against the share of the query budget.
+
+    Same line conventions as :func:`draw_convergence`: a system on its own design is solid with its error bars, a
+    ``reference`` series is lighter and thinner, without them.
+
+    Args:
+        ax: Target axes.
+        table: :func:`~pfns4neurostim.analysis.bed_elpd.elpd_by_system` rows
+            (``reconstructor, design_label, frac, mean, sem``).
+        series: Each ``{reconstructor, design_label, linestyle, legend}`` plus an optional ``reference`` flag.
+    """
+    for s in series:
+        rows = table[(table["reconstructor"] == s["reconstructor"])
+                     & (table["design_label"] == s["design_label"])].sort_values("frac")
+        st = S.model_style(str(s["reconstructor"]))
+        ref = bool(s.get("reference", False))
+        ax.errorbar(S.PAPER_REPLAY_ELPD_PERCENT * rows["frac"].to_numpy(dtype=float), rows["mean"].to_numpy(dtype=float),
+                    yerr=None if ref else rows["sem"].to_numpy(dtype=float), color=st.color, linestyle=s["linestyle"],
+                    marker=None if ref else st.marker, markersize=S.MARKER_SIZE, capsize=0, zorder=st.zorder,
+                    linewidth=S.BED_E2_REFERENCE_WIDTH if ref else S.LINE_WIDTH,
+                    alpha=S.BED_E2_REFERENCE_ALPHA if ref else 1.0, label=str(s["legend"]))
     ax.set_xlabel(S.PAPER_REPLAY_ELPD_XLABEL)
     ax.set_ylabel(S.PAPER_REPLAY_ELPD_YLABEL)

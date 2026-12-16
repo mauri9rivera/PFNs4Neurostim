@@ -41,7 +41,7 @@ import pandas as pd
 import yaml
 
 from ..analysis import bed_threshold as E2
-from ..analysis.bed_elpd import paired_elpd
+from ..analysis.bed_elpd import elpd_by_system, paired_elpd
 from ..analysis.bed_replay_compare import paired_median_difference
 from ..analysis.bed_waveform_curves import best_designs
 from ..visualization import paper as P
@@ -646,13 +646,15 @@ def _render_replay_active(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
 
 
 def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], out_dir: str) -> list[str]:
-    """One active-design figure: R^2 and nRMSE against queries, and E2, one column per dataset.
+    """One active-design figure: R^2 and nRMSE against queries, E2, and ELPD, one column per dataset.
 
     Each system of ``blk["systems"]`` is a reconstructor on its OWN design for one criterion (named explicitly, not
     resolved by the best-design rule: the same criterion run by each surrogate), drawn solid; each
     system's reconstructor on the shared reference design (random) is drawn lighter and thinner. Row 3 is E2: the share of
-    tasks (x reps) at ``R^2 >= tau`` by each query count, ``tau`` from the dataset's experiment config. A system with no
-    rows in a run (not computed yet) is left out of that column, with a printed note.
+    tasks (x reps) at ``R^2 >= tau`` by each query count, ``tau`` from the dataset's experiment config. Row 4 is the
+    held-out log predictive density of the same systems (mean +/- SEM) at ``blk["elpd"]["fractions"]`` of the budget; on
+    their own designs the systems are scored on different held-out trials, so no difference between them is tested. A
+    system with no rows in a run (not computed yet) is left out of that column, with a printed note.
 
     Args:
         cfg: The ``finetuned_replay`` config.
@@ -666,7 +668,7 @@ def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], ou
     reach_cfg, ref_design = blk["reach"], str(blk["reference_design"])
     readouts = dict(blk["readouts"])
     fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(blk["height"])), layout=S.LAYOUT_ENGINE)
-    rows = fig.subfigures(3, 1, height_ratios=[float(h) for h in blk["row_heights"]])
+    rows = fig.subfigures(4, 1, height_ratios=[float(h) for h in blk["row_heights"]])
     axes = [np.atleast_1d(row.subplots(1, len(datasets))) for row in rows]                   # [row][dataset]
     for j, d in enumerate(datasets):
         run = str(d["run"])
@@ -710,9 +712,12 @@ def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], ou
             drawn = steps.merge(frame[["reconstructor", "design_label"]], on=["reconstructor", "design_label"])
             reach = reach_by_system(drawn, frame, str(reach_cfg["readout"]), tau, str(reach_cfg["crossing"]))
             P.draw_queries_reach(axes[2][j], reach, series, tau=tau, ylim=reach_cfg["ylim"])
+        elpd = pd.read_csv(os.path.join(run, "tables", "elpd.csv"))
+        P.draw_elpd_by_system(axes[3][j], elpd_by_system(elpd, pd.DataFrame(systems), blk["elpd"]["fractions"]), series)
         if j:
             axes[0][j].set_ylabel("")
             axes[0][j].tick_params(labelleft=False)
+            axes[3][j].set_ylabel("")
             axes[2][j].set_ylabel("")
             axes[2][j].tick_params(labelleft=False)                  # E2's share axis is 0-100 % everywhere
     _legend(rows[1], [*axes[0], *axes[1]], int(cfg["legend_ncol"]))

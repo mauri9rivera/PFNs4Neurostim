@@ -1,3 +1,5 @@
+# 2026-12-16 (user): IMSE and EPIG are dropped from the BED comparison, for every model. The candidates are EIG,
+#   max-variance and max-entropy. Their designs stay listed below only so that this run can be reassembled.
 # Amended 2026-12-05 (user): ELPD figure on (figures.elpd), zero-density rule = a CONSTANT FLOOR of -20 nats per trial
 #   on the task's range-normalised scale (log density + log ptp(targets)), applied to EVERY model: a truncated log score.
 #   Declared AFTER a diagnostic ELPD on this run had been read (scratch copies, 2026-12-05). Why: TabPFN-2.5 gives a

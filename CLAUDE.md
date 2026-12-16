@@ -191,7 +191,7 @@ PFNs4Neurostim/
 ├── configs/
 │   ├── dataset/                 ← nhp · 5d_rat · spinal
 │   ├── model/                   ← tabpfn_v2_5 · gp_mll · gp_naive · random
-│   ├── acquisition/             ← ei · ucb · pi · ts_marginal · ts_joint · greedy · random · max_variance · max_entropy · eig · imse (BED)
+│   ├── acquisition/             ← ei · ucb · pi · ts_marginal · ts_joint · greedy · random · max_variance · max_entropy · eig · eig_mixture (BED; imse · epig dropped 2026-12-16)
 │   ├── experiment/              ← hyp_a_* · hyp0_* · stress_* · mechanism_{bayes_update,representation,placement}_nhp (one per analysis)
 │   └── legacy/                  ← the 24 pre-restructure YAMLs
 ├── data/  output/  logs/        ← gitignored; symlinks into $SCRATCH on the cluster
@@ -216,7 +216,7 @@ PFNs4Neurostim/
     ├── models/
     │   ├── protocol.py          ← SurrogateModel + SurrogateAdapter (+ LegacySurrogateModel)
     │   ├── predictive.py        ← per-site predictives (Gaussian, bars): variance, raw-y entropy, equal-mass strata
-    │   ├── fantasy.py           ← BED fantasy engines (GP frozen, PFN refit) + EIG / IMSE estimators (Step 9)
+    │   ├── fantasy.py           ← BED fantasy engines (GP frozen, PFN refit) + EIG estimators (`eig_mixture` for PFNs; IMSE / EPIG dropped 2026-12-16)
     │   ├── registry.py          ← name → constructor + version string (P0.1)
     │   ├── gp/                  ← exact_gp.py · surrogates.py (MLL, naive, deep-kernel)
     │   ├── pfn/                 ← tabpfn.py · bar_distribution.py · external.py · wrappers.py

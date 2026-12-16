@@ -36,8 +36,8 @@ table (a flat curve is data) and the screening shows them.
 Table layout (one row per pulse and channel): ``subject`` = ``<muscle group>_<file stem>`` (spaces removed),
 ``condition`` = the family pattern's ``study`` group (upper-cased), or the family name when the pattern has none.
 ``channel`` = recorded muscle, axis ``intensity`` (% MSO), ``trial`` = repetition at that level in delivery
-order, ``order`` = frame index. The response unit is the file's (headers say V; amplitudes read like mV; gain
-unverified).
+order, ``order`` = frame index. The response is in mV of EMG: the headers say V, recorded after an
+amplifier gain of 1000 (the release's README.txt, read 2026-12-15).
 """
 from __future__ import annotations
 

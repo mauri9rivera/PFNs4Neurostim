@@ -24,6 +24,7 @@ __all__ = [
     "map_marginals",
     "map_pair_surfaces",
     "marginal_errors",
+    "DROPPED_ACQUISITIONS",
     "best_designs",
     "marginal_reach",
 ]
@@ -135,18 +136,24 @@ def marginal_errors(pred: np.ndarray, truth: np.ndarray, X_sites: np.ndarray, ax
     return out
 
 
-def best_designs(cells: pd.DataFrame, metric: str, lower_is_better: bool, exclude: Sequence[str] = ()
-                 ) -> pd.DataFrame:
+#: Acquisitions dropped from the BED comparison for every model (user, 2026-12-16). Stored cells and code are kept.
+DROPPED_ACQUISITIONS: tuple[str, ...] = ("imse", "imse_mixture", "epig")
+
+
+def best_designs(cells: pd.DataFrame, metric: str, lower_is_better: bool, exclude: Sequence[str] = (),
+                 dropped: Sequence[str] = DROPPED_ACQUISITIONS) -> pd.DataFrame:
     """Each reconstructor's best own active design: the one with the best median ``metric`` over tasks and reps.
 
     Own designs only: a model-free design (empty ``design_model``) or one whose design model is the reconstructor.
-    Ties keep the first design label in sorted order.
+    Ties keep the first design label in sorted order. Candidates: every acquisition but ``dropped``; and where a
+    reconstructor has ``eig_mixture`` cells, its ``eig`` cells are left out (superseded for PFNs, docs/bed_eig_bias.md).
 
     Args:
         cells: ``tables/cells.csv`` of a run.
         metric: Per-cell column (e.g. ``auc_rmse_norm_all``).
         lower_is_better: Direction of ``metric``.
         exclude: Reconstructors left out (e.g. the observed mean).
+        dropped: Acquisition types that may not be chosen.
 
     Returns:
         One row per reconstructor: ``reconstructor, design_label, design, acq_type, metric, median, n_cells``, plus
@@ -161,6 +168,9 @@ def best_designs(cells: pd.DataFrame, metric: str, lower_is_better: bool, exclud
     model = cells["design_model"].fillna("").astype(str) if "design_model" in cells else pd.Series("", cells.index)
     own = cells[((model == "") | (model == cells["reconstructor"].astype(str)))
                 & (cells["design_kind"] == "active") & ~cells["reconstructor"].isin(list(exclude))]
+    acq = own["acq_type"].fillna(own["design"]).astype(str) if "acq_type" in own else own["design"].astype(str)
+    corrected = set(own.loc[acq == "eig_mixture", "reconstructor"])
+    own = own[~acq.isin(list(dropped)) & ~((acq == "eig") & own["reconstructor"].isin(corrected))]
     if own.empty:
         raise ValueError("no reconstructor has an own active design.")
     rows = []
