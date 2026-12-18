@@ -553,3 +553,62 @@ def test_tabpfn_rows_conform_and_recency_windows_the_context() -> None:
     assert rows["tabpfn_recency"]["tabpfn_n_context_full"] == len(y)
     with pytest.raises(ValueError, match="constant y"):
         build_drift_model("tabpfn_v2_5_t", device="cpu", seed=0, params={"n_estimators": 1}).fit(X, t, np.ones_like(y))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# periodic GP rows (synthetic drift v2, 2026-12-17)
+# ---------------------------------------------------------------------------------------------------------------------
+
+PERIOD_H = 24.0      # the fixed row's declared period (hours)
+DAYS = 4             # span of the toy periodic context
+
+
+def _periodic_context(n: int = 240, seed: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(X [N, 2], t [N] in hours over DAYS days, y [N])``: a smooth map plus a 24 h sinusoid."""
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(size=(n, 2))
+    t = np.sort(rng.uniform(0.0, DAYS * PERIOD_H, n))
+    y = np.sin(2.0 * np.pi * t / PERIOD_H) + X[:, 0] + 0.05 * rng.standard_normal(n)
+    return X, t, y
+
+
+def test_gp_periodic_fixed_keeps_24_hours_after_fitting() -> None:
+    X, t, y = _periodic_context()
+    model = build_drift_model("gp_periodic_fixed", device="cpu", seed=0, params={"adam_steps": 20})
+    model.fit(X, t, y)
+    gp = model._gp
+    k_p = gp._model.parts["period"]
+    assert not k_p.raw_period_length.requires_grad                            # frozen
+    t0, tscale = gp.time_scaling
+    assert tscale == pytest.approx(float(t.max() - t.min()))                   # t is rescaled to [0, 1] ...
+    assert float(k_p.period_length.reshape(-1)[0]) == pytest.approx(PERIOD_H / tscale)   # ... so is the period
+    assert gp.period == pytest.approx(PERIOD_H) and model.fit_diagnostics()["gp_period"] == pytest.approx(PERIOD_H)
+    assert "period fixed to 24.0" in model.version
+    pred = model.predict(X[:5], t[:5] + 1.0)
+    assert np.isfinite(pred.mean).all() and (pred.sd > 0).all()
+
+
+def test_gp_periodic_learned_moves_its_period_from_the_default() -> None:
+    X, t, y = _periodic_context()
+    model = build_drift_model("gp_periodic_learned", device="cpu", seed=0, params={"adam_steps": 20})
+    model.fit(X, t, y)
+    gp = model._gp
+    assert gp._model.parts["period"].raw_period_length.requires_grad
+    default = float(gpytorch.kernels.PeriodicKernel().period_length.reshape(-1)[0]) * gp.time_scaling[1]   # hours
+    assert abs(gp.period - default) > 1e-3 * default                          # learned: no longer at its init
+    pred = model.predict(X[:5], t[:5] + 1.0)
+    assert np.isfinite(pred.mean).all() and (pred.sd > 0).all()
+
+
+def test_periodic_period_is_only_for_the_fixed_kind() -> None:
+    from pfns4neurostim.models.gp.drift_gp import PackageSpaceTimeGP
+
+    with pytest.raises(ValueError, match="fixed period"):
+        PackageSpaceTimeGP("periodic_fixed", adam_steps=1, lr=0.1, max_context=10, seed=0)
+    with pytest.raises(ValueError, match="fixed period"):
+        PackageSpaceTimeGP("forget", adam_steps=1, lr=0.1, max_context=10, seed=0, period=PERIOD_H)
+    with pytest.raises(ValueError, match="unknown parameter"):
+        build_drift_model("gp_periodic_learned", device="cpu", seed=0, params={"period_hours": PERIOD_H})
+    m = build_drift_model("gp_forget", device="cpu", seed=0, params={"adam_steps": 2})
+    m.fit(*_context(3))
+    assert "gp_period" not in m.fit_diagnostics()                              # no new diagnostic for the v1 kinds

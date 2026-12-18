@@ -27,6 +27,8 @@ REPO = Path(__file__).resolve().parents[2]
 CONFIG = REPO / "configs" / "experiment" / "drift_forecast_spinal.yaml"
 GRID = np.array([[i, j] for i in range(2) for j in range(3)], dtype=float)  # 6 electrodes on a 2 x 3 grid
 WINDOW = GRID.shape[0]   # the synthetic sessions deliver one sweep of 6 per window, so windows coincide with sweeps
+#: The seven rows of the pre-registered single-session configs (the periodic GP rows of 2026-12-17 are not among them).
+V1_LINEUP: list[str] = list(DRIFT_MODEL_KEYS[:7])
 
 
 # ----------------------------------------------------------------------------------------------------------- fakes
@@ -118,7 +120,7 @@ def write_config(tmp_path: Path, **edits: Any) -> str:
         raw = yaml.safe_load(fh)
     raw.update(implants=["synthA", "synthB"], output_root=str(tmp_path / "out"), cells_root=str(tmp_path / "cells"),
                device="cpu", window=WINDOW, origins={"first": 2, "stride": 1}, gt_window_stimulations=WINDOW)
-    raw["models"] = {k: {"bias": 0.1 * i} for i, k in enumerate(DRIFT_MODEL_KEYS)}
+    raw["models"] = {k: {"bias": 0.1 * i} for i, k in enumerate(V1_LINEUP)}
     raw["bootstrap"] = {"n_boot": 200, "ci_level": 0.9}
     raw.update(edits)
     path = tmp_path / "cfg.yaml"
@@ -200,7 +202,7 @@ def test_bootstrap_mean_ci_hand_values() -> None:
 # ------------------------------------------------------------------------------------------------------ config
 def test_real_config_loads_and_lists_the_declared_models() -> None:
     cfg = df_mod.load_drift_forecast_config(str(CONFIG))
-    assert cfg.model_keys == list(DRIFT_MODEL_KEYS)
+    assert cfg.model_keys == V1_LINEUP
     assert cfg.raw["origins"] == {"first": 1, "stride": 1} and cfg.raw["response"] == "evoked"
     assert cfg.window == 64 and cfg.raw["gt_window_stimulations"] == 128
     assert cfg.device_of("gp_static") == "cuda" and cfg.device_of("persistence") == "cpu"
@@ -279,9 +281,9 @@ def test_end_to_end_causality_origins_and_tables(tmp_path: Path) -> None:
         expected = df_mod.origins_for(sess[implant].n_sweeps - 1, 2, 1)
         for model, g in grp.groupby("model"):
             assert sorted(g["origin"]) == expected, (implant, muscle, model)
-    assert set(t["origins"]["model"]) == set(DRIFT_MODEL_KEYS)
+    assert set(t["origins"]["model"]) == set(V1_LINEUP)
     # n cells = channels x origins x models
-    n_cells = sum(len(sess[i].emg_names) * (sess[i].n_sweeps - 3) for i in sess) * len(DRIFT_MODEL_KEYS)
+    n_cells = sum(len(sess[i].emg_names) * (sess[i].n_sweeps - 3) for i in sess) * len(V1_LINEUP)
     assert len(t["origins"]) == n_cells
 
     # obs: target = every trial of sweep k + 1 of that channel; scores are the closed form on the stored mean / sd
@@ -328,7 +330,7 @@ def test_end_to_end_causality_origins_and_tables(tmp_path: Path) -> None:
     with open(os.path.join(run_dir, "config.yaml"), encoding="utf-8") as fh:
         resolved = yaml.safe_load(fh)
     assert resolved["resolved"]["data_cohort"] == spinal_ordered.COHORT
-    assert set(resolved["resolved"]["model_versions"]) == set(DRIFT_MODEL_KEYS)
+    assert set(resolved["resolved"]["model_versions"]) == set(V1_LINEUP)
 
 
 def test_electrode_choice_columns_use_the_window_ground_truth(tmp_path: Path) -> None:
@@ -367,12 +369,12 @@ def test_rerun_hits_the_cache_and_a_param_change_misses(tmp_path: Path) -> None:
     cfg3 = df_mod.load_drift_forecast_config(path, ["seed=7"])
     log.clear()
     run_fake(cfg3, log)
-    assert {c[1] for c in log if c[0] == "fit"} == set(DRIFT_MODEL_KEYS)   # the seed is part of the identity
+    assert {c[1] for c in log if c[0] == "fit"} == set(V1_LINEUP)   # the seed is part of the identity
 
     cfg4 = df_mod.load_drift_forecast_config(path, ["device=cuda", "accept_devices=[]"])
     log.clear()
     run_fake(cfg4, log)
-    on_default = {m for m in DRIFT_MODEL_KEYS if m not in (cfg.raw["model_devices"] or {})}
+    on_default = {m for m in V1_LINEUP if m not in (cfg.raw["model_devices"] or {})}
     assert {c[1] for c in log if c[0] == "fit"} == on_default          # so is the device (models on the default one)
 
 
@@ -389,11 +391,11 @@ def test_cache_identity_ignores_table_only_settings(tmp_path: Path) -> None:
     assert log == []
     cfg2b = df_mod.load_drift_forecast_config(path, ["scores.pit_coverage=0.9"])
     run_fake(cfg2b, log)
-    assert {c[1] for c in log if c[0] == "fit"} == {m for m in DRIFT_MODEL_KEYS if DRIFT_PREDICTIVE_KIND[m] == "bars"}
+    assert {c[1] for c in log if c[0] == "fit"} == {m for m in V1_LINEUP if DRIFT_PREDICTIVE_KIND[m] == "bars"}
     log.clear()
     cfg3 = df_mod.load_drift_forecast_config(path, ["scores.log_score_bins=5"])
     run_fake(cfg3, log)
-    assert {c[1] for c in log if c[0] == "fit"} == set(DRIFT_MODEL_KEYS)
+    assert {c[1] for c in log if c[0] == "fit"} == set(V1_LINEUP)
 
 
 def test_split_runs_share_the_cache(tmp_path: Path) -> None:
@@ -407,7 +409,7 @@ def test_split_runs_share_the_cache(tmp_path: Path) -> None:
     log.clear()
     run_fake(df_mod.load_drift_forecast_config(path), log)
     fits = [c for c in log if c[0] == "fit"]
-    n_total = sum(len(s.emg_names) * (s.n_sweeps - 3) for s in sessions().values()) * len(DRIFT_MODEL_KEYS)
+    n_total = sum(len(s.emg_names) * (s.n_sweeps - 3) for s in sessions().values()) * len(V1_LINEUP)
     assert len(fits) == n_total - n_part
 
 
@@ -526,14 +528,14 @@ def test_recorded_rat3_c6_with_fake_models(tmp_path: Path) -> None:
 def test_only_bar_predictive_cells_store_quantiles_and_key_them() -> None:
     cfg = df_mod.load_drift_forecast_config(str(CONFIG), [f"window={WINDOW}"])
     channels = df_mod.build_channels(next(iter(sessions().values())), None, WINDOW)
-    specs = df_mod.enumerate_cells(cfg, channels[:1], {m: fake_version(m, cfg.raw["models"][m]) for m in DRIFT_MODEL_KEYS})
+    specs = df_mod.enumerate_cells(cfg, channels[:1], {m: fake_version(m, cfg.raw["models"][m]) for m in V1_LINEUP})
     for spec in specs:
         if DRIFT_PREDICTIVE_KIND[spec.model] == "bars":
             assert spec.identity["stored_quantiles"] == pytest.approx([0.1, 0.9])
         else:
             assert "stored_quantiles" not in spec.identity
     log: list[tuple[Any, ...]] = []
-    params = {m: {"bias": 0.0} for m in DRIFT_MODEL_KEYS}
+    params = {m: {"bias": 0.0} for m in V1_LINEUP}
     cfg.raw["models"] = params
     for model in ("tabpfn_v2_5_t", "gp_static"):
         spec = next(s for s in specs if s.model == model)
@@ -551,9 +553,9 @@ def test_a_gaussian_model_returning_a_bar_predictive_raises() -> None:
             return BarFake(p.mean, p.sd)
 
     cfg = df_mod.load_drift_forecast_config(str(CONFIG), [f"window={WINDOW}"])
-    cfg.raw["models"] = {m: {"bias": 0.0} for m in DRIFT_MODEL_KEYS}
+    cfg.raw["models"] = {m: {"bias": 0.0} for m in V1_LINEUP}
     channels = df_mod.build_channels(next(iter(sessions().values())), None, WINDOW)
-    spec = next(s for s in df_mod.enumerate_cells(cfg, channels[:1], {m: "v" for m in DRIFT_MODEL_KEYS})
+    spec = next(s for s in df_mod.enumerate_cells(cfg, channels[:1], {m: "v" for m in V1_LINEUP})
                 if s.model == "gp_static")
     with pytest.raises(RuntimeError, match="declared Gaussian"):
         df_mod.compute_cell(spec, cfg, lambda key, *, device, seed, params: BarModel(key, seed, params, []))
@@ -626,7 +628,7 @@ def test_full_array_cells_keep_the_baseline_identity(tmp_path: Path) -> None:
     base = df_mod.load_drift_forecast_config(write_config(tmp_path))
     sens = df_mod.load_drift_forecast_config(write_config(tmp_path, context_sampling=_sampling([2, 4], n_draws=2)))
     channels = df_mod.build_channels(sessions()["synthA"], None, WINDOW)
-    versions = {m: fake_version(m, base.raw["models"][m]) for m in DRIFT_MODEL_KEYS}
+    versions = {m: fake_version(m, base.raw["models"][m]) for m in V1_LINEUP}
     b = df_mod.enumerate_cells(base, channels, versions)
     s = df_mod.enumerate_cells(sens, channels, versions)
     assert len(s) == len(b) * (1 + 2 * 2)

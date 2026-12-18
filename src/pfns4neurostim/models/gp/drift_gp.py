@@ -8,6 +8,13 @@ package (``docs/neural_drift/code/drpfn_neurostim/gp.py::SpatioTemporalGP`` with
 - ``additive`` ``Scale(M52_ARD(x)) + Scale(M52_ARD'(x) * M52(t))``    GP static + drift
 - ``forget``   ``Scale(M52_ARD(x) * M12(t))``                      TV-GP forgetting kernel (Bogunovic et al. 2016)
 
+and two periodic kinds added for the multi-session synthetic benchmark (2026-12-17; not in the package):
+
+- ``periodic_fixed``   ``Scale(M52_ARD(x) * M12(t) * Periodic(t))``, period fixed to ``period`` (units of raw t, e.g.
+  24 h); because t is scaled to [0, 1] over the context, the period is converted to scaled units on every fit
+  (``period / tscale``) and frozen (no gradient);
+- ``periodic_learned`` the same kernel, period learned by type-II ML from gpytorch's default initialisation (no hint).
+
 ``M52_ARD`` is Matern-5/2 with one lengthscale per space dimension. Every hyperparameter (lengthscales, output scales,
 constant mean, noise) is learned by type-II maximum likelihood with **Adam from gpytorch's default initialisation**, a
 fixed number of steps, one start, no priors, no floors beyond gpytorch's own noise constraint. As in the package:
@@ -35,12 +42,15 @@ import gpytorch
 import numpy as np
 import torch
 
-__all__ = ["PackageSpaceTimeGP", "PackageSpaceTimeExactGP", "PACKAGE_KINDS", "Y_SD_EPS", "CONVERGENCE_WINDOW"]
+__all__ = ["PackageSpaceTimeGP", "PackageSpaceTimeExactGP", "PACKAGE_KINDS", "PERIODIC_KINDS", "Y_SD_EPS",
+           "CONVERGENCE_WINDOW"]
 
-PackageKind = Literal["static", "additive", "forget"]
+PackageKind = Literal["static", "additive", "forget", "periodic_fixed", "periodic_learned"]
 
-#: Kernels of the package (``SpatioTemporalGP(kind=...)``).
-PACKAGE_KINDS: tuple[str, ...] = ("static", "additive", "forget")
+#: Kernels of the package (``SpatioTemporalGP(kind=...)``), then the two periodic kinds of 2026-12-17.
+PACKAGE_KINDS: tuple[str, ...] = ("static", "additive", "forget", "periodic_fixed", "periodic_learned")
+#: The kinds with a periodic time factor.
+PERIODIC_KINDS: tuple[str, ...] = ("periodic_fixed", "periodic_learned")
 
 #: Added to the context SD before standardising y, as in the package (``y.std() + 1e-9``).
 Y_SD_EPS: float = 1e-9
@@ -61,8 +71,8 @@ class PackageSpaceTimeExactGP(gpytorch.models.ExactGP):
         kind: One of :data:`PACKAGE_KINDS`.
 
     Attributes:
-        parts: ``{'space': [Matern-5/2 ARD kernels], 'time': Matern kernel or None, 'scales': [ScaleKernels]}`` (plain
-            dict, so the modules are not registered twice).
+        parts: ``{'space': [Matern-5/2 ARD kernels], 'time': Matern kernel or None, 'scales': [ScaleKernels],
+            'period': PeriodicKernel or None}`` (plain dict, so the modules are not registered twice).
     """
 
     def __init__(
@@ -89,19 +99,26 @@ class PackageSpaceTimeExactGP(gpytorch.models.ExactGP):
             k_x = space()
             scale = kernels.ScaleKernel(k_x)
             self.covar_module = scale
-            self.parts = {"space": [k_x], "time": None, "scales": [scale]}
+            self.parts = {"space": [k_x], "time": None, "scales": [scale], "period": None}
         elif kind == "additive":
             k_x, k_x2 = space(), space()
             k_t = kernels.MaternKernel(nu=2.5, active_dims=[d])
             static, drift = kernels.ScaleKernel(k_x), kernels.ScaleKernel(k_x2 * k_t)
             self.covar_module = static + drift
-            self.parts = {"space": [k_x, k_x2], "time": k_t, "scales": [static, drift]}
-        else:
+            self.parts = {"space": [k_x, k_x2], "time": k_t, "scales": [static, drift], "period": None}
+        elif kind == "forget":
             k_x = space()
             k_t = kernels.MaternKernel(nu=0.5, active_dims=[d])
             scale = kernels.ScaleKernel(k_x * k_t)
             self.covar_module = scale
-            self.parts = {"space": [k_x], "time": k_t, "scales": [scale]}
+            self.parts = {"space": [k_x], "time": k_t, "scales": [scale], "period": None}
+        else:                                                            # the periodic kinds
+            k_x = space()
+            k_t = kernels.MaternKernel(nu=0.5, active_dims=[d])
+            k_p = kernels.PeriodicKernel(active_dims=[d])
+            scale = kernels.ScaleKernel(k_x * k_t * k_p)
+            self.covar_module = scale
+            self.parts = {"space": [k_x], "time": k_t, "scales": [scale], "period": k_p}
 
     def forward(self, x: "torch.Tensor") -> "gpytorch.distributions.MultivariateNormal":
         """Prior at ``x``, shape [N, D + 1]."""
@@ -119,18 +136,26 @@ class PackageSpaceTimeGP:
             bound of the fit and the prediction.
         seed: Seed of the subsample.
         device: Torch device; float64 on it.
+        period: ``periodic_fixed`` only (required there, forbidden elsewhere): the fixed period in units of the raw t.
 
     Raises:
-        ValueError: On an unknown kind or a non-positive setting.
+        ValueError: On an unknown kind, a non-positive setting, or a period given to (or missing from) the wrong kind.
     """
 
     def __init__(
         self, kind: str, *, adam_steps: int, lr: float, max_context: int, seed: int, device: str = "cpu",
+        period: float | None = None,
     ) -> None:
         if kind not in PACKAGE_KINDS:
             raise ValueError(f"kind must be one of {PACKAGE_KINDS}, got {kind!r}.")
         if adam_steps < 1 or lr <= 0.0 or max_context < 2:
             raise ValueError(f"need adam_steps >= 1, lr > 0, max_context >= 2; got {adam_steps}, {lr}, {max_context}.")
+        if (kind == "periodic_fixed") != (period is not None):
+            raise ValueError(f"a fixed period is required by kind 'periodic_fixed' and only by it; got kind {kind!r}, "
+                             f"period {period!r}.")
+        if period is not None and not (np.isfinite(period) and period > 0.0):
+            raise ValueError(f"period must be finite and > 0, got {period!r}.")
+        self._period = None if period is None else float(period)
         self.kind = kind
         self._steps, self._lr, self._max_n = int(adam_steps), float(lr), int(max_context)
         self._seed, self._device = int(seed), device
@@ -176,6 +201,10 @@ class PackageSpaceTimeGP:
 
         likelihood = gpytorch.likelihoods.GaussianLikelihood().double().to(self._device)
         model = PackageSpaceTimeExactGP(train_x, train_y, likelihood, self.kind).double().to(self._device)
+        if self._period is not None:                       # fixed period: raw-t units -> scaled-t units, then frozen
+            k_p = model.parts["period"]
+            k_p.period_length = torch.full_like(k_p.period_length, self._period / self._tscale)
+            k_p.raw_period_length.requires_grad_(False)
         model.train()
         likelihood.train()
         opt = torch.optim.Adam(model.parameters(), lr=self._lr)
@@ -230,7 +259,17 @@ class PackageSpaceTimeGP:
         }
         if parts["time"] is not None:
             out["gp_time_lengthscale"] = float(parts["time"].lengthscale.detach().reshape(-1)[0]) * self._tscale
+        if parts["period"] is not None:                    # periodic kinds only: no new key for the package kinds
+            out["gp_period"] = self.period
+            out["gp_period_lengthscale"] = float(parts["period"].lengthscale.detach().reshape(-1)[0])
         return out
+
+    @property
+    def period(self) -> float:
+        """Period of the fitted periodic factor in units of the raw t (NaN for a kind without one, or before ``fit``)."""
+        if self._model is None or self._model.parts["period"] is None:
+            return float("nan")
+        return float(self._model.parts["period"].period_length.detach().reshape(-1)[0]) * self._tscale
 
     @torch.no_grad()
     def predict(self, X: np.ndarray, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

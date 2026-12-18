@@ -20,10 +20,9 @@ from scipy.stats import norm
 from pfns4neurostim.evaluation import forecast_scores as fs
 from pfns4neurostim.evaluation.cache import cell_key
 from pfns4neurostim.experiments import drift_forecast as df_mod
-from pfns4neurostim.models.forecast import DRIFT_MODEL_KEYS
 from pfns4neurostim.visualization import style
 
-from test_drift_forecast import (CONFIG, GRID, WINDOW, FakePredictive, factory, fake_version, make_session, run_fake,
+from test_drift_forecast import (CONFIG, GRID, V1_LINEUP, WINDOW, FakePredictive, factory, fake_version, make_session, run_fake,
                                  sessions, tables, write_config)
 
 FLOOR, SIGMA, N_QUANTILES = 0.05, 0.3, 16
@@ -171,7 +170,7 @@ def test_the_real_synthetic_config_loads() -> None:
     cfg = df_mod.load_drift_forecast_config(str(CONFIG.with_name("drift_forecast_synthetic.yaml")))
     assert cfg.dataset == "synthetic" and cfg.window == 64 and cfg.raw["gt_window_stimulations"] == 128
     assert cfg.raw["gt_future_window_stimulations"] == 128 and cfg.raw["scores"]["expected_quantiles"] == 64
-    assert cfg.raw["synthetic"]["n_draws"] == 20 and cfg.model_keys == list(DRIFT_MODEL_KEYS)
+    assert cfg.raw["synthetic"]["n_draws"] == 20 and cfg.model_keys == V1_LINEUP
     block = cfg.raw["synthetic"]
     assert block["protocols"] == ["sweeps", "shuffle"]           # the hashed block keeps both protocols ...
     assert cfg.raw["implants"] == [f"synth_{s}_shuffle" for s in block["scenarios"]]   # ... the first run is shuffle only
@@ -317,7 +316,7 @@ def test_synthetic_cells_live_under_their_own_dataset_and_rerun_from_the_cache(t
     assert log == []
     cfg2 = df_mod.load_drift_forecast_config(path, ["synthetic.marker=2"])
     run_synthetic(cfg2, log)
-    assert {c[1] for c in log if c[0] == "fit"} == set(DRIFT_MODEL_KEYS)        # a changed block never reuses a cell
+    assert {c[1] for c in log if c[0] == "fit"} == set(V1_LINEUP)        # a changed block never reuses a cell
     with open(tmp_path / "out" / "baseline" / "config.yaml", encoding="utf-8") as fh:
         resolved = yaml.safe_load(fh)
     assert resolved["resolved"]["data_cohort"] == df_mod.data_cohort("synthetic", cfg2.raw["synthetic"])
@@ -373,7 +372,7 @@ def test_real_generator_runs_end_to_end_and_replots_deterministically(tmp_path: 
     cfg = df_mod.load_drift_forecast_config(str(path), [
         "synthetic.n_draws=2", "implants=[synth_null_sweeps,synth_gain_shuffle]", "device=cpu", "output_root=" + str(tmp_path / "out"),
         "cells_root=" + str(tmp_path / "cells"), "bootstrap.n_boot=50", "scores.expected_quantiles=8"])
-    cfg.raw["models"] = {k: {"bias": 0.1 * i} for i, k in enumerate(DRIFT_MODEL_KEYS)}      # the fakes' params
+    cfg.raw["models"] = {k: {"bias": 0.1 * i} for i, k in enumerate(V1_LINEUP)}      # the fakes' params
     run_dir = df_mod.run(cfg, build_model=factory([]), model_version=fake_version)
     t = tables(run_dir)
     assert {"regret_true", "regret_future"} <= set(t["origins"].columns) and (t["obs"]["exp_crps"] > 0).all()

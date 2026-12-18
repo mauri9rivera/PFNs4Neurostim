@@ -93,6 +93,7 @@ __all__ = [
     "cell_progress",
     "format_progress",
     "compute_cell",
+    "fit_and_score",
     "bootstrap_mean_ci",
     "assemble_tables",
     "run",
@@ -787,64 +788,129 @@ def compute_cell(
             or X_ctx.shape[0] != t_ctx.size):
         raise RuntimeError(f"{spec.label}: the context does not cover windows 0..{k} (j <= {T}, nothing later) or a "
                            f"target lies outside j in ({T}, {T + cfg.window}]")
-    n_t, n_e = int(tgt.sum()), ch.grid_X.shape[0]
-
     extra = () if spec.sampling is None else ("sobol", *spec.sampling)            # whole array: the baseline seed
     cell_seed = seed_for(_CELL_EXPERIMENT, ch.implant, ch.muscle, spec.model, k, *extra, base_seed=cfg.seed)
-    set_seed(cell_seed)
+    mu_tgt = df.loc[tgt, "mu"].to_numpy(float) if ch.noise is not None else None     # [Nt] synthetic only
+    model, core, timing = fit_and_score(
+        spec.label, spec.model, build_model, device=cfg.device_of(spec.model), seed=cell_seed,
+        params=cfg.raw["models"][spec.model], scores=cfg.raw["scores"], levels=band_levels(cfg),
+        context=(X_ctx, t_ctx, y_ctx), targets=(X_tgt, t_tgt, y_tgt), grid_X=ch.grid_X, t_grid=T + 1.0,
+        noise=ch.noise, mu_tgt=mu_tgt,
+    )
+    payload = {
+        "implant": ch.implant, "muscle": ch.muscle, "model": spec.model, "model_version": model.version,
+        "origin": k, "n_context": int(ctx.sum()), "n_targets": int(tgt.sum()),
+        "context_sampling": None if spec.sampling is None else {"n_per_window": spec.sampling[0],
+                                                                "draw": spec.sampling[1]},
+        "crps_sum": float(core["crps"].sum()), "n_floor_binds": int(core["log_floored"].sum()),
+        "n_outer": int(core["outer"].sum()),
+        "fit_diagnostics": _jsonable(model.fit_diagnostics()), **timing,
+    }
+    arrays = {
+        "j": df.loc[tgt, "j"].to_numpy(int), "steps_ahead": t_tgt.astype(int) - T,
+        "electrode": df.loc[tgt, "electrode"].to_numpy(int), **core,
+    }
+    return payload, arrays
+
+
+def fit_and_score(
+    label: str,
+    model_key: str,
+    build_model: ModelFactory,
+    *,
+    device: str,
+    seed: int,
+    params: Mapping[str, Any],
+    scores: Mapping[str, Any],
+    levels: tuple[float, float],
+    context: tuple[np.ndarray, np.ndarray, np.ndarray],
+    targets: tuple[np.ndarray, np.ndarray, np.ndarray],
+    grid_X: np.ndarray,
+    t_grid: float,
+    noise: "NoiseModel | None" = None,
+    mu_tgt: np.ndarray | None = None,
+    y_bins: np.ndarray | None = None,
+) -> tuple[DriftForecaster, dict[str, np.ndarray], dict[str, float]]:
+    """Fit one forecaster on a context and score its forecast of the targets: the core every drift-forecast cell shares.
+
+    One ``predict`` call serves the targets, each at its own ``t``, and the whole electrode grid at ``t_grid`` (the grid
+    rows carry their own predicted mean as a placeholder observation, which is dropped before anything is returned).
+    The global seeds are set to ``seed`` first.
+
+    Args:
+        label: Cell label (error messages).
+        model_key: Drift model key (``DRIFT_PREDICTIVE_KIND``).
+        build_model: ``build_drift_model``-compatible factory.
+        device: Device of the model.
+        seed: Cell seed (global seeds and the model's own).
+        params: The model's params, passed verbatim to ``build_model``.
+        scores: The ``scores`` block (``crps_levels``, ``log_score_bins``, ``log_score_floor``, and with ``noise``
+            ``expected_quantiles``).
+        levels: Levels of the stored central-interval quantiles of a bar predictive.
+        context: ``(X [Nc, 2], t [Nc], y [Nc])`` the model is fitted on.
+        targets: ``(X [Nt, 2], t [Nt], y [Nt])`` to forecast.
+        grid_X: Scaled positions of every electrode, shape [E, 2].
+        t_grid: Time at which the grid is forecast.
+        noise: Synthetic observation model (adds the expected scores), or None.
+        mu_tgt: Truth E[y] at each target, shape [Nt]; required with ``noise``.
+        y_bins: Responses the causal log-score bins are built from, shape [Nb]; default the context's ``y``.
+
+    Returns:
+        ``(model, arrays, timing)``: the fitted model; ``y``, ``mean``, ``sd``, ``crps``, ``log_score``, ``log_floored``,
+        ``pit``, ``outer`` (each [Nt]), ``grid_mean`` [E], bar rows ``q_lo`` / ``q_hi`` [Nt], synthetic ``exp_crps`` /
+        ``exp_log_score`` [Nt]; and ``fit_s`` / ``predict_s`` / ``wall_s``.
+
+    Raises:
+        RuntimeError: If a forecast / score is non-finite or the predictive is not of the declared kind.
+    """
+    X_ctx, t_ctx, y_ctx = context
+    X_tgt, t_tgt, y_tgt = targets
+    y_bins = y_ctx if y_bins is None else y_bins
+    n_t, n_e = int(y_tgt.shape[0]), grid_X.shape[0]
+    set_seed(seed)
     t0 = time.perf_counter()
-    model = build_model(spec.model, device=cfg.device_of(spec.model), seed=cell_seed,
-                        params=cfg.raw["models"][spec.model])
+    model = build_model(model_key, device=device, seed=seed, params=params)
     model.fit(X_ctx, t_ctx, y_ctx)
     t_fit = time.perf_counter()
-    pred = model.predict(np.vstack([X_tgt, ch.grid_X]), np.concatenate([t_tgt, np.full(n_e, T + 1.0)]))
+    pred = model.predict(np.vstack([X_tgt, grid_X]), np.concatenate([t_tgt, np.full(n_e, float(t_grid))]))
     t_pred = time.perf_counter()
 
     mean, sd = np.asarray(pred.mean, dtype=float), np.asarray(pred.sd, dtype=float)  # [Nt + E]
     if mean.shape != (n_t + n_e,) or sd.shape != mean.shape or not (np.isfinite(mean).all() and np.isfinite(sd).all()):
-        raise RuntimeError(f"{spec.label}: forecast has shape {mean.shape} / non-finite mean or sd")
-    if DRIFT_PREDICTIVE_KIND[spec.model] == "gaussian" and pred.kind != "gaussian":
-        raise RuntimeError(f"{spec.label}: declared Gaussian, but the predictive is {pred.kind!r}; its quantiles cannot be "
+        raise RuntimeError(f"{label}: forecast has shape {mean.shape} / non-finite mean or sd")
+    if DRIFT_PREDICTIVE_KIND[model_key] == "gaussian" and pred.kind != "gaussian":
+        raise RuntimeError(f"{label}: declared Gaussian, but the predictive is {pred.kind!r}; its quantiles cannot be "
                            "derived from the mean and SD")
-    s = cfg.raw["scores"]
+    s = scores
     y_full = np.concatenate([y_tgt, mean[n_t:]])                                  # [Nt + E] grid rows: placeholders
     crps = fs.crps(pred, y_full, int(s["crps_levels"]))[:n_t]                     # [Nt]
-    log_score, floored = fs.causal_bin_log_score(pred, y_full, y_ctx, int(s["log_score_bins"]),
+    log_score, floored = fs.causal_bin_log_score(pred, y_full, y_bins, int(s["log_score_bins"]),
                                                  float(s["log_score_floor"]))
     pit = fs.pit(pred, y_full)[:n_t]                                              # [Nt]
     outer = np.asarray(pred.in_outer_bucket(y_full), dtype=bool)[:n_t]            # [Nt]
     log_score, floored = log_score[:n_t], floored[:n_t]                           # [Nt]
     expected = None
-    if ch.noise is not None:                                                      # synthetic: the exact expected scores
-        y_q = observation_quantiles(ch.noise, df.loc[tgt, "mu"].to_numpy(float), int(s["expected_quantiles"]))  # [Nt, Q]
+    if noise is not None:                                                         # synthetic: the exact expected scores
+        if mu_tgt is None:
+            raise ValueError(f"{label}: a synthetic cell needs the truth mu of its targets")
+        y_q = observation_quantiles(noise, mu_tgt, int(s["expected_quantiles"]))   # [Nt, Q]
         y_q_full = np.vstack([y_q, np.repeat(mean[n_t:, None], y_q.shape[1], axis=1)])  # [Nt + E, Q] grid: placeholders
-        expected = tuple(a[:n_t] for a in fs.expected_score(pred, y_q_full, y_ctx, int(s["crps_levels"]),
+        expected = tuple(a[:n_t] for a in fs.expected_score(pred, y_q_full, y_bins, int(s["crps_levels"]),
                                                             int(s["log_score_bins"]), float(s["log_score_floor"])))
     t_end = time.perf_counter()
 
-    payload = {
-        "implant": ch.implant, "muscle": ch.muscle, "model": spec.model, "model_version": model.version,
-        "origin": k, "n_context": int(ctx.sum()), "n_targets": n_t,
-        "context_sampling": None if spec.sampling is None else {"n_per_window": spec.sampling[0],
-                                                                "draw": spec.sampling[1]},
-        "crps_sum": float(crps.sum()), "n_floor_binds": int(floored.sum()), "n_outer": int(outer.sum()),
-        "fit_diagnostics": _jsonable(model.fit_diagnostics()),
-        "fit_s": t_fit - t0, "predict_s": t_pred - t_fit, "wall_s": t_end - t0,
-    }
     arrays = {
-        "j": df.loc[tgt, "j"].to_numpy(int), "steps_ahead": t_tgt.astype(int) - T,
-        "electrode": df.loc[tgt, "electrode"].to_numpy(int),
         "y": y_tgt, "mean": mean[:n_t], "sd": sd[:n_t], "crps": crps, "log_score": log_score,
         "log_floored": floored, "pit": pit, "outer": outer, "grid_mean": mean[n_t:],
     }
-    if DRIFT_PREDICTIVE_KIND[spec.model] == "bars":
-        q = np.asarray(pred.ppf(np.asarray(band_levels(cfg))), dtype=float)[:n_t]   # [Nt, 2]
+    if DRIFT_PREDICTIVE_KIND[model_key] == "bars":
+        q = np.asarray(pred.ppf(np.asarray(levels)), dtype=float)[:n_t]            # [Nt, 2]
         if q.shape != (n_t, 2) or not np.isfinite(q).all() or (q[:, 0] > q[:, 1]).any():
-            raise RuntimeError(f"{spec.label}: band quantiles have shape {q.shape} or are non-finite / unordered")
+            raise RuntimeError(f"{label}: band quantiles have shape {q.shape} or are non-finite / unordered")
         arrays["q_lo"], arrays["q_hi"] = q[:, 0], q[:, 1]
     if expected is not None:
         arrays["exp_crps"], arrays["exp_log_score"] = expected
-    return payload, arrays
+    return model, arrays, {"fit_s": t_fit - t0, "predict_s": t_pred - t_fit, "wall_s": t_end - t0}
 
 
 def observation_quantiles(noise: "NoiseModel", truth: np.ndarray, n_quantiles: int) -> np.ndarray:
