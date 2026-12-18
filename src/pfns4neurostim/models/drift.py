@@ -30,12 +30,13 @@ Forecasters
 ``gp_drift``        ``Scale(M52-ARD(x)) + Scale(M52-ARD'(x) * Matern52(t))``
 ``gp_forget``       ``Scale(M52-ARD(x) * Matern12(t))``
 ``persistence``     mean of each electrode's last ``n_hits`` hits, shrunk to the mean of the last ``window``
-``gp_periodic_fixed``    ``Scale(M52-ARD(x) * Matern12(t) * Periodic(t))``, period fixed to ``period_hours`` (24 h)
+``gp_periodic_fixed``    ``Scale(M52-ARD(x) * Matern12(t) * Periodic(t))``, period fixed to ``period_stimulations`` (960)
 ``gp_periodic_learned``  the same kernel, period learned by type-II ML from gpytorch's default initialisation
 ================  =========================================================================================
 
 The two periodic rows (2026-12-17) serve the multi-session synthetic benchmark
-(``experiments/drift_forecast_sessions.py``), where t is the clock in hours; ``period_hours`` is read in units of t.
+(``experiments/drift_forecast_sessions.py``), where t is the cumulative stimulation index ``tau = s * J + j`` (no clock,
+2026-12-18); ``period_stimulations`` is read in units of t, and its default 960 is one session.
 
 TabPFN rows see raw y (TabPFN standardises internally). GP rows are the neural_drift package's GP (reverted 2026-11-25
 from the converged multi-start L-BFGS engine, user decision): Adam from gpytorch defaults, 100 steps at lr 0.08, one start,
@@ -79,8 +80,9 @@ DRIFT_PARAM_DEFAULTS: dict[str, dict[str, Any]] = {
     "gp_drift": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
     "gp_forget": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
     "persistence": {"n_hits": 3, "window": 320, "shrinkage": 1.0, "residual_horizon": 64},
-    # synthetic drift v2 (2026-12-17): the forgetting kernel times a periodic one; the fixed row's period is one day
-    "gp_periodic_fixed": {"adam_steps": 100, "lr": 0.08, "max_context": 1500, "period_hours": 24.0},
+    # synthetic drift v2 (2026-12-17): the forgetting kernel times a periodic one; the fixed row's period is one session
+    # of 960 stimulations (2026-12-18: no clock, the session is the only period left)
+    "gp_periodic_fixed": {"adam_steps": 100, "lr": 0.08, "max_context": 1500, "period_stimulations": 960},
     "gp_periodic_learned": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
 }
 
@@ -479,7 +481,7 @@ class GPForecaster:
         adam_steps: Adam steps.
         lr: Adam learning rate.
         max_context: Context subsample size.
-        period_hours: ``'periodic_fixed'`` only: the fixed period, in units of t (hours on the clock).
+        period: ``'periodic_fixed'`` only: the fixed period, in units of t (stimulations).
     """
 
     _PACKAGE_KIND: dict[str, str] = {"static": "static", "drift": "additive", "forget": "forget",
@@ -496,11 +498,11 @@ class GPForecaster:
         adam_steps: int,
         lr: float,
         max_context: int,
-        period_hours: float | None = None,
+        period: float | None = None,
     ) -> None:
         if kind not in self._PACKAGE_KIND:
             raise ValueError(f"kind must be one of {sorted(self._PACKAGE_KIND)}, got {kind!r}.")
-        self._period = None if period_hours is None else float(period_hours)
+        self._period = None if period is None else float(period)
         self.key = key
         self.version = version
         self._device = device
@@ -728,7 +730,8 @@ def drift_model_version(key: str, params: Mapping[str, Any] | None = None) -> st
         "gp_drift": "Scale(M52-ARD(x)) + Scale(M52-ARD'(x) * Matern52(t))",
         "gp_forget": "Scale(M52-ARD(x) * Matern12(t)) [TV-GP forgetting kernel]",
         "gp_periodic_fixed": (f"Scale(M52-ARD(x) * Matern12(t) * Periodic(t)), period fixed to "
-                              f"{p.get('period_hours')} units of t (hours; converted to scaled-t units per fit, frozen)"),
+                              f"{p.get('period_stimulations')} units of t (stimulations; converted to scaled-t units per "
+                              f"fit, frozen)"),
         "gp_periodic_learned": ("Scale(M52-ARD(x) * Matern12(t) * Periodic(t)), period learned by type-II ML from "
                                 "gpytorch's default initialisation (no hint)"),
     }[key]
@@ -770,5 +773,5 @@ def build_drift_model(
                                      residual_horizon=p["residual_horizon"])
     return GPForecaster(
         key, version, device=device, seed=seed, kind=key.removeprefix("gp_"), adam_steps=p["adam_steps"], lr=p["lr"],
-        max_context=p["max_context"], period_hours=p.get("period_hours"),
+        max_context=p["max_context"], period=p.get("period_stimulations"),
     )

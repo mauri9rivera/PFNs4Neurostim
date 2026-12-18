@@ -1,23 +1,28 @@
-"""Multi-session forecasts of the synthetic drift benchmark v2 (Hyp E, Step 18 Stage 1; contract 2026-12-17).
+"""Multi-session forecasts of the synthetic drift benchmark v2 (Hyp E, Step 18 Stage 1, phase 1; contract 2026-12-18).
 
 ::
 
     python -m pfns4neurostim drift_forecast_sessions --config configs/experiment/drift_forecast_sessions_synthetic.yaml
     python -m pfns4neurostim drift_forecast_sessions --config configs/experiment/drift_forecast_sessions_synthetic.yaml --dry-run
-    python -m pfns4neurostim drift_forecast_sessions --config configs/experiment/drift_forecast_sessions_synthetic.yaml --set synthetic_sessions.n_draws=1 histories=[0,1] origins=[480]
+    python -m pfns4neurostim drift_forecast_sessions --config configs/experiment/drift_forecast_sessions_synthetic.yaml --set synthetic_sessions.n_draws=1 histories=[0,1]
 
 The data are the series of ``data/synthetic_drift_sessions.py`` (``SyntheticSessionSeries``: ``S`` sessions of ``J``
-stimulations per patient, one channel per prior draw, exact truth ``E[y | x, t]`` and a per-electrode ``drifted`` flag).
-Time is the **clock** ``t`` in hours (column ``t``), read by every model.
+stimulations per patient, one channel per prior draw, exact truth ``E[y | x, t]``, one origin ``j0`` and one control flag
+per patient, per-electrode ``drifted`` / ``target_changed`` flags and the events table). There is **no clock**: time is the
+cumulative stimulation index ``tau = s * J + j`` (column ``t``, in stimulations), read by every model.
 
-**Cells.** One cell = (implant, muscle, history ``h``, origin ``j0``, model row). The target session is the last one,
-``S - 1``. The context is every trial of sessions ``S - 1 - h .. S - 2`` plus the target-session trials with ``j < j0``;
-the targets are the target-session trials with ``j0 <= j < j0 + horizon``; the electrode grid is forecast at the clock
-``t(S - 1, j0)``. Scores are those of the v1 synthetic run (``drift_forecast.fit_and_score``: CRPS, causal-bin log score,
-PIT, exact expected CRPS / log score under the known noise, mean error against ``mu``); per target the table also carries
-``drifted[S - 1, electrode]``, and per cell the regret of the grid argmax against the true map at ``(S - 1, j0)``. The
-causal log-score bins are always built from the **full** context, so every row of a coordinate is scored on the same
-bins whatever context it was fitted on.
+**Cells.** One cell = (implant, muscle, history ``h``, model row); the origin is the patient's own ``j0 =
+series.origins[muscle]`` (drawn independently of the condition, so matched across conditions). The target session is the
+last one, ``S - 1``. The context is every trial of sessions ``S - 1 - h .. S - 2`` plus the target-session trials with
+``j < j0``; the targets are the target-session trials with ``j0 <= j < j0 + horizon``; the electrode grid is forecast at
+``tau(S - 1, j0)``. Scores are those of the v1 synthetic run (``drift_forecast.fit_and_score``: CRPS, causal-bin log
+score, PIT, exact expected CRPS / log score under the known noise, mean error against ``mu``); per target the table also
+carries ``drifted[S - 1, electrode]`` and ``target_changed[electrode]``, and per cell the regret of the grid argmax against
+the true map at ``(S - 1, j0)``, the ``control`` flag and, for the local conditions, the target event's ``onset``,
+``duration``, ramp progress ``progress_at_j0`` (the generator's ``ramp_progress``) and ``complete_at_j0``. The analysis splits on
+``control`` and ``progress_at_j0``, not on ``drifted`` (nearly all True late in a local series). The causal log-score bins
+are always built from the **full** context, so every row of a coordinate is scored on the same bins whatever context it
+was fitted on.
 
 **Model rows.** ``models:`` maps a row name to ``{model: <drift model key>, context_rule: null | latest | stratified,
 params: {...}}``; ``params`` go verbatim to ``build_drift_model``. A context rule caps the context the model is fitted on
@@ -33,7 +38,7 @@ When the full context is ``<= max_context`` no rule binds: the cell identity the
 of a model share one cached cell (computed once).
 
 **Cell identity:** cache version, experiment, data cohort (the generator's ``COHORT`` plus a digest of the implant's
-``condition_block``), implant, muscle, history, origin, horizon, model key, version and params, the cell score settings,
+``condition_block``), implant, muscle, history, origin ``j0``, horizon, model key, version and params, the cell score settings,
 the expected-score quadrature, the base seed and device, the stored quantile levels of bar rows, and, only when it binds,
 the context rule (rule, cap, version). Cached under ``<cells_root>/synthetic/drift_forecast_sessions/``.
 
@@ -83,8 +88,8 @@ __all__ = [
     "main",
 ]
 
-#: Bump to invalidate every cached multi-session cell.
-SESSIONS_CACHE_VERSION: int = 1
+#: Bump to invalidate every cached multi-session cell (2: phase 1 of 2026-12-18, cells store ``target_changed``).
+SESSIONS_CACHE_VERSION: int = 2
 #: Context rules of the GP rows (contract §4).
 CONTEXT_RULES: tuple[str, ...] = ("latest", "stratified")
 #: Version of the context-rule implementation (in the identity of every cell whose rule binds).
@@ -97,7 +102,7 @@ _CELL_DATASET: str = "synthetic"
 GZ_TABLES: frozenset[str] = frozenset({"obs", "grid"})
 _KEYS: dict[str, set[str]] = {
     "": {"experiment", "implants", "muscles", "output_root", "cells_root", "tag", "seed", "device", "model_devices",
-         "accept_devices", "histories", "origins", "horizon", "run_models", "models", "scores", "synthetic_sessions"},
+         "accept_devices", "histories", "horizon", "run_models", "models", "scores", "synthetic_sessions"},
     "scores": {"crps_levels", "log_score_bins", "log_score_floor", "pit_coverage", "expected_quantiles"},
 }
 _ROW_KEYS: set[str] = {"model", "context_rule", "params"}
@@ -105,6 +110,8 @@ _ROW_KEYS: set[str] = {"model", "context_rule", "params"}
 _CELL_SCORE_KEYS: tuple[str, ...] = ("crps_levels", "log_score_bins", "log_score_floor")
 #: Relative tolerance of the check that a channel's ``mu`` column is its truth at the delivered trials.
 _TRUTH_RTOL: float = 1e-9
+#: Condition types with local events (a target event per patient, contract §1.2); every other type has none.
+LOCAL_TYPES: tuple[str, ...] = ("swap", "local_migration")
 
 
 # ------------------------------------------------------------------------------------------------------------- config
@@ -175,7 +182,8 @@ def load_sessions_config(path: str, overrides: Sequence[str] | None = None) -> S
 
     Raises:
         ValueError: On a missing / unknown key, a wrong ``experiment``, a malformed model row, a context rule without a
-            ``params.max_context`` cap, or a history / origin / horizon outside the series.
+            ``params.max_context`` cap, a history outside the series, or a top-level ``horizon`` that is not the
+            block's ``horizon``.
     """
     with open(path, "r", encoding="utf-8") as handle:
         raw = yaml.safe_load(handle) or {}
@@ -194,17 +202,17 @@ def load_sessions_config(path: str, overrides: Sequence[str] | None = None) -> S
     if not raw["implants"]:
         raise ValueError(f"{path}: implants is empty.")
     block = raw["synthetic_sessions"]
-    if not isinstance(block, dict) or not {"n_sessions", "session_length"} <= set(block):
-        raise ValueError(f"{path}: synthetic_sessions must be a mapping with n_sessions and session_length.")
-    n_sessions, length = int(block["n_sessions"]), int(block["session_length"])
+    if not isinstance(block, dict) or not {"n_sessions", "session_length", "horizon"} <= set(block):
+        raise ValueError(f"{path}: synthetic_sessions must be a mapping with n_sessions, session_length and horizon.")
+    n_sessions = int(block["n_sessions"])
     histories = _int_list(raw["histories"], "histories", path, 0)
-    origins = _int_list(raw["origins"], "origins", path, 1)
-    if not isinstance(raw["horizon"], int) or raw["horizon"] < 1:
+    if not isinstance(raw["horizon"], int) or isinstance(raw["horizon"], bool) or raw["horizon"] < 1:
         raise ValueError(f"{path}: horizon must be an integer >= 1.")
+    if raw["horizon"] != block["horizon"]:
+        raise ValueError(f"{path}: horizon {raw['horizon']} differs from synthetic_sessions.horizon "
+                         f"{block['horizon']!r} (the generator places the control onsets inside the block's horizon).")
     if max(histories) > n_sessions - 1:
         raise ValueError(f"{path}: history {max(histories)} needs more than the {n_sessions - 1} past sessions.")
-    if max(origins) + int(raw["horizon"]) > length:
-        raise ValueError(f"{path}: origin {max(origins)} + horizon {raw['horizon']} exceeds session_length {length}.")
     stray = set(raw["model_devices"] or {}) - set(DRIFT_MODEL_KEYS)
     if stray:
         raise ValueError(f"{path}: model_devices names unknown model(s) {sorted(stray)}.")
@@ -239,8 +247,8 @@ def sessions_module() -> Any:
     """The generator module ``data/synthetic_drift_sessions.py`` (imported lazily).
 
     Returns:
-        The module; it provides ``COHORT``, ``validate_sessions_block``, ``condition_of``, ``condition_block`` and
-        ``build_series`` (contract §3).
+        The module; it provides ``COHORT``, ``validate_sessions_block``, ``condition_of``, ``condition_block``,
+        ``session_time``, ``patient_origin`` and ``build_series`` (contract §3).
     """
     from ..data import synthetic_drift_sessions  # noqa: PLC0415 - lazy
 
@@ -272,12 +280,18 @@ class SessionChannel:
         condition: Drift condition of the implant.
         muscle: Draw name.
         trials: The channel's trials sorted by (session, j), index reset (columns ``session``, ``j``, ``t``,
-            ``electrode``, ``y``, ``mu``, ...).
+            ``electrode``, ``y``, ``mu``, ...); ``t = session * J + j`` (stimulations).
         X: MinMax-scaled electrode positions of every trial, shape [N, 2].
         grid_X: MinMax-scaled positions of every electrode, shape [E, 2].
         truth: E[y | x, t] of every electrode at every stimulation, shape [S, J, E].
         drifted: Whether each electrode's signal differs from the base map anywhere in each session, shape [S, E].
+        target_changed: Whether each electrode's signal at the horizon's last stimulation differs from the map at the
+            target onset (global: all True; null: all False), shape [E].
         noise: Observation model.
+        origin: The patient's origin ``j0`` in the target session.
+        control: Whether the target onset lies inside the horizon (local conditions; False elsewhere).
+        onset: The target event's onset in stimulations (NaN without a target event: null and global conditions).
+        duration: The target event's duration in stimulations (NaN without a target event).
     """
 
     implant: str
@@ -288,7 +302,12 @@ class SessionChannel:
     grid_X: np.ndarray
     truth: np.ndarray
     drifted: np.ndarray
+    target_changed: np.ndarray
     noise: "NoiseModel"
+    origin: int
+    control: bool
+    onset: float
+    duration: float
 
     @property
     def n_sessions(self) -> int:
@@ -298,22 +317,56 @@ class SessionChannel:
     def session_length(self) -> int:
         return int(self.truth.shape[1])
 
+    @property
+    def has_target_event(self) -> bool:
+        """Whether the channel carries a target event (the local conditions)."""
+        return bool(np.isfinite(self.onset))
 
-def build_session_channels(series: Any, condition: str, muscles: Sequence[str] | None) -> list[SessionChannel]:
+
+def _target_event(series: Any, muscle: str, local: bool) -> tuple[float, float]:
+    """``(onset, duration)`` of a channel's target event, NaN for a condition without one.
+
+    Raises:
+        ValueError: If a local channel does not have exactly one target event, or a non-local one has any.
+    """
+    events = series.events
+    if events is None or len(events) == 0:
+        rows = pd.DataFrame(columns=["onset", "duration"])
+    else:
+        rows = events[(events["muscle"] == muscle) & events["is_target"].astype(bool)]
+    if len(rows) != (1 if local else 0):
+        raise ValueError(f"{series.implant}/{muscle}: {len(rows)} target event(s); a "
+                         f"{'local' if local else 'non-local'} condition has {1 if local else 0}")
+    if not local:
+        return float("nan"), float("nan")
+    onset, duration = float(rows["onset"].iloc[0]), float(rows["duration"].iloc[0])
+    if not (np.isfinite(onset) and np.isfinite(duration) and onset >= 0.0 and duration > 0.0):
+        raise ValueError(f"{series.implant}/{muscle}: target event onset {onset} / duration {duration} invalid")
+    return onset, duration
+
+
+def build_session_channels(
+    series: Any, condition: str, muscles: Sequence[str] | None, *, local: bool, horizon: int
+) -> list[SessionChannel]:
     """Split one ``SyntheticSessionSeries`` into its channels.
 
     Args:
         series: The series (fields ``implant``, ``emg_names``, ``ch2xy``, ``trials``, ``truth``, ``noise``,
-            ``drifted``).
+            ``drifted``, ``target_changed``, ``origins``, ``controls``, ``events``; contract §3).
         condition: Its drift condition.
         muscles: Draws to keep; None keeps every draw.
+        local: Whether the condition has local events (one target event per patient).
+        horizon: Target stimulations per cell.
 
     Returns:
         One :class:`SessionChannel` per kept draw, in file order.
 
     Raises:
-        ValueError: On an unknown draw, a truth / drifted array of the wrong shape, a channel that does not deliver every
-            stimulation of every session exactly once, or a ``mu`` column that is not ``truth[session, j, electrode]``.
+        ValueError: On an unknown draw, a truth / drifted / target_changed array of the wrong shape, a channel that does
+            not deliver every stimulation of every session exactly once, a ``t`` column that is not ``session * J + j``,
+            a ``mu`` column that is not ``truth[session, j, electrode]``, an origin whose horizon leaves the session, a
+            target event missing (local) or present (otherwise), a control flag on a non-local condition, or a target
+            onset on the wrong side of ``tau(S - 1, j0)`` for the control flag.
     """
     wanted = list(series.emg_names) if muscles is None else list(muscles)
     unknown = [m for m in wanted if m not in series.emg_names]
@@ -325,9 +378,11 @@ def build_session_channels(series: Any, condition: str, muscles: Sequence[str] |
     for muscle in [m for m in series.emg_names if m in wanted]:
         truth = np.asarray(series.truth[muscle], dtype=float)                     # [S, J, E]
         drifted = np.asarray(series.drifted[muscle], dtype=bool)                  # [S, E]
-        if truth.ndim != 3 or truth.shape[2] != n_e or drifted.shape != (truth.shape[0], n_e):
-            raise ValueError(f"{series.implant}/{muscle}: truth {truth.shape} / drifted {drifted.shape} do not match "
-                             f"[S, J, {n_e}] / [S, {n_e}]")
+        changed = np.asarray(series.target_changed[muscle], dtype=bool)           # [E]
+        if (truth.ndim != 3 or truth.shape[2] != n_e or drifted.shape != (truth.shape[0], n_e)
+                or changed.shape != (n_e,)):
+            raise ValueError(f"{series.implant}/{muscle}: truth {truth.shape} / drifted {drifted.shape} / "
+                             f"target_changed {changed.shape} do not match [S, J, {n_e}] / [S, {n_e}] / [{n_e}]")
         df = (series.trials[series.trials["muscle"] == muscle].sort_values(["session", "j"]).reset_index(drop=True))
         s, j, e = (df[c].to_numpy(int) for c in ("session", "j", "electrode"))  # [N] each
         n_s, n_j = truth.shape[:2]
@@ -335,11 +390,27 @@ def build_session_channels(series: Any, condition: str, muscles: Sequence[str] |
                                          and np.array_equal(j, np.tile(np.arange(n_j), n_s))):
             raise ValueError(f"{series.implant}/{muscle}: the trials do not deliver each of the {n_j} stimulations of "
                              f"each of the {n_s} sessions exactly once")
-        if (not np.isfinite(truth).all() or not np.isfinite(df["t"].to_numpy(float)).all()
-                or not np.allclose(df["mu"].to_numpy(float), truth[s, j, e], rtol=_TRUTH_RTOL, atol=0.0)):
-            raise ValueError(f"{series.implant}/{muscle}: non-finite truth / clock, or mu is not truth[session, j, electrode]")
+        if not np.array_equal(df["t"].to_numpy(float), (s * n_j + j).astype(float)):
+            raise ValueError(f"{series.implant}/{muscle}: column t is not tau = session * {n_j} + j (stimulations)")
+        if not np.isfinite(truth).all() or not np.allclose(df["mu"].to_numpy(float), truth[s, j, e],
+                                                            rtol=_TRUTH_RTOL, atol=0.0):
+            raise ValueError(f"{series.implant}/{muscle}: non-finite truth, or mu is not truth[session, j, electrode]")
+        j0, control = series.origins[muscle], series.controls[muscle]
+        if (not isinstance(j0, (int, np.integer)) or isinstance(j0, bool) or not 0 <= int(j0)
+                or int(j0) + horizon > n_j):
+            raise ValueError(f"{series.implant}/{muscle}: origin {j0!r} + horizon {horizon} does not fit a session of "
+                             f"{n_j}")
+        j0, control = int(j0), bool(control)
+        if control and not local:
+            raise ValueError(f"{series.implant}/{muscle}: a control patient in the non-local condition {condition!r}")
+        onset, duration = _target_event(series, muscle, local)
+        tau0 = float((n_s - 1) * n_j + j0)                                        # tau(S - 1, j0)
+        if local and control != (tau0 <= onset < tau0 + horizon):
+            raise ValueError(f"{series.implant}/{muscle}: target onset {onset} vs tau(S - 1, j0) = {tau0} and horizon "
+                             f"{horizon} contradicts control = {control}")
         X = scale_xy(df[["p0", "p1"]].to_numpy(float), series.ch2xy)              # [N, 2]
-        out.append(SessionChannel(series.implant, condition, muscle, df, X, grid_X, truth, drifted, series.noise))
+        out.append(SessionChannel(series.implant, condition, muscle, df, X, grid_X, truth, drifted, changed,
+                                  series.noise, j0, control, onset, duration))
     return out
 
 
@@ -380,7 +451,7 @@ def select_context(
 
     Args:
         session: Session of each context row, shape [Nc].
-        t: Clock time of each context row, shape [Nc].
+        t: Time of each context row (``tau``, stimulations), shape [Nc].
         target_session: The target session (its rows are the in-session context).
         rule: ``'latest'`` (the ``cap`` most recent rows by ``t``) or ``'stratified'`` (every target-session row, the
             remainder split evenly across the past sessions by :func:`even_quotas`, uniform within a session).
@@ -413,9 +484,10 @@ def select_context(
 # -------------------------------------------------------------------------------------------------------------- cells
 @dataclass(frozen=True)
 class SessionCellSpec:
-    """One cell: a channel, a history, an origin and a model row, with its cache identity.
+    """One cell: a channel (which fixes the origin ``j0``), a history and a model row, with its cache identity.
 
     Attributes:
+        origin: The channel's origin ``j0`` (``channel.origin``).
         row: Model row name (config key).
         model: Drift model key of the row.
         context_rule: The row's declared rule (None for a row without one).
@@ -450,10 +522,11 @@ def _masks(ch: SessionChannel, history: int, origin: int, horizon: int) -> tuple
 def enumerate_session_cells(
     cfg: SessionsConfig, channels: Sequence[SessionChannel], versions: Mapping[str, str]
 ) -> list[SessionCellSpec]:
-    """Every cell of the run, in (channel, history, origin, row) order, with its cache identity.
+    """Every cell of the run, in (channel, history, row) order, with its cache identity.
 
-    The identity is built from the row's **model** (key, version, params), never from the row name, and carries the
-    context rule only when it binds, so two rule rows of one model share a cell whenever the context fits the cap.
+    The origin of a cell is its channel's ``j0``. The identity is built from the row's **model** (key, version, params),
+    never from the row name, and carries the context rule only when it binds, so two rule rows of one model share a cell
+    whenever the context fits the cap.
 
     Args:
         cfg: Resolved config.
@@ -464,45 +537,45 @@ def enumerate_session_cells(
         The cells.
 
     Raises:
-        ValueError: If a history or origin does not fit a channel's series.
+        ValueError: If a history or a channel's origin does not fit its series.
     """
     cohorts: dict[str, str] = {}
     sc = cfg.raw["scores"]
     out: list[SessionCellSpec] = []
     for ch in channels:
+        j0 = ch.origin
         for h in cfg.raw["histories"]:
-            for j0 in cfg.raw["origins"]:
-                if h > ch.n_sessions - 1 or j0 + cfg.horizon > ch.session_length:
-                    raise ValueError(f"{ch.implant}/{ch.muscle}: history {h} / origin {j0} + horizon {cfg.horizon} do "
-                                     f"not fit {ch.n_sessions} sessions of {ch.session_length}")
-                n_full = int(_masks(ch, h, j0, cfg.horizon)[0].sum())
-                for name in cfg.rows:
-                    row = cfg.row(name)
-                    model, rule, params = row["model"], row["context_rule"], row["params"]
-                    binds = rule is not None and n_full > int(params["max_context"])
-                    identity: dict[str, Any] = {
-                        "cache_version": SESSIONS_CACHE_VERSION,
-                        "experiment": _CELL_EXPERIMENT,
-                        "data_cohort": cohorts.setdefault(ch.implant, cell_cohort(cfg.block, ch.implant)),
-                        "implant": ch.implant,
-                        "muscle": ch.muscle,
-                        "history": int(h),
-                        "origin": int(j0),
-                        "horizon": cfg.horizon,
-                        "model": model,
-                        "model_version": versions[name],
-                        "params": copy.deepcopy(params),
-                        "scores": {k: sc[k] for k in _CELL_SCORE_KEYS},
-                        "truth_scores": {"expected_quantiles": int(sc["expected_quantiles"])},
-                        "seed": cfg.seed,
-                        "device": cfg.device_of(model),
-                    }
-                    if DRIFT_PREDICTIVE_KIND[model] == "bars":
-                        identity["stored_quantiles"] = list(cfg.levels())
-                    if binds:                                          # a non-binding rule leaves the identity rule-free
-                        identity["context_rule"] = {"rule": rule, "cap": int(params["max_context"]),
-                                                    "version": CONTEXT_RULE_VERSION}
-                    out.append(SessionCellSpec(ch, int(h), int(j0), name, model, rule, binds, n_full, identity))
+            if h > ch.n_sessions - 1 or j0 + cfg.horizon > ch.session_length:
+                raise ValueError(f"{ch.implant}/{ch.muscle}: history {h} / origin {j0} + horizon {cfg.horizon} do "
+                                 f"not fit {ch.n_sessions} sessions of {ch.session_length}")
+            n_full = int(_masks(ch, h, j0, cfg.horizon)[0].sum())
+            for name in cfg.rows:
+                row = cfg.row(name)
+                model, rule, params = row["model"], row["context_rule"], row["params"]
+                binds = rule is not None and n_full > int(params["max_context"])
+                identity: dict[str, Any] = {
+                    "cache_version": SESSIONS_CACHE_VERSION,
+                    "experiment": _CELL_EXPERIMENT,
+                    "data_cohort": cohorts.setdefault(ch.implant, cell_cohort(cfg.block, ch.implant)),
+                    "implant": ch.implant,
+                    "muscle": ch.muscle,
+                    "history": int(h),
+                    "origin": int(j0),
+                    "horizon": cfg.horizon,
+                    "model": model,
+                    "model_version": versions[name],
+                    "params": copy.deepcopy(params),
+                    "scores": {k: sc[k] for k in _CELL_SCORE_KEYS},
+                    "truth_scores": {"expected_quantiles": int(sc["expected_quantiles"])},
+                    "seed": cfg.seed,
+                    "device": cfg.device_of(model),
+                }
+                if DRIFT_PREDICTIVE_KIND[model] == "bars":
+                    identity["stored_quantiles"] = list(cfg.levels())
+                if binds:                                              # a non-binding rule leaves the identity rule-free
+                    identity["context_rule"] = {"rule": rule, "cap": int(params["max_context"]),
+                                                "version": CONTEXT_RULE_VERSION}
+                out.append(SessionCellSpec(ch, int(h), int(j0), name, model, rule, binds, n_full, identity))
     return out
 
 
@@ -520,22 +593,23 @@ def compute_session_cell(
         ``(payload, arrays)``: JSON scalars and fit diagnostics, and the per-target and per-electrode arrays.
 
     Raises:
-        RuntimeError: If the context reaches past ``t(S - 1, j0)``, the targets are not the ``horizon`` stimulations from
-            ``j0``, or a forecast / score is non-finite.
+        RuntimeError: If the context reaches past ``tau(S - 1, j0)``, the targets are not the ``horizon`` stimulations
+            from ``j0``, or a forecast / score is non-finite.
     """
     ch, h, j0 = spec.channel, spec.history, spec.origin
     df, target = ch.trials, ch.n_sessions - 1
     ctx, tgt = _masks(ch, h, j0, cfg.horizon)
-    t_all = df["t"].to_numpy(float)                                               # [N] clock hours
+    t_all = df["t"].to_numpy(float)                                               # [N] tau, stimulations
     s_all, j_all = df["session"].to_numpy(int), df["j"].to_numpy(int)             # [N]
     origin_row = np.flatnonzero((s_all == target) & (j_all == j0))
     if origin_row.size != 1:
         raise RuntimeError(f"{spec.label}: {origin_row.size} trials at (session {target}, j {j0}), expected one")
-    t_origin = float(t_all[origin_row[0]])                                        # t(S - 1, j0): the grid's time
+    t_origin = float(t_all[origin_row[0]])                                        # tau(S - 1, j0): the grid's time
     ctx_rows = np.flatnonzero(ctx)                                                # [Nc_full]
     if (ctx_rows.size != spec.n_context_full or (ctx_rows.size and t_all[ctx_rows].max() >= t_origin)
             or not np.array_equal(j_all[tgt], np.arange(j0, j0 + cfg.horizon))):
-        raise RuntimeError(f"{spec.label}: the context reaches t(S - 1, j0) or the targets are not j0 .. j0 + horizon - 1")
+        raise RuntimeError(f"{spec.label}: the context reaches tau(S - 1, j0) or the targets are not "
+                           f"j0 .. j0 + horizon - 1")
     rule_seed = None
     if spec.rule_binds:
         cap = int(cfg.row(spec.row)["params"]["max_context"])
@@ -566,7 +640,8 @@ def compute_session_cell(
     }
     arrays = {
         "j": j_all[tgt], "t": t_all[tgt], "steps_ahead": j_all[tgt] - j0 + 1, "electrode": electrode,
-        "mu": df.loc[tgt, "mu"].to_numpy(float), "drifted": ch.drifted[target, electrode], **core,
+        "mu": df.loc[tgt, "mu"].to_numpy(float), "drifted": ch.drifted[target, electrode],
+        "target_changed": ch.target_changed[electrode], **core,
     }
     return payload, arrays
 
@@ -577,8 +652,11 @@ def assemble_session_tables(
 ) -> dict[str, pd.DataFrame]:
     """The tidy tables of a run: ``obs`` (one row per target), ``origins`` (one row per cell), ``grid`` (per electrode).
 
-    Row, declared rule and ``rule_binds`` come from the spec (two rule rows may share one payload); everything measured
-    comes from the payload / arrays.
+    Row, declared rule and ``rule_binds`` come from the spec (two rule rows may share one payload); the origin ``j0``,
+    the control flag and the target event come from the channel; everything measured comes from the payload / arrays.
+    The origins table carries, per cell, ``j0``, ``control`` and, for a channel with a target event (local conditions),
+    its ``onset`` and ``duration`` (stimulations), ``progress_at_j0 = c(tau(S - 1, j0))`` (the generator's ``ramp_progress``) and
+    ``complete_at_j0``; these four are empty for the null and global conditions.
 
     Args:
         cells: ``(spec, payload, arrays)`` of every cell.
@@ -592,23 +670,31 @@ def assemble_session_tables(
     for spec, payload, arr in cells:
         ch = spec.channel
         key = {"condition": ch.condition, "implant": ch.implant, "muscle": ch.muscle, "history": spec.history,
-               "origin": spec.origin, "row": spec.row, "model": spec.model, "context_rule": spec.context_rule,
+               "j0": spec.origin, "row": spec.row, "model": spec.model, "context_rule": spec.context_rule,
                "rule_binds": spec.rule_binds}
+        if ch.has_target_event:
+            progress = float(sessions_module().ramp_progress(float(payload["t_origin"]), ch.onset, ch.duration))
+            event = {"onset": ch.onset, "duration": ch.duration, "progress_at_j0": progress,
+                     "complete_at_j0": bool(float(payload["t_origin"]) >= ch.onset + ch.duration)}
+        else:
+            event = {"onset": None, "duration": None, "progress_at_j0": None, "complete_at_j0": None}
         q_lo, q_hi = _band_quantiles(spec, arr, *z_band)
         mean = np.asarray(arr["mean"], dtype=float)                               # [Nt]
         obs_parts.append(pd.DataFrame({
             **key, "model_version": payload["model_version"], "n_context": payload["n_context"],
             "j": arr["j"], "t": arr["t"], "steps_ahead": arr["steps_ahead"], "electrode": arr["electrode"],
-            "drifted": arr["drifted"], "y": arr["y"], "mu": arr["mu"], "mean": mean, "mean_err": mean - arr["mu"],
+            "drifted": arr["drifted"], "target_changed": arr["target_changed"], "y": arr["y"], "mu": arr["mu"],
+            "mean": mean, "mean_err": mean - arr["mu"],
             "sd": arr["sd"], "crps": arr["crps"], "log_score": arr["log_score"], "log_floored": arr["log_floored"],
             "pit": arr["pit"], "outer": arr["outer"], "q_lo": q_lo, "q_hi": q_hi, "exp_crps": arr["exp_crps"],
             "exp_log_score": arr["exp_log_score"],
         }))
-        true_map = ch.truth[ch.n_sessions - 1, spec.origin]                       # [E] E[y | electrode, t(S - 1, j0)]
+        true_map = ch.truth[ch.n_sessions - 1, spec.origin]                       # [E] E[y | electrode, tau(S - 1, j0)]
         grid_mean = np.asarray(arr["grid_mean"], dtype=float)                     # [E]
         pick, pick_true, regret, _ = electrode_choice(grid_mean, true_map)
         origin_rows.append({
-            **key, "model_version": payload["model_version"], "n_context": payload["n_context"],
+            **key, "control": ch.control, **event, "model_version": payload["model_version"],
+            "n_context": payload["n_context"],
             "n_context_full": payload["n_context_full"], "n_targets": payload["n_targets"],
             "t_origin": payload["t_origin"], "crps_sum": payload["crps_sum"],
             "mean_crps": payload["crps_sum"] / payload["n_targets"],
@@ -620,7 +706,8 @@ def assemble_session_tables(
             "device": payload.get("device", spec.identity["device"]),
         })
         grid_parts.append(pd.DataFrame({**key, "electrode": np.arange(grid_mean.size), "grid_mean": grid_mean,
-                                        "truth": true_map, "drifted": ch.drifted[ch.n_sessions - 1]}))
+                                        "truth": true_map, "drifted": ch.drifted[ch.n_sessions - 1],
+                                        "target_changed": ch.target_changed}))
     return {"obs": pd.concat(obs_parts, ignore_index=True), "origins": pd.DataFrame(origin_rows),
             "grid": pd.concat(grid_parts, ignore_index=True)}
 
@@ -628,6 +715,9 @@ def assemble_session_tables(
 # ---------------------------------------------------------------------------------------------------------------- run
 def load_series(cfg: SessionsConfig) -> dict[str, Any]:
     """Build the series of the run's implants (only their conditions are generated).
+
+    Only the conditions of ``cfg.raw['implants']`` are handed to ``build_series``, so a lane restricted to some implants
+    (``--set implants=[...]``) never generates the other conditions.
 
     Args:
         cfg: Resolved config.
@@ -695,9 +785,12 @@ def run(
         build_model, model_version = build_model or default_build, model_version or default_version
     series = dict(series) if series is not None else load_series(cfg)
     gen = sessions_module()
-    channels = [ch for implant in cfg.raw["implants"]
-                for ch in build_session_channels(series[implant], gen.condition_of(implant, cfg.block),
-                                                 cfg.raw["muscles"])]
+    channels = []
+    for implant in cfg.raw["implants"]:
+        condition = gen.condition_of(implant, cfg.block)
+        local = cfg.block["conditions"][condition]["type"] in LOCAL_TYPES
+        channels += build_session_channels(series[implant], condition, cfg.raw["muscles"], local=local,
+                                           horizon=cfg.horizon)
     versions = {name: model_version(cfg.row(name)["model"], cfg.row(name)["params"]) for name in cfg.rows}
     specs = enumerate_session_cells(cfg, channels, versions)
     root = str(cfg.raw["cells_root"])

@@ -1,16 +1,20 @@
-"""Synthetic drift v2 (Step 18 Stage 1): multi-session generator of ``data/synthetic_drift_sessions.py``.
+"""Synthetic drift v2, phase 1 (Step 18 Stage 1): multi-session generator of ``data/synthetic_drift_sessions.py``.
 
-The ``generator`` and ``noise`` blocks come from the shipped v1 config; the series is cut to a 4 x 4 array, 64
-stimulations and 4 sessions so every test is fast. Contract: ``docs/synthetic_drift_v2_contract.md``.
+The ``generator`` and ``noise`` blocks come from the shipped v1 config; the series is cut to a 6 x 6 array, 72
+stimulations and 4 sessions (durations and origins rescaled) so every test is fast. Contract:
+``docs/synthetic_drift_v2_contract.md`` (2026-12-18).
 """
 from __future__ import annotations
 
 import copy
 import json
+import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
 import yaml
 
@@ -21,30 +25,31 @@ from pfns4neurostim.seeding import rng_for
 REPO = Path(__file__).resolve().parents[2]
 V1_CONFIG = REPO / "configs" / "experiment" / "drift_forecast_synthetic.yaml"
 SEED = 11
-SIDE = 4
-N_STIM = 64
+SIDE = 6
+N_STIM = 72
 N_SESSIONS = 4
+HORIZON = 8
+N_DRAWS = 4
+LOCAL = ("swap", "migration")
 
 
 def _block(**changes: Any) -> dict[str, Any]:
-    """A small ``synthetic_sessions:`` block (contract section 2, rescaled to a 64-stimulation, 4-session series)."""
+    """A small ``synthetic_sessions:`` block (contract section 2, rescaled to 72 stimulations and 4 sessions)."""
     with open(V1_CONFIG, "r", encoding="utf-8") as handle:
         v1 = yaml.safe_load(handle)["synthetic"]
-    local = {"share": 0.3333333333, "min_territories": 2, "min_effect_electrodes": 1.0, "event_tries": 16}
-    fast = {"speed": "fast", "event_probability": 0.5, "force_target_event": False, "cross_range": [16, 48],
-            "width": 8}
-    slow = {"speed": "slow", "centre_session_range": [1, 2], "width_sessions": 1}
-    jump = {"jump_log_mean": 0.871, "jump_log_sd": 0.592}
+    local = {"share": 0.3333333333, "min_territories": 2, "event_rate": 0.5, "duration_range": [2, 128],
+             "origin_u_range": [0.05, 1.0], "origin_overshoot": 1.25, "min_effect_electrodes": 1.0,
+             "activation_floor": 0.4, "event_tries": 16}
     block = {
-        "n_draws": 2, "max_draws": 30, "n_sessions": N_SESSIONS, "session_length": N_STIM,
-        "session_spacing_hours": 24.0, "session_duration_hours": 1.0, "n_electrodes_side": SIDE, "drifted_rtol": 1e-3,
-        "protocols": ["shuffle"], "generator": copy.deepcopy(v1["generator"]), "noise": copy.deepcopy(v1["noise"]),
+        "n_draws": N_DRAWS, "max_draws": 80, "n_sessions": N_SESSIONS, "session_length": N_STIM,
+        "n_electrodes_side": SIDE, "drifted_rtol": 1e-3, "protocols": ["shuffle"], "origin_range": [8, 60],
+        "horizon": HORIZON, "control_share": 0.5, "control_duration_range": [2, 8],
+        "generator": copy.deepcopy(v1["generator"]), "noise": copy.deepcopy(v1["noise"]),
         "conditions": {
             "null": {"type": "null"},
-            "swap_fast": {"type": "swap", **fast, **local},
-            "swap_slow": {"type": "swap", **slow, **local},
-            "migration_fast": {"type": "local_migration", **fast, **local, **jump},
-            "migration_slow": {"type": "local_migration", **slow, **local, **jump},
+            "swap": {"type": "swap", **local},
+            "migration": {"type": "local_migration", **local, "jump_log_mean": 0.871, "jump_log_sd": 0.592,
+                          "direction_neighbours": 3, "exit_share": 0.075},
             "fatigue": {"type": "fatigue", "depth_log2": 0.5, "tau_stimulations": 20},
             "trend": {"type": "trend", "total_log2": -0.75},
             "baseline": {"type": "baseline", "sd_log2": 0.25},
@@ -79,29 +84,56 @@ def _signal(arm: sds.SyntheticSessionSeries, muscle: str) -> np.ndarray:
     return arm.noise.signal_from_truth(arm.truth[muscle])                                       # [S, J, E]
 
 
+def _events(arm: sds.SyntheticSessionSeries, muscle: str) -> list[dict[str, Any]]:
+    """A muscle's events in time order, params decoded."""
+    rows = arm.events[arm.events["muscle"] == muscle].sort_values("onset")
+    return [{**row, "params": json.loads(row["params"])} for row in rows.to_dict("records")]
+
+
+def _tau0(arm: sds.SyntheticSessionSeries, muscle: str) -> int:
+    return (N_SESSIONS - 1) * N_STIM + arm.origins[muscle]
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Validation and small API
 # ---------------------------------------------------------------------------------------------------------------
 def test_valid_block_passes(block: dict[str, Any]) -> None:
     sds.validate_sessions_block(block)
+    sds.validate_sessions_block(_block(origin_range=[8, N_STIM - HORIZON]))          # the last admissible origin
 
 
 @pytest.mark.parametrize("mutate", [
     lambda b: b.update(extra=1),
-    lambda b: b.pop("session_spacing_hours"),
-    lambda b: b["conditions"]["swap_fast"].update(typo=1),
-    lambda b: b["conditions"]["swap_fast"].pop("event_tries"),
-    lambda b: b["conditions"]["swap_slow"].update(event_probability=0.5),
-    lambda b: b["conditions"]["fatigue"].update(speed="fast"),
-    lambda b: b["conditions"]["swap_fast"].update(speed="medium"),
+    lambda b: b.pop("horizon"),
+    lambda b: b.pop("control_duration_range"),
+    lambda b: b.update(session_spacing_hours=24.0),                                       # the clock is gone
+    lambda b: b["conditions"]["swap"].update(typo=1),
+    lambda b: b["conditions"]["swap"].pop("event_tries"),
+    lambda b: b["conditions"]["swap"].update(exit_share=0.1),                            # migration-only key
+    lambda b: b["conditions"]["migration"].pop("direction_neighbours"),
+    lambda b: b["conditions"]["swap"].update(speed="fast"),                              # the speeds are gone
+    lambda b: b["conditions"]["fatigue"].update(share=0.3),
     lambda b: b["conditions"].update(bad={"type": "gain"}),
-    lambda b: b["conditions"]["swap_fast"].update(force_target_event="no"),
-    lambda b: b["conditions"]["swap_fast"].update(cross_range=[16, N_STIM]),
-    lambda b: b["conditions"]["swap_slow"].update(centre_session_range=[2, 1]),
-    lambda b: b["conditions"]["swap_fast"].update(min_territories=1),
-    lambda b: b["conditions"]["swap_fast"].update(event_probability=1.5),
     lambda b: b["conditions"].update({None: {"type": "null"}}),
-    lambda b: b.update(session_duration_hours=30.0),
+    lambda b: b.update(origin_range=[8, N_STIM - HORIZON + 1]),                         # origin + horizon > J
+    lambda b: b.update(origin_range=[30, 20]),
+    lambda b: b.update(origin_range=[8.0, 60]),
+    lambda b: b.update(horizon=0),
+    lambda b: b.update(control_share=1.5),
+    lambda b: b.update(control_duration_range=[0, 8]),
+    lambda b: b["conditions"]["swap"].update(duration_range=[0, 128]),
+    lambda b: b["conditions"]["swap"].update(duration_range=[128, 2]),
+    lambda b: b["conditions"]["swap"].update(event_rate=0.0),
+    lambda b: b["conditions"]["swap"].update(event_rate=10.0),                           # mean gap J / rate - E[D] < 0
+    lambda b: b["conditions"]["swap"].update(origin_overshoot=0.0),
+    lambda b: b["conditions"]["swap"].update(origin_u_range=[-0.1, 1.0]),
+    lambda b: b["conditions"]["swap"].update(min_territories=1),
+    lambda b: b["conditions"]["swap"].update(activation_floor=-0.1),
+    lambda b: b["conditions"]["swap"].update(event_tries=0),
+    lambda b: b["conditions"]["migration"].update(exit_share=1.5),
+    lambda b: b["conditions"]["migration"].update(direction_neighbours=0),
+    lambda b: b["conditions"]["migration"].update(jump_log_sd=float("nan")),
+    lambda b: b["conditions"]["fatigue"].update(tau_stimulations=0),
     lambda b: b.update(drifted_rtol=0.0),
     lambda b: b.update(protocols=["zigzag"]),
     lambda b: b["generator"].update(unknown=1),
@@ -115,48 +147,75 @@ def test_invalid_block_raises(mutate: Any) -> None:
 
 
 def test_condition_of_and_block(block: dict[str, Any]) -> None:
-    assert sds.condition_of("msynth_swap_fast_shuffle", block) == "swap_fast"
+    assert sds.condition_of("msynth_swap_shuffle", block) == "swap"
     with pytest.raises(ValueError):
-        sds.condition_of("synth_swap_fast_shuffle", block)
+        sds.condition_of("synth_swap_shuffle", block)
     cell = sds.condition_block(block, "trend")
-    assert set(cell) == {"generator", "noise", "n_sessions", "session_length", "session_spacing_hours",
-                         "session_duration_hours", "n_electrodes_side", "drifted_rtol", "condition"}
+    assert set(cell) == {"generator", "noise", "n_sessions", "session_length", "n_electrodes_side", "drifted_rtol",
+                         "origin_range", "horizon", "control_share", "control_duration_range", "condition"}
     assert cell["condition"] == {"trend": block["conditions"]["trend"]}
+    assert sds.COHORT == "synthetic-drift-sessions-2026-12-18"
 
 
-def test_clock_formula(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries]) -> None:
-    t = sds.session_clock(block)
-    assert t.shape == (N_SESSIONS, N_STIM)
-    s, j = 2, 40
-    assert t[s, j] == pytest.approx(s * 24.0 + j * 1.0 / N_STIM)
+def test_session_time(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries]) -> None:
+    tau = sds.session_time(block)
+    assert tau.shape == (N_SESSIONS, N_STIM) and tau.dtype == float
+    assert tau[2, 40] == 2 * N_STIM + 40
     trials = series["msynth_null_shuffle"].trials
-    np.testing.assert_allclose(trials["t"], t[trials["session"], trials["j"]])
+    np.testing.assert_array_equal(trials["t"], trials["session"] * N_STIM + trials["j"])
     assert list(trials.columns) == ["muscle", "session", "j", "t", "electrode", "p0", "p1", "y", "mu"]
+
+
+def test_ramp_shape() -> None:
+    tau = np.arange(0, 40, dtype=float)
+    c = sds.ramp_progress(tau, 10.0, 20.0)
+    assert (c[tau <= 10] == 0.0).all() and (c[tau >= 30] == 1.0).all()                  # finite support, exact
+    inside = (tau > 10) & (tau < 30)
+    assert ((c[inside] > 0.0) & (c[inside] < 1.0)).all() and (np.diff(c) >= 0).all()
+    assert c[20] == pytest.approx(0.5)
+    np.testing.assert_allclose(c[inside], 0.5 * (1 - np.cos(np.pi * (tau[inside] - 10) / 20)))
+    np.testing.assert_allclose(c[10:31] + c[30:9:-1], 1.0)                               # half-cosine symmetry
+
+
+def test_is_control_positions() -> None:
+    assert [p for p in range(20) if sds.is_control(p, 0.1)] == [9, 19]
+    assert [p for p in range(4) if sds.is_control(p, 0.5)] == [1, 3]
+    assert not any(sds.is_control(p, 0.0) for p in range(20))
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # Series-wide invariants
 # ---------------------------------------------------------------------------------------------------------------
 def test_determinism(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries]) -> None:
-    again = sds.build_series(block, SEED, conditions=["swap_fast", "baseline"])
+    again = sds.build_series(block, SEED, conditions=["migration", "baseline"])
     for implant in again:
         assert again[implant].trials.equals(series[implant].trials)
         assert again[implant].events.equals(series[implant].events)
+        assert again[implant].origins == series[implant].origins
     other = sds.build_series(block, SEED + 1, conditions=["baseline"])["msynth_baseline_shuffle"]
     assert not np.allclose(other.trials["y"], series["msynth_baseline_shuffle"].trials["y"])
 
 
+def test_prefix_is_stable(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries]) -> None:
+    small = sds.build_series(_block(n_draws=2), SEED, conditions=["swap"])["msynth_swap_shuffle"]
+    full = series["msynth_swap_shuffle"]
+    assert small.emg_names == full.emg_names[:2]
+    for muscle in small.emg_names:
+        np.testing.assert_array_equal(small.truth[muscle], full.truth[muscle])
+        assert small.controls[muscle] == full.controls[muscle]
+
+
 def test_every_arm_has_n_draws_and_mu_is_truth(series: dict[str, sds.SyntheticSessionSeries]) -> None:
-    assert len(series) == 8
+    assert len(series) == 6
     for arm in series.values():
-        assert len(arm.emg_names) == 2
+        assert len(arm.emg_names) == N_DRAWS
+        assert set(arm.origins) == set(arm.controls) == set(arm.target_changed) == set(arm.emg_names)
         for muscle, frame in arm.trials.groupby("muscle"):
             truth = arm.truth[muscle]
-            assert truth.shape == (N_SESSIONS, N_STIM, SIDE * SIDE)
+            assert truth.shape == (N_SESSIONS, N_STIM, SIDE * SIDE) and truth.dtype == np.float64
             np.testing.assert_array_equal(frame["mu"], truth[frame["session"], frame["j"], frame["electrode"]])
             assert (frame["y"] > 0).all()
-            # shuffle: each electrode equally often per session
-            counts = frame.groupby(["session", "electrode"]).size()
+            counts = frame.groupby(["session", "electrode"]).size()                     # shuffle: equal counts
             assert (counts == N_STIM // (SIDE * SIDE)).all()
 
 
@@ -166,7 +225,7 @@ def test_base_maps_equal_v1_draws(block: dict[str, Any], series: dict[str, sds.S
     for muscle in arm.emg_names:
         base = sd.evaluate(_base(block, muscle, xy), xy)
         np.testing.assert_array_equal(arm.truth[muscle], np.broadcast_to(arm.noise.mean(base), arm.truth[muscle].shape))
-        assert not arm.drifted[muscle].any()
+        assert not arm.drifted[muscle].any() and not arm.target_changed[muscle].any()
     assert arm.events.empty and list(arm.events.columns) == list(sds._EVENT_COLUMNS)
 
 
@@ -176,11 +235,32 @@ def test_drifted_matches_definition(block: dict[str, Any], series: dict[str, sds
         scope = sds.CONDITION_TYPES[block["conditions"][sds.condition_of(implant, block)]["type"]].scope
         for muscle in arm.emg_names:
             if scope == "global":
-                assert arm.drifted[muscle].all()
+                assert arm.drifted[muscle].all() and arm.target_changed[muscle].all()
                 continue
             base = sd.evaluate(_base(block, muscle, xy), xy)                                   # [E]
             dev = np.abs(_signal(arm, muscle) - base).max(axis=1)                              # [S, E]
             np.testing.assert_array_equal(arm.drifted[muscle], dev > block["drifted_rtol"] * base + 1e-12)
+
+
+def test_origins_matched_across_conditions(block: dict[str, Any],
+                                           series: dict[str, sds.SyntheticSessionSeries]) -> None:
+    seen: dict[str, int] = {}
+    for arm in series.values():
+        for muscle, j0 in arm.origins.items():
+            assert j0 == sds.patient_origin(block, SEED, int(muscle[4:]))
+            assert 8 <= j0 <= 60 and isinstance(j0, int)
+            assert seen.setdefault(muscle, j0) == j0
+    assert len({sds.patient_origin(block, SEED, d) for d in range(40)}) > 10           # origins vary across patients
+
+
+def test_controls_by_kept_position(series: dict[str, sds.SyntheticSessionSeries]) -> None:
+    for name, arm in series.items():
+        flags = [arm.controls[m] for m in arm.emg_names]
+        if any(name == f"msynth_{c}_shuffle" for c in LOCAL):
+            assert flags == [sds.is_control(p, 0.5) for p in range(N_DRAWS)]
+            assert sum(flags) == math.floor(N_DRAWS * 0.5)
+        else:
+            assert not any(flags)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -191,7 +271,8 @@ def _log2_ratio(block: dict[str, Any], arm: sds.SyntheticSessionSeries, muscle: 
     return np.log2(_signal(arm, muscle) / base)                                                # [S, J, E]
 
 
-def test_fatigue(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray) -> None:
+def test_fatigue_resets_every_session(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries],
+                                      xy: np.ndarray) -> None:
     arm = series["msynth_fatigue_shuffle"]
     j = np.arange(N_STIM)
     expected = -0.5 * (1.0 - np.exp(-j / 20.0))                                                # [J]
@@ -201,160 +282,275 @@ def test_fatigue(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSe
         np.testing.assert_allclose(ratio, np.broadcast_to(expected[None, :, None], ratio.shape), atol=1e-9)
 
 
-def test_trend(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray) -> None:
+def test_trend_endpoints(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray) -> None:
     arm = series["msynth_trend_shuffle"]
-    t = sds.session_clock(block)
-    expected = -0.75 * (t - t[0, 0]) / (t[-1, -1] - t[0, 0])                                   # [S, J]
+    tau = sds.session_time(block)
+    expected = -0.75 * tau / tau[-1, -1]                                                       # [S, J]
     for muscle in arm.emg_names:
         ratio = _log2_ratio(block, arm, muscle, xy)
         np.testing.assert_allclose(ratio, np.broadcast_to(expected[..., None], ratio.shape), atol=1e-9)
-        g = ratio[..., 0].reshape(-1)                                                          # clock order
-        assert (np.diff(g) < 0).all()
-        assert g[-1] == pytest.approx(-0.75)
+        g = ratio[..., 0].reshape(-1)                                                          # tau order
+        assert g[0] == pytest.approx(0.0, abs=1e-12) and g[-1] == pytest.approx(-0.75)
+        assert (np.diff(g) < 0).all()                                                          # continuous across sessions
 
 
-def test_baseline(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray) -> None:
+def test_baseline_per_session(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries],
+                              xy: np.ndarray) -> None:
     arm = series["msynth_baseline_shuffle"]
     for muscle in arm.emg_names:
         ratio = _log2_ratio(block, arm, muscle, xy)
         b = ratio[:, 0, 0]                                                                     # [S]
         np.testing.assert_allclose(ratio, np.broadcast_to(b[:, None, None], ratio.shape), atol=1e-9)
-        rows = arm.events[arm.events["muscle"] == muscle].sort_values("session")
-        assert list(rows["session"]) == list(range(N_SESSIONS))
-        np.testing.assert_allclose([json.loads(p)["log2_gain"] for p in rows["params"]], b, atol=1e-9)
+        assert len(np.unique(np.round(b, 9))) == N_SESSIONS                                   # redrawn every session
+        rows = _events(arm, muscle)
+        assert [r["onset"] for r in rows] == [s * N_STIM for s in range(N_SESSIONS)]
+        np.testing.assert_allclose([r["params"]["log2_gain"] for r in rows], b, atol=1e-9)
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Local operations
+# Local operations: timing
 # ---------------------------------------------------------------------------------------------------------------
-def test_fast_events_reset_and_meet_min_effect(series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray) -> None:
-    for name in ("swap_fast", "migration_fast"):
-        arm = series[f"msynth_{name}_shuffle"]
-        for muscle in arm.emg_names:
-            signal = _signal(arm, muscle)
-            rows = arm.events[arm.events["muscle"] == muscle]
-            event_sessions = set(rows["session"])
-            for s in range(N_SESSIONS):
-                if s not in event_sessions:
-                    np.testing.assert_allclose(signal[s], signal[s, :1].repeat(N_STIM, 0), rtol=0, atol=1e-12)
-                    assert not arm.drifted[muscle][s].any()
-            for _, ev in rows.iterrows():
-                moved = sd.best_displacement(signal[ev["session"]], xy)
-                assert moved == pytest.approx(ev["best_moved_electrodes"]) and moved >= 1.0
-                assert isinstance(ev["territories"], tuple) and len(ev["territories"]) >= 2
+@pytest.mark.parametrize("name", LOCAL)
+def test_events_sequential_and_target_last(series: dict[str, sds.SyntheticSessionSeries], name: str) -> None:
+    arm = series[f"msynth_{name}_shuffle"]
+    assert set(arm.events.columns) == set(sds._EVENT_COLUMNS)
+    for muscle in arm.emg_names:
+        rows = _events(arm, muscle)
+        assert [r["is_target"] for r in rows] == [False] * (len(rows) - 1) + [True]
+        assert rows[0]["onset"] >= 0.0
+        for prev, nxt in zip(rows[:-1], rows[1:]):
+            assert prev["onset"] + prev["duration"] <= nxt["onset"]                          # never overlap
+        assert float(rows[-1]["onset"]).is_integer()
 
 
-def test_slow_events_meet_min_effect(series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray) -> None:
-    for name in ("swap_slow", "migration_slow"):
-        arm = series[f"msynth_{name}_shuffle"]
-        for muscle in arm.emg_names:
-            signal = _signal(arm, muscle).reshape(-1, SIDE * SIDE)                               # [S * J, E]
-            ev = arm.events[arm.events["muscle"] == muscle]
-            assert len(ev) == 1 and ev["session"].iloc[0] == -1
-            moved = sd.best_displacement(signal, xy)
-            assert moved >= 1.0 and moved == pytest.approx(ev["best_moved_electrodes"].iloc[0])
+@pytest.mark.parametrize("name", LOCAL)
+def test_target_onset_rule(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries], name: str) -> None:
+    arm = series[f"msynth_{name}_shuffle"]
+    for muscle in arm.emg_names:
+        target = _events(arm, muscle)[-1]
+        tau0 = _tau0(arm, muscle)
+        if arm.controls[muscle]:
+            assert tau0 <= target["onset"] < tau0 + HORIZON                                   # inside the horizon
+            assert 2.0 <= target["duration"] <= 8.0
+            assert target["params"]["control_offset"] == target["onset"] - tau0
+        else:
+            u = target["params"]["u"]
+            assert 0.05 <= u <= 1.0 and target["onset"] < tau0                                # onset before j0
+            assert target["onset"] == math.floor(tau0 - u * 1.25 * target["duration"])
+            assert 2.0 <= target["duration"] <= 128.0
+            assert sds.ramp_progress(np.array([tau0]), target["onset"], target["duration"])[0] > 0.0
 
 
-def test_swap_k2_equal_masses_at_crossing(xy: np.ndarray) -> None:
-    centre = 32
-    block = _block()
-    block["conditions"]["swap_fast"].update(cross_range=[centre, centre], share=0.01, min_effect_electrodes=0.0,
-                                            event_probability=1.0)
-    arm = sds.build_series(block, SEED, conditions=["swap_fast"])["msynth_swap_fast_shuffle"]
+def test_target_timing_distribution() -> None:
+    spec = dict(_block()["conditions"]["swap"], duration_range=[8, 1920])                   # the contract's full scale
+    time = np.arange(17 * 960, dtype=float).reshape(17, 960)
+    rng = np.random.default_rng(0)
+    complete = []
+    for _ in range(2000):
+        ctx = sds.PatientContext(time, int(rng.integers(64, 897)), False, 64, (8.0, 64.0))
+        onset, duration, _ = sds._target_timing(spec, ctx, rng)
+        c = float(sds.ramp_progress(np.array([ctx.tau0]), onset, duration)[0])
+        assert 0 <= onset < ctx.tau0 and c > 0.0
+        complete.append(c == 1.0)
+    assert abs(np.mean(complete) - 0.2 / 0.95) < 0.04                                        # P(u * 1.25 >= 1)
+
+
+def test_target_onset_infeasible_raises() -> None:
+    spec = dict(_block()["conditions"]["swap"], duration_range=[1000, 1000], event_tries=3)
+    ctx = sds.PatientContext(np.arange(2 * 72, dtype=float).reshape(2, 72), 10, False, 8, (2.0, 8.0))
+    with pytest.raises(sd.InfeasibleDraw, match="target onset < 0"):
+        sds._target_timing(spec, ctx, np.random.default_rng(0))
+
+
+def test_renewal_rate_and_sequence() -> None:
+    spec = dict(_block()["conditions"]["swap"], duration_range=[8, 1920], event_rate=0.5)
+    timings = sds._past_timings(spec, 3_000_000, 960, np.random.default_rng(1))
+    rate = len(timings) / (3_000_000 / 960)
+    assert abs(rate - 0.5) < 0.03
+    ends = [o + d for o, d in timings]
+    assert all(e <= o for e, (o, _) in zip(ends[:-1], timings[1:])) and ends[-1] <= 3_000_000
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Local operations: effects
+# ---------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("kind", ["swap", "local_migration"])
+def test_ramp_persists_across_session_boundary(block: dict[str, Any], xy: np.ndarray, kind: str) -> None:
+    draw = _base(block, "draw01", xy)
+    time = np.arange(3 * N_STIM, dtype=float).reshape(3, N_STIM)
+    onset, duration = N_STIM - 10.0, 20.0                                                     # spans sessions 0 -> 1
+    if kind == "swap":
+        delta = np.zeros(draw.n_territories)
+        delta[: 2] = [1.0, -1.0]
+        full = sd.evaluate(draw, xy, log2_gain=delta)
+    else:
+        delta = np.full_like(draw.centres, 0.7)
+        full = sd.evaluate_peak_shifts(draw, xy, delta[None])[0]
+    signal = sds._local_signal(draw, xy, kind, time, [(onset, duration)], [delta]).reshape(-1, xy.shape[0])
+    base = sd.evaluate(draw, xy)
+    np.testing.assert_allclose(signal[: int(onset) + 1], np.broadcast_to(base, (int(onset) + 1, base.size)), rtol=1e-12)
+    np.testing.assert_allclose(signal[int(onset + duration):],
+                               np.broadcast_to(full, (signal.shape[0] - int(onset + duration), base.size)), rtol=1e-12)
+    # the transition continues at the next session's start: tau = J is mid-ramp, not reset to base
+    c = sds.ramp_progress(np.array([N_STIM]), onset, duration)[0]
+    assert 0.0 < c < 1.0
+    assert not np.allclose(signal[N_STIM], base) and not np.allclose(signal[N_STIM], full)
+
+
+@pytest.mark.parametrize("name", LOCAL)
+def test_effects_persist_between_events(series: dict[str, sds.SyntheticSessionSeries], name: str) -> None:
+    arm = series[f"msynth_{name}_shuffle"]
+    for muscle in arm.emg_names:
+        flat = _signal(arm, muscle).reshape(-1, SIDE * SIDE)                                  # [T, E]
+        rows = _events(arm, muscle)
+        bounds = [math.ceil(r["onset"] + r["duration"]) for r in rows]
+        starts = [math.floor(r["onset"]) for r in rows[1:]] + [flat.shape[0] - 1]
+        for done, nxt in zip(bounds, starts):
+            if done < nxt:                                                                     # a still stretch
+                np.testing.assert_allclose(flat[done: nxt + 1], np.broadcast_to(flat[done], (nxt + 1 - done, flat.shape[1])),
+                                           rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", LOCAL)
+def test_acceptance_rules_hold(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray,
+                               name: str) -> None:
+    arm = series[f"msynth_{name}_shuffle"]
+    for muscle in arm.emg_names:
+        flat = _signal(arm, muscle).reshape(-1, SIDE * SIDE)                                  # [T, E]
+        base_max = sd.evaluate(_base(block, muscle, xy), xy).max()
+        rows = _events(arm, muscle)
+        prev_end = 0.0
+        for row in rows:
+            assert row["max_ratio"] >= 0.4                                                    # every event
+            if row["is_target"]:                                                               # minimum effect: target only
+                assert row["best_moved_electrodes"] >= 1.0
+            before, after = math.floor(row["onset"]), math.ceil(row["onset"] + row["duration"])
+            if before >= prev_end and after < flat.shape[0]:
+                moved = sd.best_displacement(np.stack([flat[before], flat[after]]), xy)
+                assert moved == pytest.approx(row["best_moved_electrodes"])
+                assert flat[after].max() / base_max == pytest.approx(row["max_ratio"], rel=1e-9)
+            prev_end = row["onset"] + row["duration"]
+
+
+def test_swap_cycles_current_masses(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries],
+                                    xy: np.ndarray) -> None:
+    arm = series["msynth_swap_shuffle"]
     for muscle in arm.emg_names:
         draw = _base(block, muscle, xy)
-        terr = sd.territory_of(draw, xy)
-        signal = _signal(arm, muscle)
-        rows = arm.events[arm.events["muscle"] == muscle]
-        assert len(rows) == N_SESSIONS
-        for _, ev in rows.iterrows():
-            a, b = ev["territories"]
-            at = signal[ev["session"], centre]                                                  # [E]
-            assert at[terr == a].sum() == pytest.approx(at[terr == b].sum(), rel=1e-9)
-            end = signal[ev["session"], -1]
-            assert not np.isclose(end[terr == a].sum(), end[terr == b].sum())
+        offsets = np.zeros(draw.n_territories)
+        for row in _events(arm, muscle):
+            cycle = np.array(row["params"]["cycle"])
+            assert tuple(cycle) == row["territories"] and len(cycle) >= 2
+            before = sd.territory_mass(replace(draw, gain=draw.gain * np.exp2(offsets)), xy)
+            offsets[cycle] += row["params"]["offsets_log2"]
+            after = sd.territory_mass(replace(draw, gain=draw.gain * np.exp2(offsets)), xy)
+            np.testing.assert_allclose(after[cycle], before[np.roll(cycle, -1)], rtol=1e-9)
 
 
-def test_k_cycle_permutes_masses(block: dict[str, Any], xy: np.ndarray) -> None:
-    draw = _base(block, "draw00", xy)
-    mass = sd.territory_mass(draw, xy)
-    chosen = np.flatnonzero(mass > 0)[:3]
-    offsets, params = sds._swap_plan(draw, chosen, mass)
-    after = np.bincount(sd.territory_of(draw, xy), weights=sd.evaluate(draw, xy, log2_gain=offsets),
-                        minlength=draw.n_territories)
-    np.testing.assert_allclose(after[chosen], mass[np.roll(chosen, -1)])
-    assert params["cycle"] == [int(c) for c in chosen]
+def _replay_migration(block: dict[str, Any], arm: sds.SyntheticSessionSeries, muscle: str,
+                      xy: np.ndarray) -> list[tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray]]:
+    """Replay a muscle's migration events: (row, owned mask, positions before, positions after) per event."""
+    draw = _base(block, muscle, xy)
+    owner = sd.peak_territory(draw)
+    dist = np.linalg.norm(draw.seeds[:, None] - draw.seeds[None], axis=-1)
+    np.fill_diagonal(dist, np.inf)
+    position = draw.centres.copy()
+    out = []
+    for row in _events(arm, muscle):
+        p = row["params"]
+        after = position.copy()
+        for terr, r, direction, target in zip(row["territories"], p["jumps"], p["directions"], p["targets"]):
+            assert target in np.argsort(dist[terr], kind="stable")[:3]                       # one of 3 nearest seeds
+            owned = owner == terr
+            if direction is None:
+                assert not owned.any()
+                continue
+            toward = draw.seeds[target] - position[owned].mean(axis=0)                         # from the current centroid
+            np.testing.assert_allclose(direction, toward / np.linalg.norm(toward), atol=1e-12)
+            after[owned] += r * np.asarray(direction)
+        out.append((row, np.isin(owner, row["territories"]), position, after))
+        position = after
+    return out
 
 
-def _toy_draw() -> sd.G5Draw:
-    """Two narrow peaks in a 2-territory map (left seed gain 1, right seed gain 4) on an 8 x 8 grid."""
-    return sd.G5Draw(
-        centres=np.array([[1.0, 1.0], [6.0, 6.0]]), sds=np.full((2, 2), 0.1), amps=np.array([1.0, 1.0]),
-        rots=np.zeros(2), parents=np.array([[1.0, 1.0]]), background_amp=0.0, background_width=1.0,
-        seeds=np.array([[1.0, 1.0], [6.0, 6.0]]), gain=np.array([1.0, 4.0]), silent=np.zeros(2, dtype=bool),
-        scale=1.0,
-    )
+def _outside(position: np.ndarray) -> np.ndarray:
+    low, high = -0.5, SIDE - 0.5
+    excess = np.maximum(low - position, 0.0) + np.maximum(position - high, 0.0)
+    return np.linalg.norm(excess, axis=1)
 
 
-def test_peak_shift_evaluator_zero_shift_equals_evaluate(block: dict[str, Any], xy: np.ndarray) -> None:
-    draw = _base(block, "draw00", xy)
-    shifted = sd.evaluate_peak_shifts(draw, xy, np.zeros((3, draw.centres.shape[0], 2)))
-    np.testing.assert_allclose(shifted, np.broadcast_to(sd.evaluate(draw, xy), shifted.shape), rtol=1e-14, atol=0)
+@pytest.mark.parametrize("exit_share", [0.0, 1.0])
+def test_migration_exit_rule(xy: np.ndarray, exit_share: float) -> None:
+    block = _block(n_draws=3)
+    block["conditions"]["migration"]["exit_share"] = exit_share
+    arm = sds.build_series(block, SEED, conditions=["migration"])["msynth_migration_shuffle"]
+    realised = 0
+    for muscle in arm.emg_names:
+        for row, moved, before, after in _replay_migration(block, arm, muscle, xy):
+            p = row["params"]
+            pushed = bool((_outside(after[moved]) > _outside(before[moved])).any())
+            assert p["exit"] is bool(exit_share) and p["exit_realised"] is pushed
+            assert p["n_off_array"] == int((_outside(after) > 0).sum())
+            if exit_share == 0.0:
+                assert not pushed                                                              # never further out
+            else:
+                realised += pushed
+                if not pushed:                                                                 # fallback: 16 tries used
+                    assert row["tries"] == 16 and p["failed_tries"].get("no_exit", 0) >= 1
+    if exit_share == 1.0:
+        assert realised > 0
 
 
-def test_local_migration_is_local_and_borders_fixed() -> None:
-    draw = _toy_draw()
-    grid = sd.electrode_grid(8)
-    shifts = np.zeros((1, 2, 2))
-    shifts[0, 0] = [2.0, 2.0]                                                                  # peak 0 -> (3, 3)
-    moved = sd.evaluate_peak_shifts(draw, grid, shifts)[0]                                     # [E]
-    base = sd.evaluate(draw, grid)
-    far = np.linalg.norm(grid - [1.0, 1.0], axis=1) > 4.0                                     # tails underflow to 0
-    far &= np.linalg.norm(grid - [3.0, 3.0], axis=1) > 4.0
-    np.testing.assert_array_equal(moved[far], base[far])                                       # outside reach: unchanged
-    terr = sd.territory_of(draw, grid)
-    # peak 0 lands on (3, 3), still in territory 0 (gain 1); push it across the border to (5, 5): territory 1, gain 4
-    e33, e55 = 3 * 8 + 3, 5 * 8 + 5
-    assert moved[e33] == pytest.approx(1.0)
-    shifts[0, 0] = [4.0, 4.0]
-    across = sd.evaluate_peak_shifts(draw, grid, shifts)[0]
-    assert terr[e55] == 1 and across[e55] == pytest.approx(4.0)
+def test_migration_directions_replay(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries],
+                                    xy: np.ndarray) -> None:
+    arm = series["msynth_migration_shuffle"]
+    for muscle in arm.emg_names:
+        assert _replay_migration(block, arm, muscle, xy)
 
 
-def test_migration_plan_moves_toward_nearest_seed() -> None:
-    draw = _toy_draw()
-    spec = {"jump_log_mean": 0.0, "jump_log_sd": 0.0}                 # r = 1 exactly
-    disp, params = sds._migration_plan(draw, np.array([0]), spec, np.random.default_rng(0))
-    np.testing.assert_allclose(disp[0], np.array([1.0, 1.0]) / np.sqrt(2.0))
-    np.testing.assert_array_equal(disp[1], 0.0)
-    assert params["n_peaks_moved"] == 1
+@pytest.mark.parametrize("name", LOCAL)
+def test_target_changed_definition(series: dict[str, sds.SyntheticSessionSeries], name: str) -> None:
+    arm = series[f"msynth_{name}_shuffle"]
+    for muscle in arm.emg_names:
+        flat = _signal(arm, muscle).reshape(-1, SIDE * SIDE)
+        onset = int(_events(arm, muscle)[-1]["onset"])
+        end = _tau0(arm, muscle) + HORIZON - 1
+        expected = np.abs(flat[end] - flat[onset]) > 1e-3 * flat[onset]
+        np.testing.assert_array_equal(arm.target_changed[muscle], expected)
+        if onset < end:
+            assert arm.target_changed[muscle].any() or not arm.controls[muscle]
 
 
-def test_fast_event_probability_and_forcing(block: dict[str, Any], xy: np.ndarray) -> None:
-    n_sessions, n_stim = 200, 16
-    spec = dict(block["conditions"]["swap_fast"], cross_range=[4, 12], width=4, min_effect_electrodes=0.0)
-    clock = np.arange(n_sessions)[:, None] * 24.0 + np.arange(n_stim)[None, :] / n_stim
-    draw = _base(block, "draw00", xy)
-    _, events = sds._fast_local(draw, xy, spec, clock, np.random.default_rng(3))
-    assert abs(len(events) - 0.5 * n_sessions) < 30                                           # ~4 SD of Binomial(200, .5)
-    assert len({e["session"] for e in events}) == len(events)
-    _, never = sds._fast_local(draw, xy, dict(spec, event_probability=0.0), clock, np.random.default_rng(3))
-    assert never == []
-    _, forced = sds._fast_local(draw, xy, dict(spec, event_probability=0.0, force_target_event=True), clock,
-                                np.random.default_rng(3))
-    assert [e["session"] for e in forced] == [n_sessions - 1] and json.loads(forced[0]["params"])["forced"]
-
-
-def test_min_effect_drops_and_replaces_draws(block: dict[str, Any]) -> None:
-    kept = sds.build_series(block, SEED, conditions=["swap_slow"])["msynth_swap_slow_shuffle"].emg_names
-    feasible = [d for d, r in sds._condition_draws(block, SEED, "swap_slow", {}) if not isinstance(r, str)][:2]
-    assert kept == tuple(f"draw{d:02d}" for d in feasible)
-    strict = _block()
-    strict["conditions"]["swap_slow"]["min_effect_electrodes"] = 100.0
-    reasons = [r for _, r in sds._condition_draws(strict, SEED, "swap_slow", {})]
-    assert all(isinstance(r, str) and ("min_effect" in r or "eligible" in r) for r in reasons)
+def test_activation_floor_drops_every_draw() -> None:
+    strict = _block(n_draws=1, max_draws=3)
+    strict["conditions"]["swap"].update(activation_floor=50.0, min_effect_electrodes=0.0)   # only the floor can fail
+    reasons = [sds._realise_draw(strict, SEED, "swap", d, {}, False) for d in range(3)]
+    assert all(isinstance(r, str) and ("'activation_floor': 16" in r or "eligible" in r) for r in reasons)
+    assert any("activation_floor" in r for r in reasons)
     with pytest.raises(ValueError, match="kept 0 < n_draws"):
-        sds.build_series(strict, SEED, conditions=["swap_slow"])
+        sds.build_series(strict, SEED, conditions=["swap"])
+
+
+def test_min_effect_drops_and_replaces_draws(block: dict[str, Any],
+                                             series: dict[str, sds.SyntheticSessionSeries]) -> None:
+    kept: list[int] = []
+    for d in range(block["max_draws"]):
+        if not isinstance(sds._realise_draw(block, SEED, "migration", d, {}, sds.is_control(len(kept), 0.5)), str):
+            kept.append(d)
+        if len(kept) == N_DRAWS:
+            break
+    assert series["msynth_migration_shuffle"].emg_names == tuple(f"draw{d:02d}" for d in kept)
+    strict = _block(n_draws=1, max_draws=3)
+    strict["conditions"]["migration"]["min_effect_electrodes"] = 100.0
+    reasons = [sds._realise_draw(strict, SEED, "migration", d, {}, False) for d in range(3)]
+    assert all(isinstance(r, str) and ("min_effect" in r or "eligible" in r) for r in reasons)
+    assert all("past event" not in r for r in reasons if isinstance(r, str))   # minimum effect gates the target only
+
+
+def test_past_events_skip_the_minimum_effect(series: dict[str, sds.SyntheticSessionSeries]) -> None:
+    events = pd.concat([series[f"msynth_{name}_shuffle"].events for name in LOCAL])
+    past = events[~events["is_target"].astype(bool)]
+    assert (past["best_moved_electrodes"] < 1.0).any()    # some accepted past events leave the best electrode in place
 
 
 def test_unknown_condition_raises(block: dict[str, Any]) -> None:

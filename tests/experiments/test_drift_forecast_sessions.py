@@ -1,12 +1,16 @@
 """Multi-session synthetic drift forecast (synthetic drift v2, Step 18 Stage 1): cells, context rules, identities, tables.
 
-A hand-built fake ``SyntheticSessionSeries`` and a stubbed generator module (cohort and condition helpers), with the fake
-forecasters of ``test_drift_forecast.py``: nothing here depends on ``data/synthetic_drift_sessions.py`` or on a real model.
+A hand-built fake ``SyntheticSessionSeries`` (contract 2026-12-18: ``t = tau``, one origin per patient, a control flag,
+``target_changed`` and a target event in the local condition) and a stubbed generator module (cohort and condition
+helpers), with the fake forecasters of ``test_drift_forecast.py``: nothing here depends on
+``data/synthetic_drift_sessions.py`` or on a real model, except the one ``slow`` test at the end, which checks the real
+config block against the real generator.
 The first tests pin the cell identities of the single-session harness (v1 synthetic and spinal), which the shared
 ``fit_and_score`` refactor of 2026-12-17 must leave byte-identical.
 """
 from __future__ import annotations
 
+import dataclasses
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +21,7 @@ import pandas as pd
 import pytest
 import yaml
 
+from pfns4neurostim.data.synthetic_drift_sessions import ramp_progress as sds_ramp_progress
 from pfns4neurostim.evaluation.cache import cell_key
 from pfns4neurostim.experiments import drift_forecast as df_mod
 from pfns4neurostim.experiments import drift_forecast_sessions as ds
@@ -70,13 +75,19 @@ def test_v1_model_versions_are_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------------------------------------- fakes
 N_S, N_J = 4, 12                  # sessions x stimulations
 N_E = GRID.shape[0]               # 6 electrodes
-SPACING, DURATION = 24.0, 1.0
+HORIZON = 4
 CAP = 20
 DRAWS = ("draw00", "draw02")      # a gap, as the generator keeps original draw indices
-IMPLANTS = ("msynth_null_shuffle", "msynth_trend_shuffle")
-BLOCK = {"n_sessions": N_S, "session_length": N_J, "marker": 1,
-         "conditions": {"null": {"type": "null"}, "trend": {"type": "trend"}}}
+ORIGINS = {"draw00": 4, "draw02": 6}   # one j0 per patient, the same in every condition (matched origins)
+IMPLANTS = ("msynth_null_shuffle", "msynth_trend_shuffle", "msynth_swap_shuffle")
+BLOCK = {"n_sessions": N_S, "session_length": N_J, "horizon": HORIZON, "marker": 1,
+         "conditions": {"null": {"type": "null"}, "trend": {"type": "trend"}, "swap": {"type": "swap"}}}
 FAKE_COHORT = "fake-sessions-1"
+TAU0 = {d: (N_S - 1) * N_J + j0 for d, j0 in ORIGINS.items()}            # tau(S - 1, j0): 40 and 42
+#: swap: draw00 is mid-transition at j0 (onset 30, duration 20: progress 0.5), draw02 is a control (onset inside the horizon)
+SWAP_EVENTS = {"draw00": (30.0, 20.0, False), "draw02": (TAU0["draw02"] + 1.0, 2.0, True)}
+#: The fake target_changed flag of every channel (electrodes 1 and 4).
+CHANGED = np.isin(np.arange(N_E), [1, 4])
 
 
 def _condition_of(implant: str, block: dict[str, Any]) -> str:
@@ -87,7 +98,8 @@ def _condition_block(block: dict[str, Any], condition: str) -> dict[str, Any]:
     return {**{k: v for k, v in block.items() if k != "conditions"}, "condition": block["conditions"][condition]}
 
 
-STUB = types.SimpleNamespace(COHORT=FAKE_COHORT, condition_of=_condition_of, condition_block=_condition_block)
+STUB = types.SimpleNamespace(COHORT=FAKE_COHORT, condition_of=_condition_of, condition_block=_condition_block,
+                             ramp_progress=sds_ramp_progress)   # the real ramp: the harness has no copy of it
 
 
 @dataclass(frozen=True, eq=False)
@@ -99,16 +111,31 @@ class FakeSeries:
     truth: dict[str, np.ndarray]
     noise: FakeNoise
     drifted: dict[str, np.ndarray]
+    target_changed: dict[str, np.ndarray]
+    origins: dict[str, int]
+    controls: dict[str, bool]
     events: pd.DataFrame
 
 
+def _events(implant: str) -> pd.DataFrame:
+    """The swap implant carries a past event and a target event per draw; the others carry none."""
+    if _condition_of(implant, BLOCK) != "swap":
+        return pd.DataFrame()
+    rows = []
+    for d, (onset, duration, _) in SWAP_EVENTS.items():
+        rows.append({"muscle": d, "kind": "swap", "onset": 2.0, "duration": 8.0, "is_target": False})
+        rows.append({"muscle": d, "kind": "swap", "onset": onset, "duration": duration, "is_target": True})
+    return pd.DataFrame(rows)
+
+
 def make_series(implant: str, seed: int) -> FakeSeries:
-    """Each session delivers every electrode twice (shuffled); truth rises in electrode, session and j."""
+    """Each session delivers every electrode twice (shuffled); truth rises in electrode, session and j; t = tau."""
     rng, noise = np.random.default_rng(seed), FakeNoise()
     s_idx, j_idx, e_idx = np.meshgrid(np.arange(N_S), np.arange(N_J), np.arange(N_E), indexing="ij")
     truth_map = noise.mean(1.0 + 0.5 * e_idx + 0.1 * s_idx + 0.01 * j_idx)                       # [S, J, E]
     drifted = np.zeros((N_S, N_E), dtype=bool)
     drifted[2:, ::2] = True
+    local = _condition_of(implant, BLOCK) == "swap"
     frames, truth, flags = [], {}, {}
     for d in DRAWS:
         for s in range(N_S):
@@ -116,12 +143,14 @@ def make_series(implant: str, seed: int) -> FakeSeries:
             j = np.arange(N_J)
             mu = truth_map[s, j, order]
             frames.append(pd.DataFrame({
-                "muscle": d, "session": s, "j": j, "t": s * SPACING + j * DURATION / N_J, "electrode": order,
+                "muscle": d, "session": s, "j": j, "t": (s * N_J + j).astype(float), "electrode": order,
                 "p0": GRID[order, 0], "p1": GRID[order, 1], "y": noise.sample(noise.signal_from_truth(mu), rng),
                 "mu": mu}))
         truth[d], flags[d] = truth_map, drifted
     trials = pd.concat(frames, ignore_index=True).sample(frac=1.0, random_state=seed)              # any row order
-    return FakeSeries(implant, DRAWS, GRID.copy(), trials, truth, noise, flags, pd.DataFrame())
+    controls = {d: local and SWAP_EVENTS[d][2] for d in DRAWS}
+    return FakeSeries(implant, DRAWS, GRID.copy(), trials, truth, noise, flags, {d: CHANGED.copy() for d in DRAWS},
+                      dict(ORIGINS), controls, _events(implant))
 
 
 def fake_series() -> dict[str, FakeSeries]:
@@ -134,11 +163,11 @@ def stub_generator(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def write_config(tmp_path: Path, **edits: Any) -> str:
-    """The real config, shrunk to the fake series: histories 0 / 1 / 3, origins 4 / 6, horizon 4, cap 20."""
+    """The real config, shrunk to the fake series: histories 0 / 1 / 3, horizon 4, cap 20."""
     raw = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
     gp = {"bias": 0.2, "max_context": CAP}
     raw.update(implants=list(IMPLANTS), output_root=str(tmp_path / "out"), cells_root=str(tmp_path / "cells"),
-               device="cpu", histories=[0, 1, 3], origins=[4, 6], horizon=4, synthetic_sessions=dict(BLOCK),
+               device="cpu", histories=[0, 1, 3], horizon=HORIZON, synthetic_sessions=dict(BLOCK),
                models={"tabpfn_v2_5_t": {"model": "tabpfn_v2_5_t", "context_rule": None, "params": {"bias": 0.0}},
                        "gp_static_latest": {"model": "gp_static", "context_rule": "latest", "params": dict(gp)},
                        "gp_static_stratified": {"model": "gp_static", "context_rule": "stratified", "params": dict(gp)},
@@ -201,16 +230,22 @@ def test_select_context_latest_and_stratified() -> None:
 # ------------------------------------------------------------------------------------------------------------ config
 def test_the_real_config_loads_with_the_declared_lineup() -> None:
     cfg = ds.load_sessions_config(str(CONFIG))
-    assert cfg.raw["histories"] == [0, 1, 2, 4, 8, 16] and cfg.raw["origins"] == [240, 480, 720] and cfg.horizon == 64
+    assert cfg.raw["histories"] == [0, 1, 2, 4, 8, 16] and cfg.horizon == 64 == cfg.block["horizon"]
+    assert "origins" not in cfg.raw and cfg.block["origin_range"] == [64, 896]
     assert cfg.run_dir.replace("\\", "/") == "output/neural-drift/drift-synthetic-sessions/forecast/stage1"
     gps = ("gp_static", "gp_drift", "gp_forget", "gp_periodic_fixed", "gp_periodic_learned")
     assert cfg.rows == ["tabpfn_v2_5_t"] + [f"{g}_{r}" for g in gps for r in ("latest", "stratified")]
     for name in cfg.rows[1:]:
         assert cfg.row(name)["params"]["max_context"] == 2500 and cfg.row(name)["context_rule"] in ds.CONTEXT_RULES
-    assert cfg.row("gp_periodic_fixed_latest")["params"]["period_hours"] == 24.0
+    for rule in ("latest", "stratified"):
+        assert cfg.row(f"gp_periodic_fixed_{rule}")["params"]["period_stimulations"] == cfg.block["session_length"]
     v1_block = yaml.safe_load((REPO / "configs" / "experiment" / "drift_forecast_synthetic.yaml").read_text())["synthetic"]
     assert cfg.block["generator"] == v1_block["generator"] and cfg.block["noise"] == v1_block["noise"]
     assert (cfg.block["n_sessions"], cfg.block["session_length"], cfg.block["n_draws"]) == (17, 960, 20)
+    conditions = ["null", "swap", "migration", "fatigue", "trend", "baseline"]
+    assert list(cfg.block["conditions"]) == conditions
+    assert cfg.raw["implants"] == [f"msynth_{c}_shuffle" for c in conditions]
+    assert cfg.raw["tag"] == "stage1"
 
 
 def test_config_validation(tmp_path: Path) -> None:
@@ -224,7 +259,9 @@ def test_config_validation(tmp_path: Path) -> None:
     row = base["models"]["gp_static_latest"]
     for bad, match in [({"experiment": "drift_forecast"}, "experiment must be"),
                        ({"histories": [0, 4]}, "past sessions"),
-                       ({"origins": [10]}, "exceeds session_length"),
+                       ({"horizon": 5}, "differs from synthetic_sessions.horizon"),
+                       ({"synthetic_sessions": {k: v for k, v in BLOCK.items() if k != "horizon"}}, "horizon"),
+                       ({"origins": [4]}, "unknown key"),                  # the origin is the patient's own j0 now
                        ({"histories": []}, "non-empty list"),
                        ({"models": {"r": {**row, "context_rule": "uniform"}}}, "context_rule"),
                        ({"models": {"r": {**row, "params": {"bias": 0.0}}}}, "max_context"),
@@ -234,76 +271,130 @@ def test_config_validation(tmp_path: Path) -> None:
                        ({"extra": 1}, "unknown key")]:
         with pytest.raises(ValueError, match=match):
             load({**base, **bad})
-    ds.load_sessions_config(write_config(tmp_path), ["histories=[0]", "origins=[6]"])   # --set works on the lists
+    ds.load_sessions_config(write_config(tmp_path), ["histories=[0]"])            # --set works on the lists
+
+
+# --------------------------------------------------------------------------------------------------------- channels
+def test_channels_carry_origin_control_and_target_event() -> None:
+    series = fake_series()
+    swap = ds.build_session_channels(series["msynth_swap_shuffle"], "swap", None, local=True, horizon=HORIZON)
+    assert [(c.muscle, c.origin, c.control) for c in swap] == [("draw00", 4, False), ("draw02", 6, True)]
+    assert (swap[0].onset, swap[0].duration) == SWAP_EVENTS["draw00"][:2] and swap[0].has_target_event
+    null = ds.build_session_channels(series["msynth_null_shuffle"], "null", ["draw02"], local=False, horizon=HORIZON)
+    assert null[0].origin == 6 and not null[0].control and not null[0].has_target_event
+    assert np.array_equal(null[0].target_changed, CHANGED)
+
+
+def test_channels_fail_fast_on_an_inconsistent_series() -> None:
+    good = make_series("msynth_swap_shuffle", 0)
+
+    def build(series: FakeSeries, local: bool = True, horizon: int = HORIZON) -> None:
+        ds.build_session_channels(series, "swap", None, local=local, horizon=horizon)
+
+    with pytest.raises(ValueError, match="target event"):                         # a local series must carry one
+        build(dataclasses.replace(good, events=pd.DataFrame()))
+    with pytest.raises(ValueError, match="target event"):                         # a global one must not
+        build(dataclasses.replace(good, controls={d: False for d in DRAWS}), local=False)
+    with pytest.raises(ValueError, match="contradicts control"):                  # control onset outside the horizon
+        build(dataclasses.replace(good, controls={d: True for d in DRAWS}))
+    with pytest.raises(ValueError, match="does not fit"):
+        build(dataclasses.replace(good, origins={**ORIGINS, "draw02": N_J - HORIZON + 1}))
+    with pytest.raises(ValueError, match="target_changed"):
+        build(dataclasses.replace(good, target_changed={d: CHANGED[:3] for d in DRAWS}))
+    shifted = good.trials.assign(t=good.trials["t"] + 0.5)
+    with pytest.raises(ValueError, match="column t is not tau"):
+        build(dataclasses.replace(good, trials=shifted))
+    null = make_series("msynth_null_shuffle", 0)
+    with pytest.raises(ValueError, match="control patient"):
+        ds.build_session_channels(dataclasses.replace(null, controls={d: True for d in DRAWS}), "null", None,
+                                  local=False, horizon=HORIZON)
 
 
 # -------------------------------------------------------------------------------------------------------------- cells
 def test_cells_identity_collapses_when_no_rule_binds(tmp_path: Path) -> None:
     cfg = ds.load_sessions_config(write_config(tmp_path))
-    channels = ds.build_session_channels(fake_series()[IMPLANTS[0]], "null", ["draw00"])
+    channels = ds.build_session_channels(fake_series()[IMPLANTS[0]], "null", ["draw00"], local=False, horizon=HORIZON)
     versions = {n: fake_version(cfg.row(n)["model"], cfg.row(n)["params"]) for n in cfg.rows}
     specs = ds.enumerate_session_cells(cfg, channels, versions)
-    assert len(specs) == 3 * 2 * 4
-    by = {(s.history, s.origin, s.row): s for s in specs}
-    for (h, j0) in [(0, 4), (0, 6), (1, 4), (1, 6)]:                               # 4, 6, 16, 18 points <= 20
-        a, b = by[(h, j0, "gp_static_latest")], by[(h, j0, "gp_static_stratified")]
+    assert len(specs) == 3 * 4 and {s.origin for s in specs} == {ORIGINS["draw00"]}
+    by = {(s.history, s.row): s for s in specs}
+    for h in (0, 1):                                                               # 4, 16 points <= 20
+        a, b = by[(h, "gp_static_latest")], by[(h, "gp_static_stratified")]
         assert a.identity == b.identity and "context_rule" not in a.identity and not a.rule_binds
-    for j0 in (4, 6):                                                              # 40, 42 points > 20: the rule binds
-        a, b = by[(3, j0, "gp_static_latest")], by[(3, j0, "gp_static_stratified")]
-        assert a.rule_binds and cell_key(a.identity) != cell_key(b.identity)
-        assert a.identity["context_rule"] == {"rule": "latest", "cap": CAP, "version": ds.CONTEXT_RULE_VERSION}
-        assert {k: v for k, v in a.identity.items() if k != "context_rule"} == \
-            {k: v for k, v in b.identity.items() if k != "context_rule"}
-        assert "context_rule" not in by[(3, j0, "gp_forget_plain")].identity       # no rule: the GP's own subsample
-    ident = by[(0, 4, "tabpfn_v2_5_t")].identity
+    a, b = by[(3, "gp_static_latest")], by[(3, "gp_static_stratified")]           # 40 points > 20: the rule binds
+    assert a.rule_binds and cell_key(a.identity) != cell_key(b.identity)
+    assert a.identity["context_rule"] == {"rule": "latest", "cap": CAP, "version": ds.CONTEXT_RULE_VERSION}
+    assert {k: v for k, v in a.identity.items() if k != "context_rule"} == \
+        {k: v for k, v in b.identity.items() if k != "context_rule"}
+    assert "context_rule" not in by[(3, "gp_forget_plain")].identity               # no rule: the GP's own subsample
+    ident = by[(0, "tabpfn_v2_5_t")].identity
     assert ident["data_cohort"].startswith(FAKE_COHORT + ":") and ident["stored_quantiles"] == pytest.approx([0.1, 0.9])
     assert ident["experiment"] == "drift_forecast_sessions" and ident["history"] == 0 and ident["origin"] == 4
-    assert "row" not in ident
+    assert ident["cache_version"] == ds.SESSIONS_CACHE_VERSION and "row" not in ident
     other = ds.cell_cohort({**BLOCK, "conditions": {**BLOCK["conditions"], "trend": {"type": "trend", "x": 1}}},
                            IMPLANTS[0])
     assert other == ident["data_cohort"]                                           # another condition's edit: same cell
 
 
-def test_contexts_targets_and_clock(fake_run: Any) -> None:
+def test_contexts_targets_and_time(fake_run: Any) -> None:
     cfg, log, _ = fake_run
     fits = [c for c in log if c[0] == "fit"]
     preds = [c for c in log if c[0] == "predict"]
-    # unique cells per channel: tabpfn 6 + gp_forget 6 + gp_static (4 shared + 2 x 2 binding) = 20; 2 implants x 2 draws
-    assert len(fits) == len(preds) == 4 * 20
+    # unique cells per channel: tabpfn 3 + gp_forget 3 + gp_static (2 shared + 2 binding) = 10; 3 implants x 2 draws
+    assert len(fits) == len(preds) == 6 * 10
     sizes = sorted({c[3].size for c in fits if c[1] == "tabpfn_v2_5_t"})
     assert sizes == [4, 6, 16, 18, 40, 42]                                         # h * 12 + j0: the full context
     assert max(c[3].size for c in fits if c[1] == "gp_static") == CAP
-    for _, _, _, t, _ in fits:                                                      # causal in clock time
-        assert t.max() < (N_S - 1) * SPACING + 6 * DURATION / N_J
-    for _, _, X, t in preds:                                                       # 4 targets, then the grid at t(S-1, j0)
-        assert X.shape[0] == 4 + N_E
-        j0 = round((t[4] - (N_S - 1) * SPACING) * N_J / DURATION)
-        assert np.allclose(t[:4], (N_S - 1) * SPACING + np.arange(j0, j0 + 4) * DURATION / N_J)
-        assert np.allclose(t[4:], (N_S - 1) * SPACING + j0 * DURATION / N_J)
+    assert max(c[3].max() for c in fits) < max(TAU0.values())                    # causal in tau
+    j0s = set()
+    for _, _, X, t in preds:                                                       # 4 targets, then the grid at tau(S-1, j0)
+        assert X.shape[0] == HORIZON + N_E
+        j0 = int(t[HORIZON] - (N_S - 1) * N_J)
+        j0s.add(j0)
+        assert np.array_equal(t[:HORIZON], (N_S - 1) * N_J + np.arange(j0, j0 + HORIZON))
+        assert np.all(t[HORIZON:] == (N_S - 1) * N_J + j0)
+    assert j0s == set(ORIGINS.values())
+    for _, _, _, t, _ in fits:                                                      # the context ends before its origin
+        assert t.max() < max(TAU0.values())
 
 
 def test_tables(fake_run: Any) -> None:
     cfg, _, t = fake_run
     obs, origins, grid = t["obs"], t["origins"], t["grid"]
-    n_cells = len(IMPLANTS) * len(DRAWS) * 3 * 2 * 4
-    assert len(origins) == n_cells and len(obs) == 4 * n_cells and len(grid) == N_E * n_cells
-    for col in ("condition", "muscle", "history", "origin", "row", "model", "context_rule", "rule_binds", "n_context",
-                "fit_s", "predict_s", "regret_true", "pick_drifted"):
+    n_cells = len(IMPLANTS) * len(DRAWS) * 3 * 4
+    assert len(origins) == n_cells and len(obs) == HORIZON * n_cells and len(grid) == N_E * n_cells
+    for col in ("condition", "muscle", "history", "j0", "row", "model", "context_rule", "rule_binds", "n_context",
+                "fit_s", "predict_s", "regret_true", "pick_drifted", "control", "onset", "duration", "progress_at_j0",
+                "complete_at_j0"):
         assert col in origins, col
-    for col in ("drifted", "mu", "mean_err", "exp_crps", "exp_log_score", "q_lo", "q_hi", "t", "steps_ahead"):
+    assert "origin" not in origins and "origin" not in obs
+    for col in ("drifted", "target_changed", "mu", "mean_err", "exp_crps", "exp_log_score", "q_lo", "q_hi", "t",
+                "steps_ahead", "j0"):
         assert col in obs, col
-    assert set(origins["condition"]) == {"null", "trend"}
+    assert set(origins["condition"]) == {"null", "trend", "swap"}
+    assert (origins.groupby("muscle")["j0"].unique().map(list).to_dict()
+            == {d: [j0] for d, j0 in ORIGINS.items()})                           # one j0 per patient, every condition
     assert (origins["regret_true"].between(0.0, 1.0)).all() and origins["n_context"].max() == 42
     binds = origins[origins["rule_binds"]]
     assert set(binds["history"]) == {3} and (binds["n_context"] == CAP).all() and (binds["n_context_full"] > CAP).all()
     shared = origins[(origins["row"].str.startswith("gp_static")) & ~origins["rule_binds"]]
-    pair = shared.pivot_table(index=["implant", "muscle", "history", "origin"], columns="row", values="crps_sum")
+    pair = shared.pivot_table(index=["implant", "muscle", "history", "j0"], columns="row", values="crps_sum")
     assert np.allclose(pair["gp_static_latest"], pair["gp_static_stratified"])  # one cell, two rows
     exp_drift = np.zeros(N_E, dtype=bool)
     exp_drift[::2] = True
     assert (obs["drifted"] == exp_drift[obs["electrode"]]).all()                  # drifted[S - 1, electrode]
-    assert (obs["steps_ahead"].between(1, 4)).all()
+    assert (obs["target_changed"] == CHANGED[obs["electrode"]]).all()             # target_changed[electrode]
+    assert (grid["target_changed"] == CHANGED[grid["electrode"]]).all()
+    assert (obs["steps_ahead"].between(1, HORIZON)).all()
     assert np.allclose(obs["mean_err"], obs["mean"] - obs["mu"])
+    # the target event: swap only; draw00 is half-way through its ramp at j0, draw02 is a control (not started)
+    glob = origins[origins["condition"] != "swap"]
+    assert not glob["control"].any() and glob[["onset", "duration", "progress_at_j0", "complete_at_j0"]].isna().all().all()
+    swap = origins[origins["condition"] == "swap"].groupby("muscle").first()
+    assert swap.loc["draw00", "progress_at_j0"] == pytest.approx(0.5) and not swap.loc["draw00", "control"]
+    assert swap.loc["draw00", "onset"] == 30.0 and swap.loc["draw00", "duration"] == 20.0
+    assert str(swap.loc["draw00", "complete_at_j0"]) == "False"
+    assert swap.loc["draw02", "control"] and swap.loc["draw02", "progress_at_j0"] == 0.0
 
 
 def test_rerun_hits_the_cache(tmp_path: Path) -> None:
@@ -319,5 +410,30 @@ def test_dry_run_counts_the_shared_cells(tmp_path: Path, capsys: pytest.CaptureF
     cfg = ds.load_sessions_config(write_config(tmp_path))
     assert run_fake(cfg, [], dry_run=True) is None
     out = capsys.readouterr().out
-    assert "gp_static_latest: 24 cells, 0 cached, 16 rule-free" in out
-    assert "cells: 96, unique cells: 80" in out
+    assert "gp_static_latest: 18 cells, 0 cached, 12 rule-free" in out
+    assert "cells: 72, unique cells: 60" in out
+
+
+# ------------------------------------------------------------------------------------- needs the real generator
+@pytest.mark.slow
+def test_the_real_block_passes_the_generator(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Integration with ``data/synthetic_drift_sessions.py`` (contract §3): the YAML block, cohort, time and origins.
+
+    Marked slow only so the routine suite never depends on the generator module's state; it builds no series.
+    """
+    from pfns4neurostim.data import synthetic_drift_sessions as gen
+
+    monkeypatch.setattr(ds, "sessions_module", lambda: gen)
+    cfg = ds.load_sessions_config(str(CONFIG))
+    gen.validate_sessions_block(cfg.block)
+    assert gen.COHORT == "synthetic-drift-sessions-2026-12-18"
+    assert ds.cell_cohort(cfg.block, "msynth_swap_shuffle").startswith(gen.COHORT + ":")
+    for implant in cfg.raw["implants"]:
+        assert cfg.block["conditions"][gen.condition_of(implant, cfg.block)]["type"] in (
+            "null", "swap", "local_migration", "fatigue", "trend", "baseline")
+    tau = gen.session_time(cfg.block)                                              # [S, J]
+    s, j = np.meshgrid(np.arange(17), np.arange(960), indexing="ij")
+    assert tau.shape == (17, 960) and np.array_equal(tau, (s * 960 + j).astype(float))
+    lo, hi = cfg.block["origin_range"]
+    origins = [gen.patient_origin(cfg.block, cfg.seed, d) for d in range(20)]
+    assert all(lo <= j0 <= hi for j0 in origins) and len(set(origins)) > 1

@@ -11,7 +11,7 @@ package (``docs/neural_drift/code/drpfn_neurostim/gp.py::SpatioTemporalGP`` with
 and two periodic kinds added for the multi-session synthetic benchmark (2026-12-17; not in the package):
 
 - ``periodic_fixed``   ``Scale(M52_ARD(x) * M12(t) * Periodic(t))``, period fixed to ``period`` (units of raw t, e.g.
-  24 h); because t is scaled to [0, 1] over the context, the period is converted to scaled units on every fit
+  960 stimulations = one session); because t is scaled to [0, 1] over the context, the period is converted to scaled units on every fit
   (``period / tscale``) and frozen (no gradient);
 - ``periodic_learned`` the same kernel, period learned by type-II ML from gpytorch's default initialisation (no hint).
 
