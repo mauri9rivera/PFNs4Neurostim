@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from linear_operator.utils.errors import NanError, NotPSDError
 
-from .exact_gp import DeepKernelGP, ExactGP
+from .exact_gp import GP_KERNELS, DeepKernelGP, ExactGP
 
 __all__ = ["GPSurrogate", "DeepKernelGPSurrogate", "NaiveGPSurrogate", "GP_OPTIMIZERS", "GP_DTYPES"]
 
@@ -148,7 +148,7 @@ def _psd_factor(cov: "torch.Tensor", psd_tolerance: float) -> "torch.Tensor":
 # ---------------------------------------------------------------------------
 
 class GPSurrogate:
-    """ExactGP (RBF kernel) wrapper conforming to the ``SurrogateModel`` protocol.
+    """ExactGP (ARD RBF or Matern-5/2 kernel) wrapper conforming to the ``SurrogateModel`` protocol.
 
     Trains kernel hyperparameters via marginal likelihood optimisation at each
     ``fit`` call.  ``predict`` returns the posterior mean and standard deviation
@@ -188,9 +188,12 @@ class GPSurrogate:
             two pathological ones were 2.7e-3 and 1.2e-4. A floor of 0.05 therefore binds on the
             degenerate fits and on nothing else. It is a guard, not a prior: it pulls nothing inside the
             allowed range.
+        kernel: Base kernel, one of :data:`~.exact_gp.GP_KERNELS`. ``'rbf'`` (default) is the historical kernel;
+            ``'matern52'`` is the Hyp A / B / C kernel since 2026-12-24. The float64 closed forms (``predict_frozen``,
+            ``posterior_covariance``, ``posterior_update`` and the ``predict_ts`` fallback) use the same kernel.
 
     Raises:
-        ValueError: If ``optimizer`` or ``dtype`` is not a recognised key, or ``n_restarts`` < 1.
+        ValueError: If ``optimizer``, ``dtype`` or ``kernel`` is not a recognised key, or ``n_restarts`` < 1.
     """
 
     def __init__(
@@ -206,7 +209,10 @@ class GPSurrogate:
         n_restarts: int = 1,
         restart_seed: int = 0,
         lengthscale_floor: float = 0.0,
+        kernel: str = 'rbf',
     ) -> None:
+        if kernel not in GP_KERNELS:
+            raise ValueError(f"kernel must be one of {GP_KERNELS}, got {kernel!r}.")
         if optimizer not in GP_OPTIMIZERS:
             raise ValueError(f"optimizer must be one of {GP_OPTIMIZERS}, got {optimizer!r}.")
         if dtype not in GP_DTYPES:
@@ -229,6 +235,7 @@ class GPSurrogate:
         self._n_restarts = n_restarts
         self._restart_seed = restart_seed
         self._lengthscale_floor = lengthscale_floor
+        self._kernel = kernel
         self._model: ExactGP | None = None
         self._likelihood: gpytorch.likelihoods.GaussianLikelihood | None = None
         self._train_X: np.ndarray | None = None   # [N, D] float64 context, for closed-form updates
@@ -251,7 +258,7 @@ class GPSurrogate:
         Returns:
             An initialised gpytorch ExactGP-derived model on the surrogate device.
         """
-        return ExactGP(train_x, train_y, likelihood).to(self._device)
+        return ExactGP(train_x, train_y, likelihood, kernel=self._kernel).to(self._device)
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> None:
         """Fit the GP hyperparameters by marginal likelihood, over ``n_restarts`` starts.
@@ -815,7 +822,7 @@ class GPSurrogate:
                 # Cholesky failed at every jitter (2026-11-18): the float32 posterior covariance of a fitted
                 # GP-MLL with long lengthscales loses K** - K*x K^-1 Kx* to cancellation and comes out
                 # indefinite (NHP M = 96: lambda_min -3.9e-3 against lambda_max 1.6). Redo the posterior in
-                # float64 closed form (the same RBF hyperparameters, predict_frozen / posterior_covariance)
+                # float64 closed form (the same kernel and hyperparameters, predict_frozen / posterior_covariance)
                 # and factor that; only its residual round-off is clipped (_psd_factor).
                 if hasattr(self._model, "feature_extractor"):
                     raise RuntimeError(
@@ -901,16 +908,17 @@ class GPSurrogate:
     # Closed-form conditioning (task #9, M10)
     # ------------------------------------------------------------------
     def hyperparameters(self) -> dict[str, Any]:
-        """Return the fitted hyperparameters of the stationary RBF GP.
+        """Return the fitted hyperparameters of the stationary GP.
 
         Returns:
-            ``{'lengthscale': [D] array, 'outputscale': float, 'noise': float,
-            'mean': float}`` in the (MinMax) input units the GP was fitted on.
+            ``{'kernel': str, 'lengthscale': [D] array, 'outputscale': float, 'noise': float,
+            'mean': float}`` in the (MinMax) input units the GP was fitted on; ``kernel`` names the base kernel
+            (:data:`~.exact_gp.GP_KERNELS`), which the closed forms dispatch on.
 
         Raises:
             RuntimeError: Before ``fit``.
             NotImplementedError: For a non-stationary (deep-kernel) GP, whose kernel
-                is not a plain RBF of the inputs.
+                is not a stationary function of the inputs.
         """
         if self._model is None or self._likelihood is None:
             raise RuntimeError("GPSurrogate.hyperparameters called before fit.")
@@ -923,6 +931,7 @@ class GPSurrogate:
             kernel = self._model.covar_module
             ls = kernel.base_kernel.lengthscale.detach().cpu().double().numpy().reshape(-1)  # [D]
             return {
+                "kernel": self._model.kernel,
                 "lengthscale": ls,
                 "outputscale": float(kernel.outputscale.detach().cpu()),
                 "noise": float(self._likelihood.noise.detach().cpu().reshape(-1)[0]),
@@ -957,6 +966,54 @@ class GPSurrogate:
                 sq[start:start + RBF_CHUNK_ROWS] = ((block[:, None, :] - b[None, :, :]) ** 2).sum(-1)
         return hp["outputscale"] * np.exp(-0.5 * np.maximum(sq, 0.0))
 
+    @staticmethod
+    def _matern52(A: np.ndarray, B: np.ndarray, hp: dict[str, Any]) -> np.ndarray:
+        """ARD Matern-5/2 prior covariance in float64.
+
+        The distances are always formed from direct differences (chunked), never from the
+        ``|a|^2 + |b|^2 - 2 a.b`` identity: Matern needs ``r`` itself, and the identity's cancellation at extreme
+        lengthscales gave an indefinite covariance (lambda_min -1.70 against lambda_max 26.4, 5d_rat, M = 2048;
+        measured 2026-12-22 with gpytorch's own kernel, which uses that identity).
+
+        Args:
+            A: Inputs, shape [P, D].
+            B: Inputs, shape [Q, D].
+            hp: Output of :meth:`hyperparameters`.
+
+        Returns:
+            ``outputscale * (1 + sqrt(5) r + 5 r^2 / 3) exp(-sqrt(5) r)`` with ``r = ||(a - b) / ell||``, shape [P, Q].
+        """
+        a = np.asarray(A, dtype=np.float64) / hp["lengthscale"]                    # [P, D]
+        b = np.asarray(B, dtype=np.float64) / hp["lengthscale"]                    # [Q, D]
+        r = np.empty((len(a), len(b)), dtype=np.float64)                           # [P, Q]
+        for start in range(0, len(a), RBF_CHUNK_ROWS):
+            block = a[start:start + RBF_CHUNK_ROWS]                                # [rows, D]
+            r[start:start + RBF_CHUNK_ROWS] = np.sqrt(((block[:, None, :] - b[None, :, :]) ** 2).sum(-1))
+        s5r = np.sqrt(5.0) * r                                                     # [P, Q]
+        return hp["outputscale"] * (1.0 + s5r + s5r ** 2 / 3.0) * np.exp(-s5r)
+
+    @classmethod
+    def _cov(cls, A: np.ndarray, B: np.ndarray, hp: dict[str, Any]) -> np.ndarray:
+        """Prior covariance of the fitted kernel (``hp['kernel']``) in float64, shape [P, Q].
+
+        Args:
+            A: Inputs, shape [P, D].
+            B: Inputs, shape [Q, D].
+            hp: Output of :meth:`hyperparameters`.
+
+        Returns:
+            ``k(A, B)``, shape [P, Q].
+
+        Raises:
+            ValueError: On a kernel without a closed form here.
+        """
+        kernel = hp["kernel"]
+        if kernel == "rbf":
+            return cls._rbf(A, B, hp)
+        if kernel == "matern52":
+            return cls._matern52(A, B, hp)
+        raise ValueError(f"No closed-form covariance for kernel {kernel!r}; expected one of {GP_KERNELS}.")
+
     @classmethod
     def _conditioned(
         cls, X_train: np.ndarray, y_train: np.ndarray, hp: dict[str, Any]
@@ -976,7 +1033,7 @@ class GPSurrogate:
             RuntimeError: If no jitter on :data:`CLOSED_FORM_JITTER_EXPONENTS` makes K factorisable.
         """
         n = len(X_train)
-        K = cls._rbf(X_train, X_train, hp) + hp["noise"] * np.eye(n)               # [N, N]
+        K = cls._cov(X_train, X_train, hp) + hp["noise"] * np.eye(n)               # [N, N]
         eye = np.eye(n)
         scale = float(np.mean(np.diagonal(K)))
         L = None
@@ -1037,7 +1094,7 @@ class GPSurrogate:
         Xt = self._train_X if X_train is None else np.asarray(X_train, dtype=np.float64)
         yt = self._train_y if y_train is None else np.asarray(y_train, dtype=np.float64)
         L, alpha = self._conditioned(Xt, yt, hp)
-        Kq = self._rbf(X, Xt, hp)                                   # [M, N]
+        Kq = self._cov(X, Xt, hp)                                   # [M, N]
         mean = hp["mean"] + Kq @ alpha                              # [M]
         v = np.linalg.solve(L, Kq.T)                                # [N, M]
         var = np.maximum(hp["outputscale"] - (v ** 2).sum(0), 0.0)  # [M] latent
@@ -1073,8 +1130,8 @@ class GPSurrogate:
         Xt = self._train_X if X_train is None else np.asarray(X_train, dtype=np.float64)
         yt = self._train_y if y_train is None else np.asarray(y_train, dtype=np.float64)
         L, _ = self._conditioned(Xt, yt, hp)
-        v = np.linalg.solve(L, self._rbf(Xt, X, hp))                  # [N, M]
-        return self._rbf(X, X, hp) - v.T @ v                          # [M, M]
+        v = np.linalg.solve(L, self._cov(Xt, X, hp))                  # [N, M]
+        return self._cov(X, X, hp) - v.T @ v                          # [M, M]
 
     def _fresh_copy(self) -> "GPSurrogate":
         """An unfitted surrogate with this one's configuration (for the refit arm)."""
@@ -1138,11 +1195,11 @@ class GPSurrogate:
         else:
             hp = self.hyperparameters()
             L, alpha = self._conditioned(self._train_X, self._train_y, hp)
-            Kqx = self._rbf(Q, self._train_X, hp)                   # [M, N]
-            Ksx = self._rbf(xs, self._train_X, hp)                  # [P, N]
+            Kqx = self._cov(Q, self._train_X, hp)                   # [M, N]
+            Ksx = self._cov(xs, self._train_X, hp)                  # [P, N]
             vq = np.linalg.solve(L, Kqx.T)                          # [N, M]
             vs = np.linalg.solve(L, Ksx.T)                          # [N, P]
-            k_qs = self._rbf(Q, xs, hp) - vq.T @ vs                 # [M, P] posterior cov
+            k_qs = self._cov(Q, xs, hp) - vq.T @ vs                 # [M, P] posterior cov
             k_ss = hp["outputscale"] - (vs ** 2).sum(0)             # [P]
             mu_s = hp["mean"] + Ksx @ alpha                         # [P]
             denom = k_ss + hp["noise"]                              # [P]
@@ -1221,9 +1278,10 @@ class NaiveGPSurrogate(GPSurrogate):
 
     Args:
         device: PyTorch device string ('cpu' or 'cuda').
-        lengthscale: Fixed RBF lengthscale applied to every input dimension (default: gpytorch's ln 2).
+        lengthscale: Fixed lengthscale applied to every input dimension (default: gpytorch's ln 2).
         outputscale: Fixed signal variance (scale-kernel output scale).
-        noise: Fixed Gaussian observation noise variance (default: ``GP_FIXED_NOISE``).
+        noise: Fixed Gaussian observation noise variance (default: ``GP_FIXED_NOISE``, chosen on the RBF kernel).
+        kernel: Base kernel, one of :data:`~.exact_gp.GP_KERNELS` (default ``'rbf'``).
     """
 
     def __init__(
@@ -1232,9 +1290,10 @@ class NaiveGPSurrogate(GPSurrogate):
         lengthscale: float = GPYTORCH_DEFAULT_HYPERPARAMETER,
         outputscale: float = 1.0,
         noise: float = GP_FIXED_NOISE,
+        kernel: str = 'rbf',
     ) -> None:
         # n_opt_steps=0 → fit() skips the optimisation loop entirely.
-        super().__init__(device=device, n_opt_steps=0)
+        super().__init__(device=device, n_opt_steps=0, kernel=kernel)
         self._lengthscale = lengthscale
         self._outputscale = outputscale
         self._noise = noise
@@ -1246,7 +1305,7 @@ class NaiveGPSurrogate(GPSurrogate):
         likelihood: "gpytorch.likelihoods.GaussianLikelihood",
     ) -> ExactGP:
         """Construct an :class:`ExactGP` with fixed (unoptimised) hyperparameters."""
-        model = ExactGP(train_x, train_y, likelihood).to(self._device)
+        model = ExactGP(train_x, train_y, likelihood, kernel=self._kernel).to(self._device)
         # Pin hyperparameters to the naive defaults; fit() runs 0 opt steps so
         # these values persist through prediction.
         with torch.no_grad():

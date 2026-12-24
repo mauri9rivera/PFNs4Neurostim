@@ -455,7 +455,8 @@ BAYES_UPDATE_DEFAULTS: dict[str, Any] = {
                  "b2": 1.0, "prune_mass": 1.0e-10, "chunk": 2048, "exact_max_components": 64, "sd_bins": 32},
     "gp_params": {"n_opt_steps": 50, "lr": 1.0, "optimizer": "lbfgs", "dtype": "float64", "noise_floor": 1.0e-3,
                   "n_restarts": 5, "lengthscale_floor": 0.05},
-    "fixed_gp_params": {"lengthscale": 0.6931471805599453, "outputscale": 1.0, "noise": 0.05},
+    # kernel: 'rbf' | 'matern52' (2026-12-24; the bayes_update config sets matern52, as Hyp A / B).
+    "fixed_gp_params": {"lengthscale": 0.6931471805599453, "outputscale": 1.0, "noise": 0.05, "kernel": "rbf"},
     # Omega-5: C(x', .) maps at ONE common anchor (the most central site unobserved in every exemplar context).
     # context_sizes: the t at which the exemplar is computed (null = every context size of the run). The anchor must be
     # unobserved in all of them, so a large t leaves only edge sites (t = 80 of 96 sites: one free site, on the edge).

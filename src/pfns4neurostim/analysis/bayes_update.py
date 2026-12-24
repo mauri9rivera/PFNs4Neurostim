@@ -1012,6 +1012,7 @@ class GPBayesEngine:
         exact_max_components: Forwarded to :class:`MixturePredictive` (exact CDF up to this many components).
         sd_bins: Forwarded to :class:`MixturePredictive` (log-SD bins of the binned CDF).
         name: Engine name.
+        kernel: Stationary part of the kernel: ``'rbf'`` (default) or ``'matern52'`` (Matern-5/2 ARD, 2026-12-24).
     """
 
     def __init__(
@@ -1028,7 +1029,11 @@ class GPBayesEngine:
         exact_max_components: int = 64,
         sd_bins: int = 32,
         name: str = "gp_bayes",
+        kernel: str = "rbf",
     ) -> None:
+        if kernel not in ("rbf", "matern52"):
+            raise ValueError(f"kernel must be 'rbf' or 'matern52', got {kernel!r}.")
+        self.kernel = kernel
         self.grid_spec = {"lengthscale": list(lengthscale), "outputscale": list(outputscale), "noise": list(noise)}
         self.b2 = float(b2)
         self.prune_mass = float(prune_mass)
@@ -1048,10 +1053,13 @@ class GPBayesEngine:
         return np.stack([m.reshape(-1) for m in mesh], axis=-1)                    # [Theta, D+2]
 
     def _kernel(self, A: np.ndarray, B: np.ndarray, theta: np.ndarray) -> np.ndarray:
-        """Prior covariance (ARD-RBF + constant) for every theta, shape [c, |A|, |B|]."""
+        """Prior covariance (ARD-RBF or ARD-Matern-5/2, plus constant) for every theta, shape [c, |A|, |B|]."""
         D = A.shape[1]
         diff2 = (A[:, None, :] - B[None, :, :]) ** 2                               # [a, b, D]
-        scaled = np.einsum("abd,cd->cab", diff2, 1.0 / theta[:, :D] ** 2)          # [c, a, b]
+        scaled = np.einsum("abd,cd->cab", diff2, 1.0 / theta[:, :D] ** 2)          # [c, a, b] = r^2
+        if self.kernel == "matern52":
+            s5r = np.sqrt(5.0 * np.maximum(scaled, 0.0))                           # [c, a, b]
+            return theta[:, D, None, None] * (1.0 + s5r + s5r ** 2 / 3.0) * np.exp(-s5r) + self.b2
         return theta[:, D, None, None] * np.exp(-0.5 * scaled) + self.b2
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> None:
@@ -1250,20 +1258,22 @@ class GPBayesEngine:
 
 
 class GPFixedEngine(GPBayesEngine):
-    """GP-fixed (ARD-free RBF, fixed hyperparameters, zero mean): GP-Bayes on a one-point grid with ``b^2 = 0``.
+    """GP-fixed (isotropic RBF or Matern-5/2, fixed hyperparameters, zero mean): GP-Bayes on a one-point grid, ``b^2 = 0``.
 
-    Identical to ``NaiveGPSurrogate`` with the same hyperparameters (tested), and closed form throughout.
+    Identical to ``NaiveGPSurrogate`` with the same hyperparameters and kernel (tested), and closed form throughout.
 
     Args:
-        lengthscale: RBF lengthscale (every dimension).
+        lengthscale: Lengthscale (every dimension).
         outputscale: Signal variance.
         noise: Noise variance.
         name: Engine name.
+        kernel: ``'rbf'`` (default) or ``'matern52'``.
     """
 
-    def __init__(self, lengthscale: float, outputscale: float, noise: float, name: str = "gp_fixed") -> None:
+    def __init__(self, lengthscale: float, outputscale: float, noise: float, name: str = "gp_fixed",
+                 kernel: str = "rbf") -> None:
         super().__init__((lengthscale, lengthscale, 1), (outputscale, outputscale, 1), (noise, noise, 1),
-                         b2=0.0, prune_mass=0.0, name=name)
+                         b2=0.0, prune_mass=0.0, name=name, kernel=kernel)
 
     def posterior_covariance(self, Q: np.ndarray) -> np.ndarray:
         """Exact latent posterior covariance ``k_C`` over ``Q``, shape [M, M]."""

@@ -51,6 +51,9 @@ class ModelSpec:
         version_fn: For a surrogate whose identity lives in a file named by its model params (a finetuned checkpoint):
             ``version_fn(params) -> version string`` that includes the file's weights hash. ``model_version(name,
             params)`` calls it; ``None`` for every other row, whose ``version`` is a fixed string.
+        version_requires_params: Whether ``model_version`` must be given params for a ``version_fn`` row. True for a
+            file-versioned row (no params, no checkpoint, no version); False for a row whose params only *refine* a
+            default version (the GPs' kernel / optimizer), so a call without params returns that default.
         notes: Short provenance note for tables and captions.
     """
 
@@ -63,6 +66,7 @@ class ModelSpec:
     native_policy: bool = False
     bar_acquisition: bool = False
     version_fn: Optional[Callable[[Mapping[str, Any]], str]] = None
+    version_requires_params: bool = True
     notes: str = ""
 
 
@@ -151,6 +155,8 @@ def _build_gp_mll(
     lr: float = 1.0,
     noise_floor: float = 1.0e-3,
     n_restarts: int = 5,
+    optimizer: str = "lbfgs",
+    kernel: str = "rbf",
     **kwargs: Any,
 ) -> Any:
     """Construct the MLL-tuned exact GP surrogate: a **converged** type-II maximum-likelihood fit.
@@ -172,17 +178,21 @@ def _build_gp_mll(
             sits on and where ``K + noise I`` stops factorising; dimensionless because the canonical online
             scaler puts y in [0, 1], so it transfers across datasets unchanged.
         n_restarts: Multi-start count; the best marginal likelihood among the *usable* starts is kept.
+        optimizer: ``'lbfgs'`` (this builder's default, the P0.10 fit) or ``'adam'`` (a fixed step budget). The config group
+            ``configs/model/gp_mll.yaml`` sets Adam, 100 steps at lr 0.08, one start since 2026-12-24 (project-wide; BED's
+            cache identity treats it as the earlier L-BFGS fit, see ``experiments.bed_reconstruction``).
+        kernel: Base kernel, ``'rbf'`` (default) or ``'matern52'``.
         **kwargs: Forwarded to ``GPSurrogate`` (``dtype``, tolerances, ``restart_seed``).
 
     Returns:
-        A ``GPSurrogate`` fitted by converged L-BFGS.
+        A ``GPSurrogate``.
     """
     from .gp.surrogates import GPSurrogate  # noqa: PLC0415 - gpytorch import, load on demand
 
     kwargs.setdefault("dtype", "float64")
     return GPSurrogate(
-        device=device, n_opt_steps=n_opt_steps, lr=lr, optimizer="lbfgs",
-        noise_floor=noise_floor, n_restarts=n_restarts, **kwargs,
+        device=device, n_opt_steps=n_opt_steps, lr=lr, optimizer=optimizer,
+        noise_floor=noise_floor, n_restarts=n_restarts, kernel=kernel, **kwargs,
     )
 
 
@@ -191,7 +201,7 @@ def _build_gp_naive(device: str = "cpu", **kwargs: Any) -> Any:
 
     Args:
         device: Torch device string.
-        **kwargs: ``lengthscale``, ``outputscale``, ``noise``.
+        **kwargs: ``lengthscale``, ``outputscale``, ``noise``, ``kernel``.
 
     Returns:
         A ``NaiveGPSurrogate``.
@@ -322,6 +332,54 @@ def _build_gp_oracle(device: str = "cpu", **kwargs: Any) -> Any:
     )
 
 
+#: Version strings of the GP rows before the kernel / optimizer became config params (2026-12-24). A GP row whose params
+#: leave both at the old defaults (RBF; L-BFGS for GP-MLL) keeps its string byte-identical, so its cached cells keep
+#: their keys (the BED runs, which stay on RBF + L-BFGS).
+GP_MLL_LEGACY_VERSION = ("gpytorch ExactGP (RBF), converged L-BFGS MLL, float64, 5 starts ranked by train-mode NLML, "
+                         "noise floor 1e-3")
+GP_NAIVE_LEGACY_VERSION = "gpytorch ExactGP (RBF), fixed hyperparameters (ln 2, 1.0, 0.05)"
+_GP_KERNEL_LABELS: dict[str, str] = {"rbf": "RBF", "matern52": "Matern-5/2 ARD"}
+
+
+def _gp_mll_version(params: Mapping[str, Any]) -> str:
+    """Version string of GP-MLL: the legacy string for RBF + L-BFGS, else one naming the kernel and the optimizer.
+
+    Args:
+        params: The model's config params (missing keys take :func:`_build_gp_mll`'s defaults).
+
+    Returns:
+        The version string.
+    """
+    kernel = str(params.get("kernel", "rbf"))
+    optimizer = str(params.get("optimizer", "lbfgs"))
+    if kernel == "rbf" and optimizer == "lbfgs":
+        return GP_MLL_LEGACY_VERSION
+    steps = int(params.get("n_opt_steps", 50))
+    lr = float(params.get("lr", 1.0))
+    fit = (f"Adam MLL, {steps} steps at lr {lr:g}" if optimizer == "adam"
+           else f"converged L-BFGS MLL (max_iter {steps})")
+    return (f"gpytorch ExactGP ({_GP_KERNEL_LABELS.get(kernel, kernel)}), {fit}, {params.get('dtype', 'float64')}, "
+            f"{int(params.get('n_restarts', 5))} start(s) ranked by train-mode NLML, "
+            f"noise floor {float(params.get('noise_floor', 1.0e-3)):g}")
+
+
+def _gp_naive_version(params: Mapping[str, Any]) -> str:
+    """Version string of GP-fixed: the legacy string for RBF, else one naming the kernel and the fixed values.
+
+    Args:
+        params: The model's config params.
+
+    Returns:
+        The version string.
+    """
+    kernel = str(params.get("kernel", "rbf"))
+    if kernel == "rbf":
+        return GP_NAIVE_LEGACY_VERSION
+    return (f"gpytorch ExactGP ({_GP_KERNEL_LABELS.get(kernel, kernel)}), fixed hyperparameters "
+            f"({float(params.get('lengthscale', 0.6931471805599453)):.4g}, {float(params.get('outputscale', 1.0)):g}, "
+            f"{float(params.get('noise', 0.05)):g})")
+
+
 MODEL_REGISTRY: dict[str, ModelSpec] = {
     "tabpfn_v2_5": ModelSpec(
         key="tabpfn_v2_5",
@@ -348,22 +406,27 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
     ),
     "gp_mll": ModelSpec(
         key="gp_mll",
-        version="gpytorch ExactGP (RBF), converged L-BFGS MLL, float64, 5 starts ranked by train-mode NLML, noise floor 1e-3",
+        version=GP_MLL_LEGACY_VERSION,
         family="gp",
         factory=_build_gp_mll,
+        version_fn=_gp_mll_version,
+        version_requires_params=False,
         supports=("ei", "ucb", "ts_marginal", "ts_joint"),
         notes=(
-            "Hyperparameters refit by marginal likelihood at every BO step, to convergence: strong-Wolfe "
-            "L-BFGS in float64, 5 starts, best marginal likelihood among the usable ones. No priors "
-            "(type-II ML, not MAP). Report `gp_fit_converged` and `gp_fit_degenerate` next to any claim "
-            "that rests on the GP being tuned (P0.10 / guardrail G1)."
+            "Hyperparameters refit by marginal likelihood at every BO step, float64, no priors (type-II ML, "
+            "not MAP). Default fit since 2026-12-24: Adam, 100 steps at lr 0.08, one start (was converged "
+            "strong-Wolfe L-BFGS, 5 starts, P0.10); the version string names kernel and optimizer. Report "
+            "`gp_fit_converged` and `gp_fit_degenerate` next to any claim that rests on the GP being tuned "
+            "(guardrail G1): Adam-100 is often not at the optimum."
         ),
     ),
     "gp_naive": ModelSpec(
         key="gp_naive",
-        version="gpytorch ExactGP (RBF), fixed hyperparameters (ln 2, 1.0, 0.05)",
+        version=GP_NAIVE_LEGACY_VERSION,
         family="gp",
         factory=_build_gp_naive,
+        version_fn=_gp_naive_version,
+        version_requires_params=False,
         supports=("ei", "ucb", "ts_marginal", "ts_joint"),
         notes="No tuning at all: gpytorch-default lengthscale ln 2, outputscale 1.0, noise 0.05 (2026-10-04; 10-03: noise ln 2; until 10-03: 0.2 / 1.0 / 0.01).",
     ),
@@ -600,6 +663,8 @@ def model_version(name: str, params: Optional[Mapping[str, Any]] = None) -> str:
     spec = MODEL_REGISTRY[name]
     if spec.version_fn is None:
         return spec.version
+    if params is None and not spec.version_requires_params:
+        return spec.version_fn({})
     if params is None:
         raise ValueError(f"The version of {name!r} depends on its model params (its checkpoint): "
                          f"call model_version({name!r}, params).")
@@ -620,7 +685,8 @@ def identity_params(name: str, params: Mapping[str, Any]) -> dict[str, Any]:
     Returns:
         A copy of ``params`` without the ``checkpoint`` path of a versioned-by-file row.
     """
-    drop = ("checkpoint",) if name in MODEL_REGISTRY and MODEL_REGISTRY[name].version_fn is not None else ()
+    spec = MODEL_REGISTRY.get(name)
+    drop = ("checkpoint",) if spec is not None and spec.version_fn is not None and spec.version_requires_params else ()
     return {k: v for k, v in params.items() if k not in drop}
 
 

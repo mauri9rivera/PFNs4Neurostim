@@ -55,7 +55,7 @@ from ..evaluation import shards as _shards
 from ..evaluation.bed_logging import BED_LOG_MODES, configure_bed_logging, device_banner
 from ..evaluation.cache import CellStore, cell_key
 from ..models.fantasy import GP_CLOSED_FORM_ESTIMATOR, GP_CLOSED_FORM_UNUSED_PARAMS, uses_gp_closed_form
-from ..models.registry import MODEL_REGISTRY, build_surrogate, identity_params, model_version
+from ..models.registry import GP_MLL_LEGACY_VERSION, MODEL_REGISTRY, build_surrogate, identity_params, model_version
 from ..seeding import rng_for, set_seed
 
 __all__ = ["TASK_BUILDERS", "run_path", "BedReconstructionConfig", "DesignCell", "load_bed_reconstruction_config", "build_tasks",
@@ -354,6 +354,27 @@ def _build(cfg: BedReconstructionConfig, key: str) -> Any:
     return build_surrogate(key, device=device, **params)
 
 
+#: BED's identity of GP-MLL on the RBF kernel ignores its optimizer settings (user, 2026-12-24). The default fit moved
+#: from converged L-BFGS (5 starts, max_iter 50, lr 1.0) to Adam (100 steps, lr 0.08, 1 start); a shadow test on a third
+#: of the hbMEP tasks (16 monopolar + 16 bipolar, 2 reps, random / max_variance_gp / eig_gp) found Adam's AUC of all-site
+#: nRMSE within 0.006 of L-BFGS's and never worse, so the cells computed with L-BFGS stay valid: every GP-MLL (RBF)
+#: identity is written with these optimizer values and the pre-switch version string, whatever the config says. The
+#: run's config.yaml still records the optimizer actually configured. A non-RBF kernel gets its own identity.
+#: To be revisited before publication (the user plans to rerun BED on the final configuration).
+BED_GP_OPTIMIZER_KEYS: tuple[str, ...] = ("optimizer", "n_opt_steps", "lr", "n_restarts")
+BED_GP_LEGACY_IDENTITY: dict[str, Any] = {"n_opt_steps": 50, "lr": 1.0, "n_restarts": 5}
+
+
+def _bed_gp_alias(key: str, params: Mapping[str, Any]) -> bool:
+    """Whether a model's BED identity takes the pre-2026-12-24 GP-MLL optimizer values (GP-MLL on the RBF kernel)."""
+    return key == "gp_mll" and str(params.get("kernel", "rbf")) == "rbf"
+
+
+def _bed_model_version(key: str, params: Mapping[str, Any]) -> str:
+    """Version string of a model in BED: the registry's, except GP-MLL (RBF), which keeps its pre-switch string."""
+    return GP_MLL_LEGACY_VERSION if _bed_gp_alias(key, params) else model_version(key, params)
+
+
 def _version(raw: Mapping[str, Any], key: str) -> str:
     """Version string of a reconstructor or design model, from a resolved config (``cfg.raw`` or the run's config.yaml).
 
@@ -361,12 +382,18 @@ def _version(raw: Mapping[str, Any], key: str) -> str:
     """
     if key in rc.BASELINE_RECONSTRUCTORS:
         return rc.BASELINE_RECONSTRUCTORS[key][0]
-    return model_version(key, _raw_model_params(raw, key))
+    return _bed_model_version(key, _raw_model_params(raw, key))
 
 
 def _identity_params(key: str, params: dict[str, Any]) -> dict[str, Any]:
-    """The params of a cache identity: everything that can change a result, without ``device`` (kept in its own key)."""
-    return {k: v for k, v in identity_params(key, params).items() if k != "device"}
+    """The params of a cache identity: everything that can change a result, without ``device`` (kept in its own key).
+
+    GP-MLL on the RBF kernel takes :data:`BED_GP_LEGACY_IDENTITY` in place of its optimizer settings (2026-12-24).
+    """
+    out = {k: v for k, v in identity_params(key, params).items() if k != "device"}
+    if _bed_gp_alias(key, params):
+        out = {k: v for k, v in out.items() if k not in BED_GP_OPTIMIZER_KEYS} | BED_GP_LEGACY_IDENTITY
+    return out
 
 
 @dataclass(frozen=True)
@@ -421,7 +448,7 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
     if d["kind"] == "level_greedy":
         params = _model_params(cfg, cell.model)
         identity.update({"rule": dict(d["rule"]), "design_model": cell.model,
-                         "design_model_version": model_version(cell.model, params),
+                         "design_model_version": _bed_model_version(cell.model, params),
                          "design_model_params": _identity_params(cell.model, params),
                          "device": params.get("device") or str(cfg.raw["device"]),
                          "online_y_scaler": cfg.raw["online_y_scaler"]})
@@ -430,7 +457,7 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
                      "n_init": int(cfg.raw["n_init"]), "rep": int(cell.rep), "design_model": cell.model})
     if cell.model is not None:
         params = _model_params(cfg, cell.model)
-        identity.update({"design_model_version": model_version(cell.model, params),
+        identity.update({"design_model_version": _bed_model_version(cell.model, params),
                          "design_model_params": _identity_params(cell.model, params),
                          "device": params.get("device") or str(cfg.raw["device"]),
                          "online_y_scaler": cfg.raw["online_y_scaler"]})
