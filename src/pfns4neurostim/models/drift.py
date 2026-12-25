@@ -81,9 +81,10 @@ DRIFT_PARAM_DEFAULTS: dict[str, dict[str, Any]] = {
     "gp_forget": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
     "persistence": {"n_hits": 3, "window": 320, "shrinkage": 1.0, "residual_horizon": 64},
     # synthetic drift v2 (2026-12-17): the forgetting kernel times a periodic one; the fixed row's period is one session
-    # of 960 stimulations (2026-12-18: no clock, the session is the only period left)
-    "gp_periodic_fixed": {"adam_steps": 100, "lr": 0.08, "max_context": 1500, "period_stimulations": 960},
-    "gp_periodic_learned": {"adam_steps": 100, "lr": 0.08, "max_context": 1500},
+    # of 960 stimulations (2026-12-18: no clock, the session is the only period left); context cap 2,500 points, the
+    # synthetic v2 cap (user, 2026-12-17), the only benchmark these rows run in
+    "gp_periodic_fixed": {"adam_steps": 100, "lr": 0.08, "max_context": 2500, "period_stimulations": 960},
+    "gp_periodic_learned": {"adam_steps": 100, "lr": 0.08, "max_context": 2500},
 }
 
 

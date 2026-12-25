@@ -147,7 +147,7 @@ def validate_sessions_block(block: Mapping[str, Any]) -> None
 def condition_of(implant: str, block: Mapping[str, Any]) -> str      # implant f"msynth_{condition}_{protocol}"
 def condition_block(block: Mapping[str, Any], condition: str) -> dict # per-condition cell stamp
 def session_time(block: Mapping[str, Any]) -> np.ndarray              # tau, float, shape [S, J] (replaces session_clock)
-def patient_origin(block: Mapping[str, Any], seed: int, d: int) -> int  # j0 of patient index d (stream above)
+def patient_origins(block: Mapping[str, Any], seed: int, d: int) -> dict[int, int]  # {target session: j0} (§5)
 def build_series(block, seed: int, conditions: Sequence[str] | None = None) -> dict[str, SyntheticSessionSeries]
 
 @dataclass(frozen=True, eq=False)
@@ -160,11 +160,13 @@ class SyntheticSessionSeries:
     noise: NoiseModel
     drifted: dict[str, np.ndarray]     # {muscle: bool [S, E]} vs the base map (global: all True; null: all False);
                                        # nearly all True late in local series: NOT the analysis split
-    target_changed: dict[str, np.ndarray]  # {muscle: bool [E]} signal at the horizon's last stimulation differs from
-                                       # the map at the target onset (local; global: all True; null: all False)
-    origins: dict[str, int]            # {muscle: j0}
-    controls: dict[str, bool]          # {muscle: onset inside the horizon}
-    events: pd.DataFrame               # muscle, kind, onset (tau), duration, is_target, territories, params (JSON:
+    target_changed: dict[str, dict[int, np.ndarray]]  # {muscle: {target session: bool [E]}} signal at the horizon's
+                                       # last stimulation differs from the map at that target event's onset (local;
+                                       # global: all True; null: all False)
+    origins: dict[str, dict[int, int]]     # {muscle: {target session: j0}}
+    controls: dict[str, dict[int, bool]]   # {muscle: {target session: onset inside the horizon}}
+    events: pd.DataFrame               # muscle, kind, onset (tau), duration, is_target, target_session (Int64, the
+                                       # target event's session, else missing), territories, params (JSON:
                                        # swap offsets / migration jumps, directions, exit, exit_realised, n_off_array),
                                        # best_moved_electrodes, max_ratio (post-event max / base max), tries
 ```
@@ -188,3 +190,26 @@ randomness `("sessions_condition", condition, d)`; order `("sessions_order", pro
 - Existing v1 synthetic and spinal `drift_forecast` cell identities stay byte-identical (keep the pinning test).
 - Config `configs/experiment/drift_forecast_sessions_synthetic.yaml`: header re-dated 2026-12-18, cohort above, tag
   `stage1`.
+
+## 5. Target sessions and phase 2 snapshots (user, 2026-12-20)
+
+- Block key `target_sessions` (strict, required): increasing session indices. Phase 1 = `[16]` (the series are bit-for-bit
+  those of the 2026-12-18 generator; checked against commit 3d2c69e on all six conditions x 20 patients). Phase 2 =
+  `[4, 8, 12, 16]`, config `configs/experiment/drift_forecast_sessions_snapshots.yaml`, tag `phase2-snapshots`, histories
+  `[0, 1, 4, 8, 16]`, a cell only when `h <= s`: 16 (s, h) pairs per patient x condition x row.
+- Origins: one `j0_s ~ U{origin_range}` per target session, scalar draws in order from `("sessions_origin", d)`;
+  matched across conditions.
+- Local conditions: one target event per target session, placed from its `j0_s` as in §1.2. A target event's onset must
+  be `>=` the later of the previous target event's completion and the previous target's horizon end (`tau(s', j0_s') +
+  horizon`), redrawn within `event_tries` (else the patient is replaced). Past events fill each gap with the renewal
+  process restarted from that bound; nothing is generated after the last target. Every target event carries the minimum
+  effect.
+- Controls: pair (kept position `p`, `k`-th target) is a control iff `(p + k * c + 1) % P == 0`, `P = round(1 /
+  control_share)`, `c = max(1, P // n_targets)`: a `1/P` share per target session, from distinct patients;
+  `n_targets <= P` is validated. One target reduces to §1.1.
+- Harness: one channel per (implant, muscle, target session); the identity gains `target_session` (cache version 3, so
+  phase-1 cells computed before 2026-12-20 are recomputed); context = sessions `s - h .. s - 1` + session-`s` trials with
+  `j < j0_s`; targets, grid, regret, `drifted` and `target_changed` at session `s`. Tables gain `target_session`.
+- Generator audit (2026-12-20, no model): migration keeps 20 of 31 draws (10 dropped on a target event's minimum
+  effect), swap 20 of 21; past events 0.36 (swap) / 0.42 (migration) per session against the declared 0.5, plus 0.25 target
+  events per session (see the phase-2 header, disclosure 8).

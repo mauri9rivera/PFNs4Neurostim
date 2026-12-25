@@ -1,0 +1,130 @@
+# Synthetic drift v2, phase 2 (snapshots): multi-session forecasting at several target sessions of one series (Hyp E,
+# task-plan Step 18; contract docs/synthetic_drift_v2_contract.md section 5). PRE-REGISTERED HEADER, dated 2026-12-20:
+# committed before the first reading of any phase-2 result; it fixes WHICH quantities are computed and the declared
+# defaults, nothing else. Phase 1 (drift_forecast_sessions_synthetic.yaml, target session 16 only) is unchanged and runs
+# separately.
+#
+# Nature. Descriptive only (log 2026-11-25, "pure diagnosis"): no margin, no tie rule, no verdict.
+#
+# What is computed. Everything of phase 1 (same G5 patients, noise, six conditions, 17 sessions x 960 stimulations, time =
+# tau = s * 960 + j, model rows, context rules, scores), with snapshots of the (target session x history) grid (user,
+# 2026-12-20): the target sessions are s in {4, 8, 12, 16} and the histories h in {0, 1, 4, 8, 16} with h <= s, so 16
+# (s, h) pairs per patient x condition x model row (s = 4: h 0 / 1 / 4; s = 8 and 12: h 0 / 1 / 4 / 8; s = 16: all five).
+# A cell forecasts the 64 stimulations j0_s .. j0_s + 63 of session s from every trial of sessions s - h .. s - 1 plus the
+# session-s trials with j < j0_s; later sessions never enter. Holding s fixed and varying h isolates the amount of history;
+# holding h fixed and varying s isolates the drift accumulated before the target (trend, swaps and migrations pile up).
+# Each cell carries target_session; everything else as phase 1 (per-target target_changed, control, onset, duration,
+# progress_at_j0, complete_at_j0). Data cohort synthetic-drift-sessions-2026-12-18 with this block's digest (which holds
+# target_sessions), tag phase2-snapshots.
+#
+# Primary measure per condition: as phase 1 (forecast scores for all six conditions; regret also for swap and migration).
+# Analysis splits: target session, history, control vs non-control, progress_at_j0; not drifted.
+#
+# Declared defaults (2026-12-20, agreed with the user, not tuned). Phase 1's, plus:
+#   - Origins: one j0_s ~ U{64, ..., 896} per target session, drawn independently per (patient, target session), matched
+#     across conditions (user: "new j0 per target session"). The first target session gets the draw phase 1 gives session
+#     16, so phase 1's series are reproduced bit for bit by target_sessions [16].
+#   - Target events (local conditions): one per target session (user), placed as in phase 1 from that session's j0_s.
+#     Events never overlap (user, 2026-12-18): a target event's onset must come after the previous target event has
+#     completed AND after the previous target's horizon has ended (redrawn up to event_tries times, else the patient is
+#     replaced); past events fill each gap with the renewal process, which restarts from that same bound, so no event
+#     starts inside a scored horizon. Every target event must move the noiseless best electrode >= 1 electrode.
+#   - Controls: 10 % of the (patient, target session) pairs (user): with P = 10 and c = P // 4 = 2, the pair (kept position
+#     p, k-th target) is a control iff (p + 2k + 1) % 10 == 0, i.e. 2 controls per target session, 8 distinct patients.
+#
+# Disclosures. (1)-(4) and (7) of phase 1's header hold. (2) here: TabPFN-2.5 conditions on up to 16 x 960 + 896 = 16,256
+# points, the GP rows on at most 2,500. (8) Generator-only audit of this design (2026-12-20, no model score read; 20 kept
+# patients per local condition): swap kept 20 of 21 draws (1 drop: too few territories); migration kept 20 of 31 (10 drops
+# on a target event: the minimum effect, now required four times per patient; 1 too few territories), so the kept
+# migration patients are selected for maps on which four successive migrations each move the best electrode. Past events
+# come at 0.36 (swap) and 0.42 (migration) per session against the declared 0.5, plus the 4 target events (0.25 per
+# session): the renewal process is paused while a target event runs and until its horizon ends, and is cut at each of the
+# four target onsets. Target-event durations and u match their declared distributions (median 68-370 per session against
+# 124; u mean 0.53-0.57 against 0.525); realised array exits 4.9 % (requested 5.8 %).
+experiment: drift_forecast_sessions
+implants: [msynth_null_shuffle, msynth_swap_shuffle, msynth_migration_shuffle, msynth_fatigue_shuffle, msynth_trend_shuffle,
+           msynth_baseline_shuffle]
+muscles: null            # null = every draw of the implant; a list of draw names splits a run
+output_root: output/neural-drift/drift-synthetic-sessions/forecast
+cells_root: output/cells
+tag: phase2-snapshots
+seed: 42
+device: cuda             # default device; model_devices overrides it per drift model key (recorded in each cell's identity)
+model_devices: {}
+accept_devices: [cuda, cpu]
+histories: [0, 1, 4, 8, 16]      # past sessions in the context; a cell exists only when h <= its target session
+horizon: 64                       # target stimulations j0 .. j0 + 63; must equal synthetic_sessions.horizon (validated)
+run_models: null
+models:                  # row -> {model: drift model key, context_rule: null | latest | stratified, params: build_drift_model}
+  tabpfn_v2_5_t: {model: tabpfn_v2_5_t, context_rule: null, params: {n_estimators: 8}}
+  gp_static_latest: {model: gp_static, context_rule: latest, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_static_stratified: {model: gp_static, context_rule: stratified, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_drift_latest: {model: gp_drift, context_rule: latest, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_drift_stratified: {model: gp_drift, context_rule: stratified, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_forget_latest: {model: gp_forget, context_rule: latest, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_forget_stratified: {model: gp_forget, context_rule: stratified, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_periodic_fixed_latest: {model: gp_periodic_fixed, context_rule: latest,
+                             params: {adam_steps: 100, lr: 0.08, max_context: 2500, period_stimulations: 960}}
+  gp_periodic_fixed_stratified: {model: gp_periodic_fixed, context_rule: stratified,
+                                 params: {adam_steps: 100, lr: 0.08, max_context: 2500, period_stimulations: 960}}
+  gp_periodic_learned_latest: {model: gp_periodic_learned, context_rule: latest,
+                               params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_periodic_learned_stratified: {model: gp_periodic_learned, context_rule: stratified,
+                                   params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+scores:
+  crps_levels: 1000
+  log_score_bins: 10
+  log_score_floor: 1.0e-12
+  pit_coverage: 0.8       # central interval stored for the bar rows (q_lo / q_hi)
+  expected_quantiles: 64  # quantiles of the true observation distribution of the expected-score quadrature
+synthetic_sessions:
+  n_draws: 20              # patients KEPT per condition
+  max_draws: 60            # draw indices a condition may try before it fails loudly
+  n_sessions: 17           # 16 past + 1 target (the last)
+  session_length: 960      # stimulations per session; tau = s * 960 + j
+  n_electrodes_side: 8
+  drifted_rtol: 1.0e-3        # drifted flag: |signal - base| > drifted_rtol * base at some stimulation of the session
+  protocols: [shuffle]
+  origin_range: [64, 896]          # j0 per target session, integer, inclusive; matched across conditions
+  horizon: 64                      # validated: origin_range[1] + horizon <= session_length
+  control_share: 0.1               # local conditions: onset inside the horizon
+  control_duration_range: [8, 64]  # controls: the change happens inside the horizon
+  target_sessions: [4, 8, 12, 16]  # snapshots of the (target session x history) grid (user, 2026-12-20)
+  generator:                 # prototype hyperparameters (peak_generators_prototype.py, G2 / G5), declared defaults
+    parents_range: [1, 2]
+    parent_region: [0.2, 0.8]          # extent fractions
+    peaks_poisson_mean: 8
+    peaks_min: 4
+    peak_scatter: 1.6                  # electrodes
+    peak_sd_range: [0.4, 1.0]          # electrodes
+    rotation_range: [0.0, 3.141592653589793]
+    amplitude_log_mean: 0.0
+    amplitude_log_sigma: 0.8
+    background_width: 2.5              # electrodes
+    background_fraction: 0.15
+    territories: true                  # false = G2 (no borders)
+    territory_count_range: [6, 10]
+    territory_region: [0.0, 1.0]       # extent fractions
+    gain_log_mean: 0.0
+    gain_log_sigma: 0.6
+    silent_probability: 0.3
+    silent_factor: 0.1
+    top_level_electrodes: 10           # the j = 0 map is scaled so its 10 strongest electrodes average 1
+  noise:                     # the A3 fit of 2026-12-07 (use_fitted_noise: true), copied here, 4 significant digits
+    sigma: 0.1949              # sigma_fit median_snr (amendment 2): synthetic null median SNR 12.02 dB = in-vivo median 12.03 dB
+    floor_sigma: 0.3266        # median floor_sigma
+    floor: 0.02806             # solved from the median floor_frac and the null maps' floor-electrode level (top electrodes = 1)
+    ppf_nodes: 32              # Gauss-Hermite nodes of the quantile function (matches Monte Carlo to < 0.5 %)
+    ppf_iterations: 40         # bisection halvings
+  conditions:
+    "null": {type: "null"}    # quoted: a bare null is YAML None
+    swap: {type: swap, share: 0.3333333333, min_territories: 2, event_rate: 0.5, duration_range: [8, 1920],
+           origin_u_range: [0.05, 1.0], origin_overshoot: 1.25, min_effect_electrodes: 1.0, activation_floor: 0.4,
+           event_tries: 16}
+    migration: {type: local_migration, share: 0.3333333333, min_territories: 2, event_rate: 0.5,
+                duration_range: [8, 1920], origin_u_range: [0.05, 1.0], origin_overshoot: 1.25,
+                jump_log_mean: 0.871, jump_log_sd: 0.592, direction_neighbours: 3, exit_share: 0.075,
+                min_effect_electrodes: 1.0, activation_floor: 0.4, event_tries: 16}
+    fatigue: {type: fatigue, depth_log2: 0.5, tau_stimulations: 320}
+    trend: {type: trend, total_log2: -0.75}
+    baseline: {type: baseline, sd_log2: 0.25}

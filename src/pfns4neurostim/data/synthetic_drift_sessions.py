@@ -17,19 +17,28 @@ sessions. Each condition of the ``synthetic_sessions:`` block applies one drift 
 - ``fatigue``, ``trend``, ``baseline`` (global): one log2 gain on every territory (fatigue within each session, reset at
   every session; trend linear in ``tau``; baseline one N(0, sd^2) offset per session).
 
-**Local events** follow a finite half-cosine ramp :func:`ramp_progress` from their onset over their full duration ``D ~
-LogUniform(duration_range)``, and their effects persist and accumulate. Past events form a sequential renewal process
-from ``tau = 0`` (onsets at ``event_rate`` per session); the **target event** is the last, placed from the patient's
-origin ``j0`` (:func:`patient_origin`): ``j0`` falls inside its transition, or, for a control patient, its onset falls
-inside the forecast horizon. Each event is accepted on an activation floor and (migration) an array-exit rule, and
-the target event also on a minimum effect, redrawn up to ``event_tries`` times; a patient with an event that cannot be accepted is dropped from that
-condition and replaced by the next draw index (v1 ``max_draws`` rule).
+**Target sessions** (``target_sessions``, contract 1.1): the sessions whose origins are forecast. Phase 1 has one, the
+last session; phase 2 (snapshots, user 2026-12-20) has several, e.g. ``[4, 8, 12, 16]``. Each target session ``s`` has
+its own origin ``j0_s`` (:func:`patient_origins`).
 
-**Seeding** per coordinate (:func:`~pfns4neurostim.seeding.rng_for`): base map ``("drift_synthetic_map", d)``, origin
-``("sessions_origin", d)`` (independent of the condition: matched origins), condition ``("sessions_condition", condition,
-d)``, delivery order ``("sessions_order", protocol, d, s)``, noise ``("sessions_noise", condition, protocol, d, s)``.
-Within a local condition stream every event's timing is drawn first (target, then the renewal process), then each event's
-territories and parameters in time order, so a retry never moves an event.
+**Local events** follow a finite half-cosine ramp :func:`ramp_progress` from their onset over their full duration ``D ~
+LogUniform(duration_range)``, and their effects persist and accumulate. Every target session gets one **target event**,
+placed from its origin: ``j0_s`` falls inside its transition, or, for a control (patient, target session) pair, its onset
+falls inside the forecast horizon. Events never overlap: a target event starts after the previous target event has
+completed and after the previous target's horizon has ended, and past events fill each gap with a sequential renewal
+process (onsets at ``event_rate`` per session), starting from ``tau = 0`` before the first target and from that same bound
+after each later one, so no past event starts inside a scored horizon. Each event is accepted on an activation floor and
+(migration) an array-exit rule, and every target event also on a minimum effect, redrawn up to ``event_tries`` times; a
+patient with an event that cannot be accepted is dropped from that condition and replaced by the next draw index (v1
+``max_draws`` rule).
+
+**Seeding** per coordinate (:func:`~pfns4neurostim.seeding.rng_for`): base map ``("drift_synthetic_map", d)``, origins
+``("sessions_origin", d)`` (one draw per target session in order; independent of the condition: matched origins),
+condition ``("sessions_condition", condition, d)``, delivery order ``("sessions_order", protocol, d, s)``, noise
+``("sessions_noise", condition, protocol, d, s)``. Within a local condition stream every event's timing is drawn first
+(every target event in order, then the renewal process of each gap in order), then each event's territories and
+parameters in time order, so a retry never moves an event. With a single target session (phase 1) the draws are those of
+the 2026-12-18 generator, so its series are unchanged.
 """
 from __future__ import annotations
 
@@ -72,7 +81,7 @@ __all__ = [
     "condition_of",
     "condition_block",
     "session_time",
-    "patient_origin",
+    "patient_origins",
     "is_control",
     "ramp_progress",
     "build_series",
@@ -86,19 +95,21 @@ _LOG = logging.getLogger(__name__)
 
 _BLOCK_KEYS: frozenset[str] = frozenset({
     "n_draws", "max_draws", "n_sessions", "session_length", "n_electrodes_side", "drifted_rtol", "protocols",
-    "origin_range", "horizon", "control_share", "control_duration_range", "generator", "noise", "conditions",
+    "origin_range", "horizon", "control_share", "control_duration_range", "target_sessions", "generator", "noise",
+    "conditions",
 })
 #: Block keys a cell's data depends on besides its own condition (:func:`condition_block`): the origin and control keys
 #: place the target event (and set ``origins`` / ``controls`` of every condition).
 _CELL_DATA_KEYS: tuple[str, ...] = ("generator", "noise", "n_sessions", "session_length", "n_electrodes_side",
-                                    "drifted_rtol", "origin_range", "horizon", "control_share", "control_duration_range")
+                                    "drifted_rtol", "origin_range", "horizon", "control_share", "control_duration_range",
+                                    "target_sessions")
 _LOCAL_KEYS: frozenset[str] = frozenset({
     "share", "min_territories", "event_rate", "duration_range", "origin_u_range", "origin_overshoot",
     "min_effect_electrodes", "activation_floor", "event_tries",
 })
 _MIGRATION_KEYS: frozenset[str] = frozenset({"jump_log_mean", "jump_log_sd", "direction_neighbours", "exit_share"})
-_EVENT_COLUMNS: tuple[str, ...] = ("muscle", "kind", "onset", "duration", "is_target", "territories", "params",
-                                   "best_moved_electrodes", "max_ratio", "tries")
+_EVENT_COLUMNS: tuple[str, ...] = ("muscle", "kind", "onset", "duration", "is_target", "target_session", "territories",
+                                   "params", "best_moved_electrodes", "max_ratio", "tries")
 #: Half an electrode pitch: the array extent is ``[min(xy) - 0.5, max(xy) + 0.5]`` per axis (each electrode owns the
 #: unit cell around it), so a peak is off the array once it leaves the cells of the edge electrodes (contract 1.2).
 _ARRAY_HALF_PITCH: float = 0.5
@@ -208,22 +219,31 @@ class PatientContext:
 
     Attributes:
         time: ``tau`` of every stimulation, shape [S, J] (:func:`session_time`).
-        j0: The patient's origin in the target session (:func:`patient_origin`).
-        control: Whether the target event's onset falls inside the horizon (local conditions only).
+        sessions: The target sessions, increasing.
+        j0s: The origin of each target session (:func:`patient_origins`), aligned with ``sessions``.
+        controls: Whether each target event's onset falls inside its horizon (local conditions only), aligned with
+            ``sessions``.
         horizon: Forecast horizon (stimulations).
         control_duration_range: ``[a, b]`` of a control target event's duration.
     """
 
     time: np.ndarray
-    j0: int
-    control: bool
+    sessions: tuple[int, ...]
+    j0s: tuple[int, ...]
+    controls: tuple[bool, ...]
     horizon: int
     control_duration_range: tuple[float, float]
 
-    @property
-    def tau0(self) -> int:
-        """``tau`` of the origin, ``(S - 1) * J + j0``."""
-        return int(self.time[-1, self.j0])
+    def tau0(self, k: int) -> int:
+        """``tau`` of the ``k``-th target's origin, ``sessions[k] * J + j0s[k]``.
+
+        Args:
+            k: Target index (position in ``sessions``).
+
+        Returns:
+            The origin's ``tau``.
+        """
+        return int(self.time[self.sessions[k], self.j0s[k]])
 
 
 @dataclass(frozen=True, eq=False)
@@ -233,12 +253,12 @@ class ConditionResult:
     Attributes:
         signal: Noiseless signal, shape [S, J, E].
         events: Event records (dicts with every :data:`_EVENT_COLUMNS` key but ``muscle``).
-        target_onset: Integer ``tau`` of the target event's onset (local conditions), else ``None``.
+        target_onsets: Integer ``tau`` of each target event's onset by target session (local conditions), else empty.
     """
 
     signal: np.ndarray
     events: list[dict[str, Any]]
-    target_onset: Optional[int]
+    target_onsets: dict[int, int]
 
 
 ConditionFn = Callable[[G5Draw, np.ndarray, Mapping[str, Any], PatientContext, np.random.Generator], ConditionResult]
@@ -335,8 +355,9 @@ def validate_sessions_block(block: Mapping[str, Any]) -> None:
         block: The block.
 
     Raises:
-        ValueError: On any unknown or missing key, an unknown condition type or protocol, an out-of-range value, or an
-            origin range whose last origin plus the horizon exceeds the session.
+        ValueError: On any unknown or missing key, an unknown condition type or protocol, an out-of-range value, an
+            origin range whose last origin plus the horizon exceeds the session, or target sessions that are not
+            increasing session indices (or more than the control rule can spread).
     """
     _exact(block, _BLOCK_KEYS, "")
     G5Params.from_config(block["generator"])
@@ -365,6 +386,16 @@ def validate_sessions_block(block: Mapping[str, Any]) -> None:
     if not 0.0 <= share <= 1.0:
         raise ValueError(f"synthetic_sessions.control_share must be in [0, 1], got {share}.")
     _pair(block["control_duration_range"], ".control_duration_range", 0.0, math.inf, open_low=True)
+    n_sessions = int(block["n_sessions"])
+    targets = block["target_sessions"]
+    if (not isinstance(targets, (list, tuple)) or not targets
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in targets)
+            or list(targets) != sorted(set(targets)) or targets[0] < 0 or targets[-1] > n_sessions - 1):
+        raise ValueError(f"synthetic_sessions.target_sessions must be a non-empty, strictly increasing list of session "
+                         f"indices in [0, {n_sessions - 1}], got {targets!r}.")
+    if share > 0.0 and len(targets) > max(1, int(round(1.0 / share))):
+        raise ValueError(f"synthetic_sessions: {len(targets)} target sessions exceed round(1 / control_share) = "
+                         f"{int(round(1.0 / share))}, so the control rule cannot give each target its own patients.")
     conditions = block["conditions"]
     if not isinstance(conditions, Mapping) or not conditions:
         raise ValueError("synthetic_sessions.conditions must be a non-empty mapping name -> {type, ...}.")
@@ -410,7 +441,7 @@ def condition_block(block: Mapping[str, Any], condition: str) -> dict[str, Any]:
 
     Returns:
         ``{generator, noise, n_sessions, session_length, n_electrodes_side, drifted_rtol, origin_range, horizon,
-        control_share, control_duration_range, condition: {name: spec}}``.
+        control_share, control_duration_range, target_sessions, condition: {name: spec}}``.
 
     Raises:
         ValueError: If the block has no such condition.
@@ -433,8 +464,11 @@ def session_time(block: Mapping[str, Any]) -> np.ndarray:
     return np.arange(n_sessions * n_stim, dtype=float).reshape(n_sessions, n_stim)               # [S, J]
 
 
-def patient_origin(block: Mapping[str, Any], seed: int, d: int) -> int:
-    """The origin ``j0 ~ U{origin_range}`` (inclusive) of patient index ``d``, the same in every condition.
+def patient_origins(block: Mapping[str, Any], seed: int, d: int) -> dict[int, int]:
+    """The origins ``j0_s ~ U{origin_range}`` (inclusive, independent) of patient index ``d``, the same in every condition.
+
+    One scalar draw per target session, in ``target_sessions`` order, from the stream ``("sessions_origin", d)``: the
+    first target session gets the draw phase 1 gave its only (last) session.
 
     Args:
         block: The ``synthetic_sessions:`` block.
@@ -442,19 +476,25 @@ def patient_origin(block: Mapping[str, Any], seed: int, d: int) -> int:
         d: Draw (patient) index.
 
     Returns:
-        ``j0``, a stimulation index of the target session.
+        ``{target session: j0}``.
     """
     low, high = (int(v) for v in block["origin_range"])
-    return int(rng_for("sessions_origin", d, base_seed=seed).integers(low, high + 1))
+    rng = rng_for("sessions_origin", d, base_seed=seed)
+    return {int(s): int(rng.integers(low, high + 1)) for s in block["target_sessions"]}
 
 
-def is_control(position: int, control_share: float) -> bool:
-    """Whether the kept patient at 0-based ``position`` of a local condition is a control (contract 1.1).
+def is_control(position: int, target: int, n_targets: int, control_share: float) -> bool:
+    """Whether (kept patient ``position``, ``target``-th target session) of a local condition is a control (contract 1.1).
 
-    Position ``p`` is a control iff ``(p + 1) % round(1 / control_share) == 0``; ``control_share = 0`` means none.
+    With ``P = round(1 / control_share)`` and ``c = max(1, P // n_targets)``, the pair is a control iff
+    ``(position + target * c + 1) % P == 0``: a ``1 / P`` share of the pairs, every target session getting the same
+    number of controls, each from different patients (the shift ``c`` moves them; ``n_targets <= P`` is validated). With
+    one target session this is phase 1's rule ``(position + 1) % P == 0``. ``control_share = 0`` means none.
 
     Args:
         position: 0-based position among the kept patients of the condition.
+        target: 0-based index of the target session.
+        n_targets: Number of target sessions.
         control_share: The block's ``control_share``.
 
     Returns:
@@ -462,7 +502,9 @@ def is_control(position: int, control_share: float) -> bool:
     """
     if control_share <= 0.0:
         return False
-    return (position + 1) % max(1, int(round(1.0 / control_share))) == 0
+    period = max(1, int(round(1.0 / control_share)))
+    shift = max(1, period // max(1, n_targets))
+    return (position + target * shift + 1) % period == 0
 
 
 def ramp_progress(tau: np.ndarray, onset: float, duration: float) -> np.ndarray:
@@ -514,7 +556,7 @@ def _condition_null(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: 
     Returns:
         The base map at every stimulation, no events.
     """
-    return ConditionResult(np.broadcast_to(evaluate(draw, xy), ctx.time.shape + (xy.shape[0],)).copy(), [], None)
+    return ConditionResult(np.broadcast_to(evaluate(draw, xy), ctx.time.shape + (xy.shape[0],)).copy(), [], {})
 
 
 def _condition_fatigue(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: PatientContext,
@@ -534,7 +576,7 @@ def _condition_fatigue(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ct
     j = np.arange(ctx.time.shape[1], dtype=float)                                              # [J]
     gain = -float(spec["depth_log2"]) * (1.0 - np.exp(-j / float(spec["tau_stimulations"])))   # [J]
     session = _uniform_gain(draw, xy, gain)                                                    # [J, E]
-    return ConditionResult(np.broadcast_to(session, ctx.time.shape + (xy.shape[0],)).copy(), [], None)
+    return ConditionResult(np.broadcast_to(session, ctx.time.shape + (xy.shape[0],)).copy(), [], {})
 
 
 def _condition_trend(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: PatientContext,
@@ -553,7 +595,7 @@ def _condition_trend(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx:
     """
     tau = ctx.time.reshape(-1)                                                                 # [T]
     gain = float(spec["total_log2"]) * (tau - tau[0]) / (tau[-1] - tau[0])                      # [T]
-    return ConditionResult(_uniform_gain(draw, xy, gain).reshape(ctx.time.shape + (xy.shape[0],)), [], None)
+    return ConditionResult(_uniform_gain(draw, xy, gain).reshape(ctx.time.shape + (xy.shape[0],)), [], {})
 
 
 def _condition_baseline(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: PatientContext,
@@ -575,10 +617,10 @@ def _condition_baseline(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], c
     signal = np.stack([_uniform_gain(draw, xy, np.full(n_stim, b)) for b in offsets])           # [S, J, E]
     every = tuple(range(draw.n_territories))
     events = [{"kind": "baseline", "onset": float(ctx.time[s, 0]), "duration": 0.0, "is_target": False,
-               "territories": every, "params": json.dumps({"log2_gain": float(b)}), "best_moved_electrodes": 0.0,
+               "target_session": None, "territories": every, "params": json.dumps({"log2_gain": float(b)}), "best_moved_electrodes": 0.0,
                "max_ratio": float(np.exp2(b)), "tries": 1}
               for s, b in enumerate(offsets)]
-    return ConditionResult(signal, events, None)
+    return ConditionResult(signal, events, {})
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -598,29 +640,35 @@ def _log_uniform(rng: np.random.Generator, low: float, high: float) -> float:
     return float(np.exp(rng.uniform(math.log(low), math.log(high))))
 
 
-def _target_timing(spec: Mapping[str, Any], ctx: PatientContext,
+def _target_timing(spec: Mapping[str, Any], ctx: PatientContext, k: int, earliest: float,
                    rng: np.random.Generator) -> tuple[int, float, dict[str, Any]]:
-    """Onset and duration of the target event (contract 1.2).
+    """Onset and duration of the ``k``-th target event (contract 1.2).
 
     Non-control: ``D ~ LogUniform(duration_range)``, ``u ~ U(origin_u_range)``, ``o = floor(tau0 - u * overshoot * D)``,
-    redrawn up to ``event_tries`` times until ``o >= 0``. Control: ``o = tau0 + U{0, ..., horizon - 1}`` and
-    ``D ~ LogUniform(control_duration_range)``.
+    redrawn up to ``event_tries`` times until ``o >= earliest``. Control: ``o = tau0 + U{0, ..., horizon - 1}`` and
+    ``D ~ LogUniform(control_duration_range)``, which must also satisfy ``o >= earliest``.
 
     Args:
         spec: Local condition spec.
         ctx: Patient context.
+        k: Target index (position in ``ctx.sessions``).
+        earliest: Earliest allowed onset: 0 for the first target, else the later of the previous target event's
+            completion and the end of the previous target's horizon (events never overlap).
         rng: Condition generator.
 
     Returns:
         ``(onset, duration, params)``; params record ``u`` or the control offset and the timing tries.
 
     Raises:
-        InfeasibleDraw: If no non-control draw gives ``o >= 0`` in ``event_tries`` tries.
+        InfeasibleDraw: If no draw gives ``o >= earliest`` (``event_tries`` tries for a non-control target).
     """
-    if ctx.control:
+    tau0 = ctx.tau0(k)
+    if ctx.controls[k]:
         offset = int(rng.integers(0, ctx.horizon))
         duration = _log_uniform(rng, *ctx.control_duration_range)
-        return ctx.tau0 + offset, duration, {"control_offset": offset, "timing_tries": 1}
+        if tau0 + offset < earliest:
+            raise InfeasibleDraw(f"control target onset {tau0 + offset} before {earliest} (session {ctx.sessions[k]})")
+        return tau0 + offset, duration, {"control_offset": offset, "timing_tries": 1}
     low, high = (float(v) for v in spec["duration_range"])
     u_low, u_high = (float(v) for v in spec["origin_u_range"])
     overshoot = float(spec["origin_overshoot"])
@@ -628,23 +676,24 @@ def _target_timing(spec: Mapping[str, Any], ctx: PatientContext,
     for attempt in range(tries):
         duration = _log_uniform(rng, low, high)
         u = float(rng.uniform(u_low, u_high))
-        onset = int(math.floor(ctx.tau0 - u * overshoot * duration))
-        if onset >= 0:
+        onset = int(math.floor(tau0 - u * overshoot * duration))
+        if onset >= earliest:
             return onset, duration, {"u": u, "timing_tries": attempt + 1}
-    raise InfeasibleDraw(f"target onset < 0 in {tries} tries (j0 = {ctx.j0})")
+    raise InfeasibleDraw(f"target onset < {earliest} in {tries} tries (session {ctx.sessions[k]}, j0 = {ctx.j0s[k]})")
 
 
-def _past_timings(spec: Mapping[str, Any], target_onset: int, n_stim: int,
+def _past_timings(spec: Mapping[str, Any], start: float, target_onset: int, n_stim: int,
                   rng: np.random.Generator) -> list[tuple[float, float]]:
-    """Past events: a sequential renewal process from ``tau = 0``, every event completing before the target onset.
+    """Past events of one gap: a sequential renewal process from ``start``, every event completing before the target onset.
 
-    The gap from the previous completion (or from 0) is ``Exponential(J / event_rate - E[D])``, so that onsets come at
-    ``event_rate`` per session; each event draws its own ``D ~ LogUniform(duration_range)``. The first event that would
-    not complete by ``target_onset`` is discarded and the process stops.
+    The gap from the previous completion (or from ``start``) is ``Exponential(J / event_rate - E[D])``, so that onsets
+    come at ``event_rate`` per session; each event draws its own ``D ~ LogUniform(duration_range)``. The first event that
+    would not complete by ``target_onset`` is discarded and the process stops.
 
     Args:
         spec: Local condition spec.
-        target_onset: Onset of the target event.
+        start: Start of the gap (0, or the bound after the previous target, see :func:`_target_timing`).
+        target_onset: Onset of the next target event.
         n_stim: ``J``.
         rng: Condition generator.
 
@@ -654,7 +703,7 @@ def _past_timings(spec: Mapping[str, Any], target_onset: int, n_stim: int,
     low, high = (float(v) for v in spec["duration_range"])
     mean_gap = n_stim / float(spec["event_rate"]) - _mean_log_uniform(low, high)
     out: list[tuple[float, float]] = []
-    free = 0.0
+    free = float(start)
     while True:
         onset = free + float(rng.exponential(mean_gap))
         duration = _log_uniform(rng, low, high)
@@ -907,12 +956,13 @@ def _accept_event(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], state: 
 
 def _condition_local(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: PatientContext,
                      rng: np.random.Generator) -> ConditionResult:
-    """A local condition (``swap`` or ``local_migration``): sequential persistent events ending with the target event.
+    """A local condition (``swap`` or ``local_migration``): sequential persistent events, one target event per target session.
 
-    Timing first (the target event from the origin rule, then the renewal process of past events), then each event's
-    territories and plan in time order on the map left by the previous events (:func:`_accept_event`). The signal is
-    the base map under ``sum_i c_i(tau) * delta_i`` (:func:`ramp_progress`): effects persist and accumulate, and a
-    transition running at a session's end continues at the next session's start.
+    Timing first (every target event in order from the origin rule, each starting after the previous target event and
+    the previous horizon; then the renewal process of each gap in order), then each event's territories and plan in time
+    order on the map left by the previous events (:func:`_accept_event`). The signal is the base map under
+    ``sum_i c_i(tau) * delta_i`` (:func:`ramp_progress`): effects persist and accumulate, and a transition running at a
+    session's end continues at the next session's start. Events after the last target are not generated.
 
     Args:
         draw: Base map.
@@ -922,15 +972,27 @@ def _condition_local(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx:
         rng: Condition generator.
 
     Returns:
-        The signal [S, J, E], the events (past ones then the target, in time order) and the target onset.
+        The signal [S, J, E], the events (in time order) and the target onsets by target session.
 
     Raises:
         InfeasibleDraw: Too few eligible territories, an infeasible target onset, or an event not accepted.
     """
     kind = str(spec["type"])
-    target_onset, target_duration, target_params = _target_timing(spec, ctx, rng)
-    timings = _past_timings(spec, target_onset, ctx.time.shape[1], rng)
-    timings.append((float(target_onset), target_duration))
+    n_stim = ctx.time.shape[1]
+    targets: list[tuple[int, float, dict[str, Any]]] = []
+    starts: list[float] = []
+    earliest = 0.0
+    for t_idx in range(len(ctx.sessions)):
+        onset, duration, params = _target_timing(spec, ctx, t_idx, earliest, rng)
+        targets.append((onset, duration, params))
+        starts.append(earliest)
+        earliest = max(onset + duration, float(ctx.tau0(t_idx) + ctx.horizon))
+    timings: list[tuple[float, float]] = []
+    target_of: dict[int, int] = {}                                                # event index -> target index
+    for t_idx, (onset, duration, _) in enumerate(targets):
+        timings.extend(_past_timings(spec, starts[t_idx], onset, n_stim, rng))
+        target_of[len(timings)] = t_idx
+        timings.append((float(onset), duration))
     candidates, k = _candidates(draw, xy, spec)
     base = evaluate(draw, xy)                                                                  # [E]
     zero = np.zeros(draw.n_territories) if kind == "swap" else np.zeros_like(draw.centres)    # [M] or [K, 2]
@@ -938,7 +1000,7 @@ def _condition_local(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx:
     deltas: list[np.ndarray] = []
     events: list[dict[str, Any]] = []
     for i, (onset, duration) in enumerate(timings):
-        target = i == len(timings) - 1
+        target = i in target_of
         try:
             chosen, delta, record = _accept_event(draw, xy, spec, state, candidates, k, float(base.max()), target, rng)
         except InfeasibleDraw as err:
@@ -946,13 +1008,14 @@ def _condition_local(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx:
         value = state.value + delta
         state = _LocalState(kind, value, _state_map(draw, xy, kind, value))
         deltas.append(delta)
-        params = {**record["params"], **(target_params if target else {})}
+        params = {**record["params"], **(targets[target_of[i]][2] if target else {})}
         events.append({"kind": kind, "onset": float(onset), "duration": float(duration), "is_target": target,
+                       "target_session": ctx.sessions[target_of[i]] if target else None,
                        "territories": tuple(int(c) for c in chosen), "params": json.dumps(params),
                        "best_moved_electrodes": float(record["best_moved_electrodes"]),
                        "max_ratio": float(record["max_ratio"]), "tries": int(record["tries"])})
     signal = _local_signal(draw, xy, kind, ctx.time, timings, deltas)                          # [S, J, E]
-    return ConditionResult(signal, events, target_onset)
+    return ConditionResult(signal, events, {ctx.sessions[t]: targets[t][0] for t in range(len(targets))})
 
 
 def _local_signal(draw: G5Draw, xy: np.ndarray, kind: str, time: np.ndarray, timings: Sequence[tuple[float, float]],
@@ -1018,11 +1081,14 @@ class SyntheticSessionSeries:
         drifted: Per muscle, bool [S, E]: the electrode's signal departs from the base map (relative tolerance
             ``drifted_rtol``) at some stimulation of session ``s``; all True under a global operation, all False under
             ``null``. Nearly all True late in a local series: **not** the analysis split.
-        target_changed: Per muscle, bool [E]: the signal at the horizon's last stimulation ``tau(S - 1, j0 + horizon - 1)``
-            departs (``drifted_rtol``) from the map at the target onset (local); all True (global), all False (null).
-        origins: Per muscle, the origin ``j0`` in the target session.
-        controls: Per muscle, whether the target onset lies inside the horizon (False outside local conditions).
-        events: ``muscle``, ``kind``, ``onset`` (``tau``), ``duration``, ``is_target``, ``territories`` (tuple of ints; the
+        target_changed: Per muscle and target session ``s``, bool [E]: the signal at the horizon's last stimulation
+            ``tau(s, j0_s + horizon - 1)`` departs (``drifted_rtol``) from the map at that target event's onset (local);
+            all True (global), all False (null).
+        origins: Per muscle, ``{target session: j0}``.
+        controls: Per muscle, ``{target session: whether that target onset lies inside its horizon}`` (False outside
+            local conditions).
+        events: ``muscle``, ``kind``, ``onset`` (``tau``), ``duration``, ``is_target``, ``target_session`` (the target
+            event's session, else missing), ``territories`` (tuple of ints; the
             cycle order for a swap), ``params`` (JSON: swap ``cycle`` / ``offsets_log2``; migration ``jumps``,
             ``directions``, ``targets``, ``exit``, ``exit_realised``, ``n_off_array``; the target's ``u`` or
             ``control_offset``), ``best_moved_electrodes``, ``max_ratio`` (post-event max / base max), ``tries``.
@@ -1035,9 +1101,9 @@ class SyntheticSessionSeries:
     truth: dict[str, np.ndarray]
     noise: NoiseModel
     drifted: dict[str, np.ndarray]
-    target_changed: dict[str, np.ndarray]
-    origins: dict[str, int]
-    controls: dict[str, bool]
+    target_changed: dict[str, dict[int, np.ndarray]]
+    origins: dict[str, dict[int, int]]
+    controls: dict[str, dict[int, bool]]
     events: pd.DataFrame
 
 
@@ -1059,8 +1125,8 @@ def _drifted(signal: np.ndarray, base: np.ndarray, scope: str, rtol: float) -> n
     return (np.abs(signal - base[None, None, :]) > rtol * base[None, None, :]).any(axis=1)   # [S, E]
 
 
-def _target_changed(result: ConditionResult, scope: str, ctx: PatientContext, rtol: float) -> np.ndarray:
-    """The ``target_changed`` flag of one patient (see :class:`SyntheticSessionSeries`).
+def _target_changed(result: ConditionResult, scope: str, ctx: PatientContext, rtol: float) -> dict[int, np.ndarray]:
+    """The ``target_changed`` flags of one patient, one per target session (see :class:`SyntheticSessionSeries`).
 
     Args:
         result: The realised patient.
@@ -1069,23 +1135,26 @@ def _target_changed(result: ConditionResult, scope: str, ctx: PatientContext, rt
         rtol: ``drifted_rtol``.
 
     Returns:
-        Bool, shape [E].
+        ``{target session: bool [E]}``.
     """
     n_elec = result.signal.shape[2]
     if scope != "local":
-        return np.full(n_elec, scope == "global")
+        return {s: np.full(n_elec, scope == "global") for s in ctx.sessions}
     flat = result.signal.reshape(-1, n_elec)                                                   # [T, E]
-    at_onset = flat[int(result.target_onset)]                                                  # [E]
-    at_end = flat[ctx.tau0 + ctx.horizon - 1]                                                  # [E]
-    return np.abs(at_end - at_onset) > rtol * at_onset
+    out: dict[int, np.ndarray] = {}
+    for t_idx, s in enumerate(ctx.sessions):
+        at_onset = flat[int(result.target_onsets[s])]                                          # [E]
+        at_end = flat[ctx.tau0(t_idx) + ctx.horizon - 1]                                       # [E]
+        out[s] = np.abs(at_end - at_onset) > rtol * at_onset
+    return out
 
 
 def _realise_draw(block: Mapping[str, Any], seed: int, condition: str, d: int, maps: dict[int, G5Draw],
-                  control: bool) -> Union[tuple[ConditionResult, PatientContext], str]:
+                  controls: tuple[bool, ...]) -> Union[tuple[ConditionResult, PatientContext], str]:
     """Realise draw index ``d`` under one condition.
 
-    A draw's realisation depends on ``(seed, condition, d, control)``; ``control`` comes from the draw's would-be kept
-    position, so a dropped draw passes its position to the next index.
+    A draw's realisation depends on ``(seed, condition, d, controls)``; ``controls`` (one per target session) come from
+    the draw's would-be kept position, so a dropped draw passes its position to the next index.
 
     Args:
         block: A validated ``synthetic_sessions:`` block.
@@ -1093,7 +1162,7 @@ def _realise_draw(block: Mapping[str, Any], seed: int, condition: str, d: int, m
         condition: Condition name.
         d: Draw index.
         maps: Cache of base maps by draw index (filled on the way, shared across conditions).
-        control: Whether this draw would be a control patient.
+        controls: Whether each target session of this draw would be a control.
 
     Returns:
         ``(result, context)`` for a feasible draw, else the reason it was dropped.
@@ -1104,8 +1173,10 @@ def _realise_draw(block: Mapping[str, Any], seed: int, condition: str, d: int, m
                           xy)
     spec = block["conditions"][condition]
     low, high = (float(v) for v in block["control_duration_range"])
-    ctx = PatientContext(time=session_time(block), j0=patient_origin(block, seed, d), control=control,
-                         horizon=int(block["horizon"]), control_duration_range=(low, high))
+    origins = patient_origins(block, seed, d)
+    sessions = tuple(int(s) for s in block["target_sessions"])
+    ctx = PatientContext(time=session_time(block), sessions=sessions, j0s=tuple(origins[s] for s in sessions),
+                         controls=controls, horizon=int(block["horizon"]), control_duration_range=(low, high))
     rng = rng_for("sessions_condition", condition, d, base_seed=seed)
     try:
         return CONDITION_TYPES[spec["type"]].fn(maps[d], xy, spec, ctx, rng), ctx
@@ -1120,8 +1191,8 @@ def build_series(
 
     Each condition keeps ``n_draws`` patients: draw indices are tried in order and an infeasible one (too few eligible
     territories, a target onset before 0, an event not accepted in ``event_tries`` tries) is dropped from that condition
-    only and replaced by the next index, up to ``max_draws``. In a local condition the kept patient at position ``p`` is
-    a control iff :func:`is_control`; a dropped draw leaves its position to the next index. A protocol only changes the
+    only and replaced by the next index, up to ``max_draws``. In a local condition the pair (kept patient at position
+    ``p``, target session) is a control iff :func:`is_control`; a dropped draw leaves its position to the next index. A protocol only changes the
     delivery order and the noise; the truth arrays are shared between the protocols of a condition.
 
     Args:
@@ -1148,6 +1219,7 @@ def build_series(
     n_draws, n_elec = int(block["n_draws"]), xy.shape[0]
     rtol, share = float(block["drifted_rtol"]), float(block["control_share"])
     protocols = list(block["protocols"])
+    sessions = tuple(int(s) for s in block["target_sessions"])
     session_idx = np.repeat(np.arange(n_sessions), n_stim)                                     # [S * J]
     j_idx = np.tile(np.arange(n_stim), n_sessions)                                             # [S * J]
     maps: dict[int, G5Draw] = {}
@@ -1156,15 +1228,16 @@ def build_series(
         scope = CONDITION_TYPES[block["conditions"][name]["type"]].scope
         truth: dict[str, np.ndarray] = {}
         drifted: dict[str, np.ndarray] = {}
-        changed: dict[str, np.ndarray] = {}
-        origins: dict[str, int] = {}
-        controls: dict[str, bool] = {}
+        changed: dict[str, dict[int, np.ndarray]] = {}
+        origins: dict[str, dict[int, int]] = {}
+        controls: dict[str, dict[int, bool]] = {}
         events: list[dict[str, Any]] = []
         frames: dict[str, list[pd.DataFrame]] = {p: [] for p in protocols}
         dropped: dict[int, str] = {}
         for d in range(int(block["max_draws"])):
-            control = scope == "local" and is_control(len(truth), share)
-            realised = _realise_draw(block, seed, name, d, maps, control)
+            flags = tuple(scope == "local" and is_control(len(truth), t, len(sessions), share)
+                          for t in range(len(sessions)))
+            realised = _realise_draw(block, seed, name, d, maps, flags)
             if isinstance(realised, str):
                 dropped[d] = realised
                 continue
@@ -1172,8 +1245,9 @@ def build_series(
             signal = result.signal                                                             # [S, J, E]
             muscle = f"draw{d:02d}"
             drifted[muscle] = _drifted(signal, evaluate(maps[d], xy), scope, rtol)              # [S, E]
-            changed[muscle] = _target_changed(result, scope, ctx, rtol)                         # [E]
-            origins[muscle], controls[muscle] = ctx.j0, control
+            changed[muscle] = _target_changed(result, scope, ctx, rtol)                         # {s: [E]}
+            origins[muscle] = dict(zip(ctx.sessions, ctx.j0s))
+            controls[muscle] = dict(zip(ctx.sessions, ctx.controls))
             events.extend({"muscle": muscle, **ev} for ev in result.events)
             truth[muscle] = noise.mean(signal)                                                 # [S, J, E]
             for protocol in protocols:
@@ -1199,6 +1273,7 @@ def build_series(
             _LOG.warning("synthetic drift sessions: condition %s dropped draws %s (replaced): %s", name,
                          sorted(dropped), dropped)
         events_df = pd.DataFrame(events, columns=list(_EVENT_COLUMNS))
+        events_df["target_session"] = events_df["target_session"].astype("Int64")
         for protocol in protocols:
             implant = f"msynth_{name}_{protocol}"
             out[implant] = SyntheticSessionSeries(

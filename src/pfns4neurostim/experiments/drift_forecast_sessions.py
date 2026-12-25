@@ -1,4 +1,4 @@
-"""Multi-session forecasts of the synthetic drift benchmark v2 (Hyp E, Step 18 Stage 1, phase 1; contract 2026-12-18).
+"""Multi-session forecasts of the synthetic drift benchmark v2 (Hyp E, Step 18; phase 1 2026-12-18, phase 2 2026-12-20).
 
 ::
 
@@ -7,18 +7,23 @@
     python -m pfns4neurostim drift_forecast_sessions --config configs/experiment/drift_forecast_sessions_synthetic.yaml --set synthetic_sessions.n_draws=1 histories=[0,1]
 
 The data are the series of ``data/synthetic_drift_sessions.py`` (``SyntheticSessionSeries``: ``S`` sessions of ``J``
-stimulations per patient, one channel per prior draw, exact truth ``E[y | x, t]``, one origin ``j0`` and one control flag
-per patient, per-electrode ``drifted`` / ``target_changed`` flags and the events table). There is **no clock**: time is the
-cumulative stimulation index ``tau = s * J + j`` (column ``t``, in stimulations), read by every model.
+stimulations per patient, one channel per prior draw, exact truth ``E[y | x, t]``, per target session one origin ``j0``,
+one control flag and per-electrode ``target_changed`` flags, per-session ``drifted`` flags and the events table). There
+is **no clock**: time is the cumulative stimulation index ``tau = s * J + j`` (column ``t``, in stimulations), read by
+every model.
 
-**Cells.** One cell = (implant, muscle, history ``h``, model row); the origin is the patient's own ``j0 =
-series.origins[muscle]`` (drawn independently of the condition, so matched across conditions). The target session is the
-last one, ``S - 1``. The context is every trial of sessions ``S - 1 - h .. S - 2`` plus the target-session trials with
-``j < j0``; the targets are the target-session trials with ``j0 <= j < j0 + horizon``; the electrode grid is forecast at
-``tau(S - 1, j0)``. Scores are those of the v1 synthetic run (``drift_forecast.fit_and_score``: CRPS, causal-bin log
-score, PIT, exact expected CRPS / log score under the known noise, mean error against ``mu``); per target the table also
-carries ``drifted[S - 1, electrode]`` and ``target_changed[electrode]``, and per cell the regret of the grid argmax against
-the true map at ``(S - 1, j0)``, the ``control`` flag and, for the local conditions, the target event's ``onset``,
+**Target sessions.** The block's ``target_sessions`` are forecast: phase 1 the last session only, phase 2 (snapshots,
+user 2026-12-20) several, e.g. ``[4, 8, 12, 16]``. A channel is one (implant, muscle, target session ``s``).
+
+**Cells.** One cell = (implant, muscle, target session ``s``, history ``h``, model row), for every configured ``h <= s``
+(a larger history is skipped: there are only ``s`` past sessions); the origin is the patient's own ``j0_s =
+series.origins[muscle][s]`` (drawn independently of the condition, so matched across conditions). The context is every
+trial of sessions ``s - h .. s - 1`` plus the session-``s`` trials with ``j < j0``; the targets are the session-``s``
+trials with ``j0 <= j < j0 + horizon``; the electrode grid is forecast at ``tau(s, j0)``. Later sessions never enter. Scores
+are those of the v1 synthetic run (``drift_forecast.fit_and_score``: CRPS, causal-bin log score, PIT, exact expected CRPS
+/ log score under the known noise, mean error against ``mu``); per target the table also carries ``drifted[s, electrode]``
+and ``target_changed[s][electrode]``, and per cell the regret of the grid argmax against the true map at ``(s, j0)``, the
+``control`` flag and, for the local conditions, that target session's target event's ``onset``,
 ``duration``, ramp progress ``progress_at_j0`` (the generator's ``ramp_progress``) and ``complete_at_j0``. The analysis splits on
 ``control`` and ``progress_at_j0``, not on ``drifted`` (nearly all True late in a local series). The causal log-score bins
 are always built from the **full** context, so every row of a coordinate is scored on the same bins whatever context it
@@ -38,7 +43,8 @@ When the full context is ``<= max_context`` no rule binds: the cell identity the
 of a model share one cached cell (computed once).
 
 **Cell identity:** cache version, experiment, data cohort (the generator's ``COHORT`` plus a digest of the implant's
-``condition_block``), implant, muscle, history, origin ``j0``, horizon, model key, version and params, the cell score settings,
+``condition_block``), implant, muscle, target session, history, origin ``j0``, horizon, model key, version and params, the
+cell score settings,
 the expected-score quadrature, the base seed and device, the stored quantile levels of bar rows, and, only when it binds,
 the context rule (rule, cap, version). Cached under ``<cells_root>/synthetic/drift_forecast_sessions/``.
 
@@ -88,8 +94,9 @@ __all__ = [
     "main",
 ]
 
-#: Bump to invalidate every cached multi-session cell (2: phase 1 of 2026-12-18, cells store ``target_changed``).
-SESSIONS_CACHE_VERSION: int = 2
+#: Bump to invalidate every cached multi-session cell (2: phase 1 of 2026-12-18, cells store ``target_changed``; 3:
+#: target sessions, 2026-12-20, the identity carries ``target_session``).
+SESSIONS_CACHE_VERSION: int = 3
 #: Context rules of the GP rows (contract §4).
 CONTEXT_RULES: tuple[str, ...] = ("latest", "stratified")
 #: Version of the context-rule implementation (in the identity of every cell whose rule binds).
@@ -248,7 +255,7 @@ def sessions_module() -> Any:
 
     Returns:
         The module; it provides ``COHORT``, ``validate_sessions_block``, ``condition_of``, ``condition_block``,
-        ``session_time``, ``patient_origin`` and ``build_series`` (contract §3).
+        ``session_time``, ``patient_origins`` and ``build_series`` (contract §3).
     """
     from ..data import synthetic_drift_sessions  # noqa: PLC0415 - lazy
 
@@ -288,7 +295,8 @@ class SessionChannel:
         target_changed: Whether each electrode's signal at the horizon's last stimulation differs from the map at the
             target onset (global: all True; null: all False), shape [E].
         noise: Observation model.
-        origin: The patient's origin ``j0`` in the target session.
+        target_session: The session ``s`` forecast.
+        origin: The patient's origin ``j0`` in session ``s``.
         control: Whether the target onset lies inside the horizon (local conditions; False elsewhere).
         onset: The target event's onset in stimulations (NaN without a target event: null and global conditions).
         duration: The target event's duration in stimulations (NaN without a target event).
@@ -304,6 +312,7 @@ class SessionChannel:
     drifted: np.ndarray
     target_changed: np.ndarray
     noise: "NoiseModel"
+    target_session: int
     origin: int
     control: bool
     onset: float
@@ -323,19 +332,21 @@ class SessionChannel:
         return bool(np.isfinite(self.onset))
 
 
-def _target_event(series: Any, muscle: str, local: bool) -> tuple[float, float]:
-    """``(onset, duration)`` of a channel's target event, NaN for a condition without one.
+def _target_event(series: Any, muscle: str, session: int, local: bool) -> tuple[float, float]:
+    """``(onset, duration)`` of a channel's target event in target session ``session``, NaN for a condition without one.
 
     Raises:
-        ValueError: If a local channel does not have exactly one target event, or a non-local one has any.
+        ValueError: If a local channel does not have exactly one target event for the session, or a non-local one has
+            any.
     """
     events = series.events
     if events is None or len(events) == 0:
         rows = pd.DataFrame(columns=["onset", "duration"])
     else:
-        rows = events[(events["muscle"] == muscle) & events["is_target"].astype(bool)]
+        rows = events[(events["muscle"] == muscle) & events["is_target"].astype(bool)
+                      & (events["target_session"] == session).fillna(False).astype(bool)]
     if len(rows) != (1 if local else 0):
-        raise ValueError(f"{series.implant}/{muscle}: {len(rows)} target event(s); a "
+        raise ValueError(f"{series.implant}/{muscle}: {len(rows)} target event(s) for session {session}; a "
                          f"{'local' if local else 'non-local'} condition has {1 if local else 0}")
     if not local:
         return float("nan"), float("nan")
@@ -359,14 +370,14 @@ def build_session_channels(
         horizon: Target stimulations per cell.
 
     Returns:
-        One :class:`SessionChannel` per kept draw, in file order.
+        One :class:`SessionChannel` per kept draw and target session, in file order then session order.
 
     Raises:
         ValueError: On an unknown draw, a truth / drifted / target_changed array of the wrong shape, a channel that does
             not deliver every stimulation of every session exactly once, a ``t`` column that is not ``session * J + j``,
             a ``mu`` column that is not ``truth[session, j, electrode]``, an origin whose horizon leaves the session, a
             target event missing (local) or present (otherwise), a control flag on a non-local condition, or a target
-            onset on the wrong side of ``tau(S - 1, j0)`` for the control flag.
+            onset on the wrong side of ``tau(s, j0)`` for the control flag.
     """
     wanted = list(series.emg_names) if muscles is None else list(muscles)
     unknown = [m for m in wanted if m not in series.emg_names]
@@ -378,11 +389,9 @@ def build_session_channels(
     for muscle in [m for m in series.emg_names if m in wanted]:
         truth = np.asarray(series.truth[muscle], dtype=float)                     # [S, J, E]
         drifted = np.asarray(series.drifted[muscle], dtype=bool)                  # [S, E]
-        changed = np.asarray(series.target_changed[muscle], dtype=bool)           # [E]
-        if (truth.ndim != 3 or truth.shape[2] != n_e or drifted.shape != (truth.shape[0], n_e)
-                or changed.shape != (n_e,)):
-            raise ValueError(f"{series.implant}/{muscle}: truth {truth.shape} / drifted {drifted.shape} / "
-                             f"target_changed {changed.shape} do not match [S, J, {n_e}] / [S, {n_e}] / [{n_e}]")
+        if truth.ndim != 3 or truth.shape[2] != n_e or drifted.shape != (truth.shape[0], n_e):
+            raise ValueError(f"{series.implant}/{muscle}: truth {truth.shape} / drifted {drifted.shape} do not match "
+                             f"[S, J, {n_e}] / [S, {n_e}]")
         df = (series.trials[series.trials["muscle"] == muscle].sort_values(["session", "j"]).reset_index(drop=True))
         s, j, e = (df[c].to_numpy(int) for c in ("session", "j", "electrode"))  # [N] each
         n_s, n_j = truth.shape[:2]
@@ -395,22 +404,32 @@ def build_session_channels(
         if not np.isfinite(truth).all() or not np.allclose(df["mu"].to_numpy(float), truth[s, j, e],
                                                             rtol=_TRUTH_RTOL, atol=0.0):
             raise ValueError(f"{series.implant}/{muscle}: non-finite truth, or mu is not truth[session, j, electrode]")
-        j0, control = series.origins[muscle], series.controls[muscle]
-        if (not isinstance(j0, (int, np.integer)) or isinstance(j0, bool) or not 0 <= int(j0)
-                or int(j0) + horizon > n_j):
-            raise ValueError(f"{series.implant}/{muscle}: origin {j0!r} + horizon {horizon} does not fit a session of "
-                             f"{n_j}")
-        j0, control = int(j0), bool(control)
-        if control and not local:
-            raise ValueError(f"{series.implant}/{muscle}: a control patient in the non-local condition {condition!r}")
-        onset, duration = _target_event(series, muscle, local)
-        tau0 = float((n_s - 1) * n_j + j0)                                        # tau(S - 1, j0)
-        if local and control != (tau0 <= onset < tau0 + horizon):
-            raise ValueError(f"{series.implant}/{muscle}: target onset {onset} vs tau(S - 1, j0) = {tau0} and horizon "
-                             f"{horizon} contradicts control = {control}")
         X = scale_xy(df[["p0", "p1"]].to_numpy(float), series.ch2xy)              # [N, 2]
-        out.append(SessionChannel(series.implant, condition, muscle, df, X, grid_X, truth, drifted, changed,
-                                  series.noise, j0, control, onset, duration))
+        origins, controls = series.origins[muscle], series.controls[muscle]
+        if set(origins) != set(controls) or set(origins) != set(series.target_changed[muscle]) or not origins:
+            raise ValueError(f"{series.implant}/{muscle}: origins / controls / target_changed name different target "
+                             f"sessions")
+        for session in sorted(origins):
+            where = f"{series.implant}/{muscle}/s={session}"
+            if not 0 <= int(session) < n_s:
+                raise ValueError(f"{where}: target session outside the {n_s} sessions")
+            changed = np.asarray(series.target_changed[muscle][session], dtype=bool)   # [E]
+            if changed.shape != (n_e,):
+                raise ValueError(f"{where}: target_changed {changed.shape} does not match [{n_e}]")
+            j0, control = origins[session], controls[session]
+            if (not isinstance(j0, (int, np.integer)) or isinstance(j0, bool) or not 0 <= int(j0)
+                    or int(j0) + horizon > n_j):
+                raise ValueError(f"{where}: origin {j0!r} + horizon {horizon} does not fit a session of {n_j}")
+            j0, control = int(j0), bool(control)
+            if control and not local:
+                raise ValueError(f"{where}: a control in the non-local condition {condition!r}")
+            onset, duration = _target_event(series, muscle, int(session), local)
+            tau0 = float(int(session) * n_j + j0)                                 # tau(s, j0)
+            if local and control != (tau0 <= onset < tau0 + horizon):
+                raise ValueError(f"{where}: target onset {onset} vs tau(s, j0) = {tau0} and horizon {horizon} "
+                                 f"contradicts control = {control}")
+            out.append(SessionChannel(series.implant, condition, muscle, df, X, grid_X, truth, drifted, changed,
+                                      series.noise, int(session), j0, control, onset, duration))
     return out
 
 
@@ -507,12 +526,13 @@ class SessionCellSpec:
 
     @property
     def label(self) -> str:
-        return f"{self.channel.implant}/{self.channel.muscle}/h={self.history}/j0={self.origin}/{self.row}"
+        return (f"{self.channel.implant}/{self.channel.muscle}/s={self.channel.target_session}/h={self.history}/"
+                f"j0={self.origin}/{self.row}")
 
 
 def _masks(ch: SessionChannel, history: int, origin: int, horizon: int) -> tuple[np.ndarray, np.ndarray]:
     """Boolean context and target masks over ``ch.trials``, each shape [N] (contract §4)."""
-    target = ch.n_sessions - 1
+    target = ch.target_session
     s, j = ch.trials["session"].to_numpy(int), ch.trials["j"].to_numpy(int)      # [N] each
     ctx = ((s >= target - history) & (s <= target - 1)) | ((s == target) & (j < origin))
     tgt = (s == target) & (j >= origin) & (j < origin + horizon)
@@ -524,7 +544,7 @@ def enumerate_session_cells(
 ) -> list[SessionCellSpec]:
     """Every cell of the run, in (channel, history, row) order, with its cache identity.
 
-    The origin of a cell is its channel's ``j0``. The identity is built from the row's **model** (key, version, params),
+    The origin of a cell is its channel's ``j0``; a history larger than the channel's target session is skipped. The identity is built from the row's **model** (key, version, params),
     never from the row name, and carries the context rule only when it binds, so two rule rows of one model share a cell
     whenever the context fits the cap.
 
@@ -545,9 +565,11 @@ def enumerate_session_cells(
     for ch in channels:
         j0 = ch.origin
         for h in cfg.raw["histories"]:
-            if h > ch.n_sessions - 1 or j0 + cfg.horizon > ch.session_length:
-                raise ValueError(f"{ch.implant}/{ch.muscle}: history {h} / origin {j0} + horizon {cfg.horizon} do "
-                                 f"not fit {ch.n_sessions} sessions of {ch.session_length}")
+            if h > ch.target_session:
+                continue                                                          # only s past sessions exist
+            if j0 + cfg.horizon > ch.session_length:
+                raise ValueError(f"{ch.implant}/{ch.muscle}: origin {j0} + horizon {cfg.horizon} does not fit a "
+                                 f"session of {ch.session_length}")
             n_full = int(_masks(ch, h, j0, cfg.horizon)[0].sum())
             for name in cfg.rows:
                 row = cfg.row(name)
@@ -559,6 +581,7 @@ def enumerate_session_cells(
                     "data_cohort": cohorts.setdefault(ch.implant, cell_cohort(cfg.block, ch.implant)),
                     "implant": ch.implant,
                     "muscle": ch.muscle,
+                    "target_session": int(ch.target_session),
                     "history": int(h),
                     "origin": int(j0),
                     "horizon": cfg.horizon,
@@ -593,22 +616,22 @@ def compute_session_cell(
         ``(payload, arrays)``: JSON scalars and fit diagnostics, and the per-target and per-electrode arrays.
 
     Raises:
-        RuntimeError: If the context reaches past ``tau(S - 1, j0)``, the targets are not the ``horizon`` stimulations
+        RuntimeError: If the context reaches past ``tau(s, j0)``, the targets are not the ``horizon`` stimulations
             from ``j0``, or a forecast / score is non-finite.
     """
     ch, h, j0 = spec.channel, spec.history, spec.origin
-    df, target = ch.trials, ch.n_sessions - 1
+    df, target = ch.trials, ch.target_session
     ctx, tgt = _masks(ch, h, j0, cfg.horizon)
     t_all = df["t"].to_numpy(float)                                               # [N] tau, stimulations
     s_all, j_all = df["session"].to_numpy(int), df["j"].to_numpy(int)             # [N]
     origin_row = np.flatnonzero((s_all == target) & (j_all == j0))
     if origin_row.size != 1:
         raise RuntimeError(f"{spec.label}: {origin_row.size} trials at (session {target}, j {j0}), expected one")
-    t_origin = float(t_all[origin_row[0]])                                        # tau(S - 1, j0): the grid's time
+    t_origin = float(t_all[origin_row[0]])                                        # tau(s, j0): the grid's time
     ctx_rows = np.flatnonzero(ctx)                                                # [Nc_full]
     if (ctx_rows.size != spec.n_context_full or (ctx_rows.size and t_all[ctx_rows].max() >= t_origin)
             or not np.array_equal(j_all[tgt], np.arange(j0, j0 + cfg.horizon))):
-        raise RuntimeError(f"{spec.label}: the context reaches tau(S - 1, j0) or the targets are not "
+        raise RuntimeError(f"{spec.label}: the context reaches tau(s, j0) or the targets are not "
                            f"j0 .. j0 + horizon - 1")
     rule_seed = None
     if spec.rule_binds:
@@ -655,7 +678,7 @@ def assemble_session_tables(
     Row, declared rule and ``rule_binds`` come from the spec (two rule rows may share one payload); the origin ``j0``,
     the control flag and the target event come from the channel; everything measured comes from the payload / arrays.
     The origins table carries, per cell, ``j0``, ``control`` and, for a channel with a target event (local conditions),
-    its ``onset`` and ``duration`` (stimulations), ``progress_at_j0 = c(tau(S - 1, j0))`` (the generator's ``ramp_progress``) and
+    its ``onset`` and ``duration`` (stimulations), ``progress_at_j0 = c(tau(s, j0))`` (the generator's ``ramp_progress``) and
     ``complete_at_j0``; these four are empty for the null and global conditions.
 
     Args:
@@ -669,7 +692,8 @@ def assemble_session_tables(
     obs_parts, origin_rows, grid_parts = [], [], []
     for spec, payload, arr in cells:
         ch = spec.channel
-        key = {"condition": ch.condition, "implant": ch.implant, "muscle": ch.muscle, "history": spec.history,
+        key = {"condition": ch.condition, "implant": ch.implant, "muscle": ch.muscle,
+               "target_session": ch.target_session, "history": spec.history,
                "j0": spec.origin, "row": spec.row, "model": spec.model, "context_rule": spec.context_rule,
                "rule_binds": spec.rule_binds}
         if ch.has_target_event:
@@ -689,7 +713,7 @@ def assemble_session_tables(
             "pit": arr["pit"], "outer": arr["outer"], "q_lo": q_lo, "q_hi": q_hi, "exp_crps": arr["exp_crps"],
             "exp_log_score": arr["exp_log_score"],
         }))
-        true_map = ch.truth[ch.n_sessions - 1, spec.origin]                       # [E] E[y | electrode, tau(S - 1, j0)]
+        true_map = ch.truth[ch.target_session, spec.origin]                       # [E] E[y | electrode, tau(s, j0)]
         grid_mean = np.asarray(arr["grid_mean"], dtype=float)                     # [E]
         pick, pick_true, regret, _ = electrode_choice(grid_mean, true_map)
         origin_rows.append({
@@ -701,12 +725,12 @@ def assemble_session_tables(
             "mean_exp_crps": float(np.mean(arr["exp_crps"])), "mean_log_score": float(np.mean(arr["log_score"])),
             "n_floor_binds": payload["n_floor_binds"], "pick": pick, "pick_true": pick_true,
             "best_true": int(np.argmax(true_map)), "regret_true": regret,
-            "pick_drifted": bool(ch.drifted[ch.n_sessions - 1, pick]),
+            "pick_drifted": bool(ch.drifted[ch.target_session, pick]),
             "fit_s": payload["fit_s"], "predict_s": payload["predict_s"], "wall_s": payload["wall_s"],
             "device": payload.get("device", spec.identity["device"]),
         })
         grid_parts.append(pd.DataFrame({**key, "electrode": np.arange(grid_mean.size), "grid_mean": grid_mean,
-                                        "truth": true_map, "drifted": ch.drifted[ch.n_sessions - 1],
+                                        "truth": true_map, "drifted": ch.drifted[ch.target_session],
                                         "target_changed": ch.target_changed}))
     return {"obs": pd.concat(obs_parts, ignore_index=True), "origins": pd.DataFrame(origin_rows),
             "grid": pd.concat(grid_parts, ignore_index=True)}

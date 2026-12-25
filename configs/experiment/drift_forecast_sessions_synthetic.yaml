@@ -128,6 +128,7 @@ synthetic_sessions:
   horizon: 64                      # validated: origin_range[1] + horizon <= session_length
   control_share: 0.1               # local conditions: onset inside the horizon
   control_duration_range: [8, 64]  # controls: the change happens inside the horizon
+  target_sessions: [16]            # the last session only (phase 1); phase 2 snapshots: drift_forecast_sessions_snapshots.yaml
   generator:                 # prototype hyperparameters (peak_generators_prototype.py, G2 / G5), declared defaults
     parents_range: [1, 2]
     parent_region: [0.2, 0.8]          # extent fractions

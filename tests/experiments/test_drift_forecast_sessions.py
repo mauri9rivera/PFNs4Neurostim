@@ -111,10 +111,18 @@ class FakeSeries:
     truth: dict[str, np.ndarray]
     noise: FakeNoise
     drifted: dict[str, np.ndarray]
-    target_changed: dict[str, np.ndarray]
-    origins: dict[str, int]
-    controls: dict[str, bool]
+    target_changed: dict[str, dict[int, np.ndarray]]
+    origins: dict[str, dict[int, int]]
+    controls: dict[str, dict[int, bool]]
     events: pd.DataFrame
+
+
+LAST = N_S - 1
+
+
+def _per_target(values: dict[str, Any], session: int = LAST) -> dict[str, dict[int, Any]]:
+    """Wrap a per-patient value as the generator's per-target-session mapping (one target session)."""
+    return {d: {session: v} for d, v in values.items()}
 
 
 def _events(implant: str) -> pd.DataFrame:
@@ -123,9 +131,13 @@ def _events(implant: str) -> pd.DataFrame:
         return pd.DataFrame()
     rows = []
     for d, (onset, duration, _) in SWAP_EVENTS.items():
-        rows.append({"muscle": d, "kind": "swap", "onset": 2.0, "duration": 8.0, "is_target": False})
-        rows.append({"muscle": d, "kind": "swap", "onset": onset, "duration": duration, "is_target": True})
-    return pd.DataFrame(rows)
+        rows.append({"muscle": d, "kind": "swap", "onset": 2.0, "duration": 8.0, "is_target": False,
+                     "target_session": None})
+        rows.append({"muscle": d, "kind": "swap", "onset": onset, "duration": duration, "is_target": True,
+                     "target_session": LAST})
+    frame = pd.DataFrame(rows)
+    frame["target_session"] = frame["target_session"].astype("Int64")
+    return frame
 
 
 def make_series(implant: str, seed: int) -> FakeSeries:
@@ -149,8 +161,9 @@ def make_series(implant: str, seed: int) -> FakeSeries:
         truth[d], flags[d] = truth_map, drifted
     trials = pd.concat(frames, ignore_index=True).sample(frac=1.0, random_state=seed)              # any row order
     controls = {d: local and SWAP_EVENTS[d][2] for d in DRAWS}
-    return FakeSeries(implant, DRAWS, GRID.copy(), trials, truth, noise, flags, {d: CHANGED.copy() for d in DRAWS},
-                      dict(ORIGINS), controls, _events(implant))
+    return FakeSeries(implant, DRAWS, GRID.copy(), trials, truth, noise, flags,
+                      _per_target({d: CHANGED.copy() for d in DRAWS}), _per_target(ORIGINS), _per_target(controls),
+                      _events(implant))
 
 
 def fake_series() -> dict[str, FakeSeries]:
@@ -294,20 +307,22 @@ def test_channels_fail_fast_on_an_inconsistent_series() -> None:
     with pytest.raises(ValueError, match="target event"):                         # a local series must carry one
         build(dataclasses.replace(good, events=pd.DataFrame()))
     with pytest.raises(ValueError, match="target event"):                         # a global one must not
-        build(dataclasses.replace(good, controls={d: False for d in DRAWS}), local=False)
+        build(dataclasses.replace(good, controls=_per_target({d: False for d in DRAWS})), local=False)
     with pytest.raises(ValueError, match="contradicts control"):                  # control onset outside the horizon
-        build(dataclasses.replace(good, controls={d: True for d in DRAWS}))
+        build(dataclasses.replace(good, controls=_per_target({d: True for d in DRAWS})))
     with pytest.raises(ValueError, match="does not fit"):
-        build(dataclasses.replace(good, origins={**ORIGINS, "draw02": N_J - HORIZON + 1}))
+        build(dataclasses.replace(good, origins=_per_target({**ORIGINS, "draw02": N_J - HORIZON + 1})))
     with pytest.raises(ValueError, match="target_changed"):
-        build(dataclasses.replace(good, target_changed={d: CHANGED[:3] for d in DRAWS}))
+        build(dataclasses.replace(good, target_changed=_per_target({d: CHANGED[:3] for d in DRAWS})))
+    with pytest.raises(ValueError, match="different target sessions"):
+        build(dataclasses.replace(good, origins=_per_target(ORIGINS, 1)))
     shifted = good.trials.assign(t=good.trials["t"] + 0.5)
     with pytest.raises(ValueError, match="column t is not tau"):
         build(dataclasses.replace(good, trials=shifted))
     null = make_series("msynth_null_shuffle", 0)
-    with pytest.raises(ValueError, match="control patient"):
-        ds.build_session_channels(dataclasses.replace(null, controls={d: True for d in DRAWS}), "null", None,
-                                  local=False, horizon=HORIZON)
+    with pytest.raises(ValueError, match="a control in the non-local"):
+        ds.build_session_channels(dataclasses.replace(null, controls=_per_target({d: True for d in DRAWS})), "null",
+                                  None, local=False, horizon=HORIZON)
 
 
 # -------------------------------------------------------------------------------------------------------------- cells
@@ -330,6 +345,7 @@ def test_cells_identity_collapses_when_no_rule_binds(tmp_path: Path) -> None:
     ident = by[(0, "tabpfn_v2_5_t")].identity
     assert ident["data_cohort"].startswith(FAKE_COHORT + ":") and ident["stored_quantiles"] == pytest.approx([0.1, 0.9])
     assert ident["experiment"] == "drift_forecast_sessions" and ident["history"] == 0 and ident["origin"] == 4
+    assert ident["target_session"] == LAST
     assert ident["cache_version"] == ds.SESSIONS_CACHE_VERSION and "row" not in ident
     other = ds.cell_cohort({**BLOCK, "conditions": {**BLOCK["conditions"], "trend": {"type": "trend", "x": 1}}},
                            IMPLANTS[0])
@@ -435,5 +451,39 @@ def test_the_real_block_passes_the_generator(monkeypatch: pytest.MonkeyPatch) ->
     s, j = np.meshgrid(np.arange(17), np.arange(960), indexing="ij")
     assert tau.shape == (17, 960) and np.array_equal(tau, (s * 960 + j).astype(float))
     lo, hi = cfg.block["origin_range"]
-    origins = [gen.patient_origin(cfg.block, cfg.seed, d) for d in range(20)]
+    assert cfg.block["target_sessions"] == [16]                                    # phase 1: the last session
+    origins = [gen.patient_origins(cfg.block, cfg.seed, d)[16] for d in range(20)]
     assert all(lo <= j0 <= hi for j0 in origins) and len(set(origins)) > 1
+
+
+# ------------------------------------------------------------------------------------------- several target sessions
+def _two_targets(implant: str = "msynth_null_shuffle") -> FakeSeries:
+    """The null fake series with target sessions 1 and 3 (origins 4 and 6)."""
+    base = make_series(implant, 0)
+    origins = {d: {1: 4, LAST: 6} for d in DRAWS}
+    return dataclasses.replace(base, origins=origins, controls={d: {1: False, LAST: False} for d in DRAWS},
+                               target_changed={d: {1: CHANGED.copy(), LAST: CHANGED.copy()} for d in DRAWS})
+
+
+def test_one_channel_per_target_session() -> None:
+    chans = ds.build_session_channels(_two_targets(), "null", None, local=False, horizon=HORIZON)
+    assert [(c.muscle, c.target_session, c.origin) for c in chans] == [
+        ("draw00", 1, 4), ("draw00", LAST, 6), ("draw02", 1, 4), ("draw02", LAST, 6)]
+
+
+def test_cells_skip_histories_beyond_the_target_session(tmp_path: Path) -> None:
+    cfg = ds.load_sessions_config(write_config(tmp_path))                          # histories 0 / 1 / 3
+    chans = ds.build_session_channels(_two_targets(), "null", ["draw00"], local=False, horizon=HORIZON)
+    versions = {n: fake_version(cfg.row(n)["model"], cfg.row(n)["params"]) for n in cfg.rows}
+    specs = ds.enumerate_session_cells(cfg, chans, versions)
+    pairs = sorted({(sp.channel.target_session, sp.history) for sp in specs})
+    assert pairs == [(1, 0), (1, 1), (LAST, 0), (LAST, 1), (LAST, 3)]               # h = 3 > s = 1 is skipped
+    early = next(sp for sp in specs if sp.channel.target_session == 1 and sp.history == 1)
+    late = next(sp for sp in specs if sp.channel.target_session == LAST and sp.history == 1
+                and sp.row == early.row)
+    assert early.identity["target_session"] == 1 and cell_key(early.identity) != cell_key(late.identity)
+    ctx, tgt = ds._masks(early.channel, 1, 4, HORIZON)
+    s_all, j_all = early.channel.trials["session"].to_numpy(), early.channel.trials["j"].to_numpy()
+    assert set(s_all[ctx]) == {0, 1} and (j_all[ctx & (s_all == 1)] < 4).all()      # session 0 + session 1 before j0
+    assert (s_all[tgt] == 1).all() and sorted(j_all[tgt]) == [4, 5, 6, 7]           # nothing after session 1
+    assert early.n_context_full == N_J + 4
