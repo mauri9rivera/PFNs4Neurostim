@@ -26,8 +26,8 @@ from scipy import stats
 from . import style
 
 __all__ = ["plot_error_curves", "target_reach", "plot_target_reach", "paired_differences",
-           "plot_paired_differences", "plot_calibration", "deployment_view", "plot_design_matrix", "design_display_label", "ReconSnapshot", "ReconIllustration",
-           "plot_reconstruction_illustration", "interval_z",
+           "plot_paired_differences", "plot_calibration", "deployment_view", "design_display_label",
+           "ReconSnapshot", "ReconIllustration", "plot_reconstruction_illustration", "interval_z",
            "response_reference", "as_percent_of_max", "elpd_differences", "plot_elpd", "plot_elpd_hbmep_style",
            "split_queried_trials", "plot_reconstruction_illustration_hbmep", "plot_reconstruction_illustration_models"]
 
@@ -126,8 +126,8 @@ def deployment_view(frame: pd.DataFrame) -> pd.DataFrame:
     """Rows a deployed experiment would produce: each model reconstructs from its OWN design (plus model-free designs).
 
     Keeps a row when the design has no design model (random, fixed P1) or its design model is the reconstructor. The
-    off-diagonal cells (one model's queries reconstructed by another) are dropped; they answer the decomposition
-    question (:func:`plot_design_matrix`), not the deployment one (user, 2026-11-29).
+    off-diagonal cells (one model's queries reconstructed by another) are dropped: they are not a deployed setting
+    (user, 2026-11-29). Only runs made with ``cross: true`` contain them.
     """
     model = frame["design_model"]
     keep = model.isna() | (model.astype(str) == "") | (model.astype(str) == frame["reconstructor"].astype(str))
@@ -274,41 +274,6 @@ def plot_calibration(steps: pd.DataFrame, readout: str, exclude: Sequence[str] =
     fig = plot_error_curves(act, act.iloc[0:0], readout, exclude, band=True)
     fig.axes[0].axhline(0.0, color=style.OUTLINE_COLOR, linewidth=style.REFERENCE_LINE_WIDTH, zorder=1)
     fig.axes[0].set_title(style.BED_CALIBRATION_TITLE, fontsize=style.FONT_SIZES["title"])
-    return fig
-
-
-def plot_design_matrix(cells: pd.DataFrame, metric: str, exclude: Sequence[str] = ()):
-    """Median ``metric`` (lower = better) of every design (rows) x reconstructor (columns), all cells (decomposition).
-
-    Reading it: along a row, which model reconstructs best from the same queries; down a column, whose queries suit
-    that reconstructor best; the diagonal (outlined) is the deployed setting. Active designs only.
-    """
-    act = cells[(cells["design_kind"] == "active") & ~cells["reconstructor"].isin(list(exclude))]
-    table = act.pivot_table(index="design_label", columns="reconstructor", values=metric, aggfunc="median")
-    cols = [r for r in _recons(act, exclude) if r in table.columns]
-    table = table[cols]
-    fig, ax = style.figure("onehalf", panel_aspect=len(table) / max(len(cols), 1), layout=style.LAYOUT_ENGINE)
-    values = table.to_numpy(dtype=float)                                       # [designs, reconstructors]
-    image = ax.imshow(values, cmap=style.SEQUENTIAL_CMAP, aspect="auto")
-    lo, hi = float(np.nanmin(values)), float(np.nanmax(values))
-    for i, label in enumerate(table.index):
-        for j, recon in enumerate(cols):
-            ax.text(j, i, f"{table.iloc[i, j]:.3f}", ha="center", va="center",
-                    fontsize=style.FONT_SIZES["annotation"],
-                    color=style.BED_MATRIX_TEXT_COLOR_LIGHT_CELL
-                    if hi > lo and (values[i, j] - lo) / (hi - lo) > style.BED_MATRIX_LIGHT_THRESHOLD
-                    else style.BED_MATRIX_TEXT_COLOR)
-            if label.partition(":")[2] == recon:
-                ax.add_patch(mpl.patches.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False,
-                                                   edgecolor=style.OUTLINE_COLOR, linewidth=style.LINE_WIDTH * 1.5))
-    ax.set_xticks(list(range(len(cols))))
-    ax.set_xticklabels([style.model_label(c) for c in cols])
-    ax.set_yticks(list(range(len(table))))
-    ax.set_yticklabels([design_display_label(lab) for lab in table.index])
-    ax.set_xlabel(style.BED_MATRIX_XLABEL)
-    ax.set_ylabel(style.BED_MATRIX_YLABEL)
-    fig.colorbar(image, ax=ax, label=style.axis_label(metric))
-    ax.set_title(style.BED_MATRIX_TITLE, fontsize=style.FONT_SIZES["title"])
     return fig
 
 

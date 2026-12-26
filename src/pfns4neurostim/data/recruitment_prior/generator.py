@@ -1,6 +1,6 @@
 """One synthetic recruitment-curve training task from the declared generator config (plan Step 3).
 
-Composes the Step 2 axes in the declared sampling order (``docs/recruitment_curve_finetuning/generator_spec.md``,
+Composes the Step 2 axes in the declared sampling order (``.research_assistant/docs/technical-notes/generator_spec.md``,
 "Sampling order for one task") into a :class:`CurveTask`. :mod:`.shards` writes many of them to disk.
 
 Public contract (what :mod:`.shards` codes against): :class:`CurveTask`, :data:`KnobValue`, :data:`SPLITS`,

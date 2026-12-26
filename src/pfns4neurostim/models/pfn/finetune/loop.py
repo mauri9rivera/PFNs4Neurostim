@@ -1,6 +1,6 @@
 """Single-pass meta-training of TabPFN-2.5 over the recruitment-curve shards (finetuning plan Step 5).
 
-Settings decided 2026-12-07: docs/recruitment_curve_finetuning/plan.md, Step 5, "Settled before the build".
+Settings decided 2026-12-07: .research_assistant/docs/ideas/recruitment-curve-finetuning/plan.md, Step 5, "Settled before the build".
 
 Design notes.
 

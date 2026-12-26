@@ -355,8 +355,7 @@ def test_end_to_end_tiny(tmp_path: Any, toy_builder: None) -> None:
     held = pd.read_csv(os.path.join(run_dir, "tables", "held_out.csv"))
     assert held.groupby("task_id").size().eq(7).all()
     for name in ("error_curves_rmse_norm_heldout", "target_reach_rmse_norm_heldout",
-                 "paired_difference_auc_rmse_norm_heldout", "calibration_sigma_spearman_heldout",
-                 "design_matrix_auc_rmse_norm_heldout"):
+                 "paired_difference_auc_rmse_norm_heldout", "calibration_sigma_spearman_heldout"):
         assert os.path.isfile(os.path.join(run_dir, "figures", f"{name}.svg")), name
     # a second run is served from the cache and gives identical tables
     store = CellStore(str(cfg.raw["cells_root"]))

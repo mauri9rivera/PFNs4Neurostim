@@ -1,6 +1,6 @@
 """Context size, context placement and query intensities of the recruitment-curve prior (plan Step 2).
 
-Spec: ``docs/recruitment_curve_finetuning/generator_spec.md`` Axes 7-9. The declared YAML is only read, never written;
+Spec: ``.research_assistant/docs/technical-notes/generator_spec.md`` Axes 7-9. The declared YAML is only read, never written;
 "off" switches are tested on deep copies.
 """
 from __future__ import annotations

@@ -1,6 +1,6 @@
 """Axis 5 of the recruitment-curve prior: Gamma noise on the rise plus an additive positive floor.
 
-Spec: ``docs/recruitment_curve_finetuning/generator_spec.md`` (Axis 5). Declared ranges:
+Spec: ``.research_assistant/docs/technical-notes/generator_spec.md`` (Axis 5). Declared ranges:
 ``configs/generator/recruitment_prior_mvp.yaml`` (``noise`` block).
 
 Model. For a noise-free mean ``mu`` (shape ``[n]``) and an offset ``g`` (the baseline of the curve), one trial is::

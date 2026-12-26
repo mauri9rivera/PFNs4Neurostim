@@ -1,5 +1,5 @@
 #!/bin/bash
-# Shared settings of the Step 7 jobs (finetuning plan, docs/recruitment_curve_finetuning/plan.md): sourced by
+# Shared settings of the Step 7 jobs (finetuning plan, .research_assistant/docs/ideas/recruitment-curve-finetuning/plan.md): sourced by
 # run_recruitment_{generate,finetune,evaluate}.sh and submit_recruitment_step7.sh, never run directly.
 #
 # The learning-rate sweep is declared in plan Step 5 "Settled before the build" (3.0e-7 / 1.0e-6 / 1.0e-5) and chosen on

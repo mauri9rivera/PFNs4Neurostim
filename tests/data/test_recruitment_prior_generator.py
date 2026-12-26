@@ -1,6 +1,6 @@
 """The recruitment-curve task generator (plan Step 3): contract, reproducibility, records, switches, flat flag, fail fast.
 
-Spec: ``docs/recruitment_curve_finetuning/generator_spec.md`` ("Sampling order for one task", "What is stored", "Tests
+Spec: ``.research_assistant/docs/technical-notes/generator_spec.md`` ("Sampling order for one task", "What is stored", "Tests
 the generator must pass"). The declared YAML is only read, never written; every variant is a deep copy.
 """
 from __future__ import annotations

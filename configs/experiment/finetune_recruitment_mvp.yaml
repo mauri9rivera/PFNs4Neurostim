@@ -1,7 +1,7 @@
 # Finetune TabPFN-2.5 on the synthetic recruitment-curve prior: minimal first version (plan Step 6, written 2026-12-08;
 # test set and evaluate block added for plan Step 7, 2026-12-08).
-# Hyp D exploratory arm; plan: docs/recruitment_curve_finetuning/plan.md (Steps 3, 5, 6, 7); settings: Step 5, "Settled
-# before the build" (decisions_2026-12-07.md, "Step 5").
+# Hyp D exploratory arm; plan: .research_assistant/docs/ideas/recruitment-curve-finetuning/plan.md (Steps 3, 5, 6, 7); settings: Step 5, "Settled
+# before the build" (research log 2026-12-07, "Step 5").
 #
 # Commands (one line each; --set takes dotted keys and refuses to invent one):
 #   python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_mvp.yaml

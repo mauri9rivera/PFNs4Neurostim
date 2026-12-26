@@ -14,19 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
 SPLIT = ["ninds_apb", "ninds_adm", "hbmep_monopolar", "hbmep_bipolar"]
 RC = "tabpfn_v2_5_rcft"
 #: Designs the finetuning overlays append, all driven by the RC row (user, 2026-12-10: no IMSE or EPIG for the RC row).
-RC_DESIGNS = ("max_variance_rcft", "max_entropy_rcft", "eig_rcft")
-
-
-def _strip_rc(raw: dict[str, Any]) -> dict[str, Any]:
-    """The overlay's resolved config with its RC additions and output root removed."""
-    out = copy.deepcopy(raw)
-    out.pop("output_root")
-    out["model_params"].pop(RC)
-    out["reconstructors"] = [r for r in out["reconstructors"] if r != RC]
-    out["designs"] = [d for d in out["designs"] if d["name"] not in RC_DESIGNS]
-    fit = out["figures"]["fit_summary"]
-    fit["paired_against"] = [r for r in fit["paired_against"] if r != RC]
-    return out
+RC_DESIGNS = ("max_variance_rcft", "max_entropy_rcft", "eig_mixture_rcft")
 
 
 def test_run_path_skips_a_null_condition() -> None:
@@ -35,19 +23,21 @@ def test_run_path_skips_a_null_condition() -> None:
 
 
 @pytest.mark.parametrize("ds", SPLIT)
-def test_plain_runs_never_show_the_finetuned_model_and_the_overlay_only_adds_it(ds: str) -> None:
+def test_the_two_trees_share_every_setting_and_no_model(ds: str) -> None:
     plain = br.load_bed_reconstruction_config(str(REPO / "configs" / "experiment" / f"bed_reconstruction_{ds}.yaml"))
     tuned = br.load_bed_reconstruction_config(
         str(REPO / "configs" / "experiment" / "finetuning" / f"bed_reconstruction_{ds}.yaml"))
     assert RC not in str(plain.raw)
     assert plain.raw["output_root"] == "output/bed/bed-reconstruction"
     assert tuned.raw["output_root"] == "output/bed/finetuning/bed-reconstruction"
-    assert RC in tuned.raw["reconstructors"]
-    assert [x["name"] for x in tuned.raw["designs"][-len(RC_DESIGNS):]] == list(RC_DESIGNS)   # appended, in order
-    assert all(x["models"] == [RC] for x in tuned.raw["designs"][-len(RC_DESIGNS):])
-    expected = copy.deepcopy(plain.raw)
-    expected.pop("output_root")
-    assert _strip_rc(tuned.raw) == expected                               # every other key is the plain run's
+    assert tuned.raw["reconstructors"] == [RC] and set(tuned.raw["model_params"]) == {RC}
+    assert [x["name"] for x in tuned.raw["designs"]] == ["random", *RC_DESIGNS]
+    assert all(x["models"] == [RC] for x in tuned.raw["designs"][1:])
+    assert tuned.raw["designs"][0] in plain.raw["designs"]                # the same shared random design
+    model_keys = {"output_root", "reconstructors", "designs", "model_params", "figures"}
+    assert {k: v for k, v in tuned.raw.items() if k not in model_keys} == {
+        k: v for k, v in plain.raw.items() if k not in model_keys}         # tasks, budget, seeds, scaling: identical
+    assert not plain.raw["cross"]
     assert plain.run_dir.replace(os.sep, "/").endswith(f"{plain.dataset}/{plain.raw['condition']}/baseline")
 
 

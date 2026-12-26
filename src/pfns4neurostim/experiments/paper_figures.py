@@ -544,10 +544,12 @@ _REPLAY_STEP_COLUMNS: tuple[str, ...] = ("task_id", "rep", "design", "design_lab
 _PAIRED_METRICS: tuple[str, ...] = ("r2", "nrmse")
 
 
-def _replay_steps(run_dir: str, readouts: Sequence[str]) -> pd.DataFrame:
-    """The columns of a run's ``steps.csv`` the replay figures read (the file is large; nothing else is loaded)."""
+def _replay_steps(run: str | Sequence[str], readouts: Sequence[str]) -> pd.DataFrame:
+    """The columns of the run(s)' ``steps.csv`` the replay figures read (the file is large; nothing else is loaded)."""
+    from .bed_reconstruction_figures import read_run_table  # noqa: PLC0415
+
     wanted = {*_REPLAY_STEP_COLUMNS, *readouts}
-    return pd.read_csv(os.path.join(run_dir, "tables", "steps.csv"), usecols=lambda c: c in wanted)
+    return read_run_table(run, "steps", usecols=lambda c: c in wanted)
 
 
 def _has_rows(steps: pd.DataFrame, reconstructor: str, design: str) -> bool:
@@ -555,7 +557,7 @@ def _has_rows(steps: pd.DataFrame, reconstructor: str, design: str) -> bool:
     return bool(((steps["reconstructor"] == reconstructor) & (steps["design"] == design)).any())
 
 
-def _note_absent(run_dir: str, reconstructor: str, design: str) -> None:
+def _note_absent(run_dir: str | Sequence[str], reconstructor: str, design: str) -> None:
     """Say, once per run and model, that a model's rows are not in the tables yet (the panel is then a placeholder)."""
     print(f"[paper_figures] {run_dir}: no {reconstructor} rows on design {design!r} yet; its panels are placeholders.",
           flush=True)
@@ -582,6 +584,8 @@ def _render_replay_random(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
     Returns:
         Written paths.
     """
+    from .bed_reconstruction_figures import read_run_table, run_list  # noqa: PLC0415
+
     blk, rc, base, design = cfg["random_design"], str(cfg["finetuned"]), str(cfg["untouched"]), None
     design = str(blk["design"])
     datasets, readouts = list(cfg["datasets"]), dict(blk["readouts"])
@@ -590,7 +594,7 @@ def _render_replay_random(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
     rows = fig.subfigures(4, 1, height_ratios=[float(h) for h in blk["row_heights"]])
     axes = [np.atleast_1d(row.subplots(1, len(datasets))) for row in rows]                   # [row][dataset]
     for j, d in enumerate(datasets):
-        run = str(d["run"])
+        run = run_list(d["run"])
         steps = _replay_steps(run, list(readouts.values()))
         have = _has_rows(steps, rc, design)
         if not have:
@@ -605,8 +609,8 @@ def _render_replay_random(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
                                               query_counts=[int(n) for n in blk["query_counts"]],
                                               n_boot=int(boot["n_boot"]), level=float(boot["level"]),
                                               seed=int(boot["seed"])) for m in _PAIRED_METRICS} if have else {}
-        elpd_path = os.path.join(run, "tables", "elpd.csv")
-        elpd = pd.read_csv(elpd_path) if os.path.exists(elpd_path) else None
+        has_table = all(os.path.exists(os.path.join(r, "tables", "elpd.csv")) for r in run)
+        elpd = read_run_table(run, "elpd") if has_table else None
         if have:
             P.draw_paired_median_difference(axes[2][j], tables, model=rc, other=base, level=float(boot["level"]))
         else:
@@ -664,6 +668,8 @@ def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], ou
     Returns:
         Written paths.
     """
+    from .bed_reconstruction_figures import read_run_table, run_list  # noqa: PLC0415
+
     datasets = list(cfg["datasets"])
     reach_cfg, ref_design = blk["reach"], str(blk["reference_design"])
     readouts = dict(blk["readouts"])
@@ -671,7 +677,7 @@ def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], ou
     rows = fig.subfigures(4, 1, height_ratios=[float(h) for h in blk["row_heights"]])
     axes = [np.atleast_1d(row.subplots(1, len(datasets))) for row in rows]                   # [row][dataset]
     for j, d in enumerate(datasets):
-        run = str(d["run"])
+        run = run_list(d["run"])
         steps = _replay_steps(run, list(readouts.values()))
         series, systems = [], []
         for spec in blk["systems"]:
@@ -712,7 +718,7 @@ def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], ou
             drawn = steps.merge(frame[["reconstructor", "design_label"]], on=["reconstructor", "design_label"])
             reach = reach_by_system(drawn, frame, str(reach_cfg["readout"]), tau, str(reach_cfg["crossing"]))
             P.draw_queries_reach(axes[2][j], reach, series, tau=tau, ylim=reach_cfg["ylim"])
-        elpd = pd.read_csv(os.path.join(run, "tables", "elpd.csv"))
+        elpd = read_run_table(run, "elpd")
         P.draw_elpd_by_system(axes[3][j], elpd_by_system(elpd, pd.DataFrame(systems), blk["elpd"]["fractions"]), series)
         if j:
             axes[0][j].set_ylabel("")
@@ -768,30 +774,30 @@ def render_hbmep_style_comparison(cfg: dict[str, Any], out_dir: str) -> list[str
         Written paths.
     """
     from ..visualization import bed_reconstruction as bviz  # noqa: PLC0415
-    from .bed_reconstruction_figures import write_illustrations  # noqa: PLC0415
+    from .bed_reconstruction_figures import (  # noqa: PLC0415
+        read_run_config, read_run_table, run_list, write_illustrations)
 
     S.apply_style()
     written: list[str] = []
     for d in cfg["datasets"]:
-        run = str(d["run"])
-        tables = os.path.join(run, "tables")
-        present = set(pd.read_csv(os.path.join(tables, "cells.csv"), usecols=["reconstructor"])["reconstructor"])
+        runs = run_list(d["run"])
+        run = runs[0]
+        resolved = read_run_config(runs)
+        present = set(resolved["reconstructors"])
         for model in [*cfg["elpd"]["rows"], *cfg["illustration"]["reconstructors"]]:
             if model not in present:
                 print(f"[paper_figures] {run}: no {model} rows yet; left out of the hbMEP-style figures.", flush=True)
         preview = os.path.join(run, "figures", str(cfg["preview_dir"]))
         elpd_blk = cfg["elpd"]
         fig = bviz.plot_elpd_hbmep_style(
-            pd.read_csv(os.path.join(tables, "elpd.csv")), rows=[m for m in elpd_blk["rows"] if m in present],
+            read_run_table(runs, "elpd"), rows=[m for m in elpd_blk["rows"] if m in present],
             snapshots=list(elpd_blk["snapshots"]), snapshot_key=str(elpd_blk["snapshot_key"]),
             group=str(elpd_blk["group"]), n_sem=float(elpd_blk["n_sem"]))
         written += S.save_figure(fig, preview, f"{cfg['name']}_elpd", formats=tuple(cfg["formats"]))
-        with open(os.path.join(run, "config.yaml"), encoding="utf-8") as fh:
-            resolved = yaml.safe_load(fh)
         block = {**cfg["illustration"],
                  "reconstructors": [m for m in cfg["illustration"]["reconstructors"] if m in present]}
         written += write_illustrations(run, resolved, block, tuple(cfg["formats"]),
-                                       out_dir=os.path.join(preview, str(cfg["examples_dir"])))
+                                       out_dir=os.path.join(preview, str(cfg["examples_dir"])), runs=runs)
     return written
 
 
@@ -819,26 +825,27 @@ def render_reconstructions_across_models(cfg: dict[str, Any], out_dir: str) -> l
     Raises:
         ValueError: If a dataset override names a key the illustration block does not have.
     """
-    from .bed_reconstruction_figures import write_illustrations  # noqa: PLC0415
+    from .bed_reconstruction_figures import (  # noqa: PLC0415
+        read_run_config, run_list, write_illustrations)
 
     S.apply_style()
     written: list[str] = []
     for d in cfg["datasets"]:
-        run = str(d["run"])
+        runs = run_list(d["run"])
+        run = runs[0]
         override = dict(d.get("illustration") or {})
         unknown = set(override) - set(cfg["illustration"])
         if unknown:
             raise ValueError(f"{run}: illustration override key(s) {sorted(unknown)} are not in the shared block.")
         block = {**cfg["illustration"], **override}
-        present = set(pd.read_csv(os.path.join(run, "tables", "cells.csv"), usecols=["reconstructor"])["reconstructor"])
+        resolved = read_run_config(runs)
+        present = set(resolved["reconstructors"])
         for model in block["reconstructors"]:
             if model not in present:
                 print(f"[paper_figures] {run}: no {model} rows; left out of the reconstruction gallery.", flush=True)
         block["reconstructors"] = [m for m in block["reconstructors"] if m in present]
-        with open(os.path.join(run, "config.yaml"), encoding="utf-8") as fh:
-            resolved = yaml.safe_load(fh)
         written += write_illustrations(run, resolved, block, tuple(cfg["formats"]),
-                                       out_dir=os.path.join(run, "figures", str(cfg["gallery_dir"])))
+                                       out_dir=os.path.join(run, "figures", str(cfg["gallery_dir"])), runs=runs)
     return written
 
 

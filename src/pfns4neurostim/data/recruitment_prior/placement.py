@@ -1,6 +1,6 @@
 """Axes 7, 8 and 9 of the recruitment-curve prior: context size, context placement and query intensities.
 
-Spec: ``docs/recruitment_curve_finetuning/generator_spec.md`` (Axes 7-9). Declared values:
+Spec: ``.research_assistant/docs/technical-notes/generator_spec.md`` (Axes 7-9). Declared values:
 ``configs/generator/recruitment_prior_mvp.yaml`` (``context_size``, ``placement``, ``query`` blocks).
 
 Every axis takes its option weights from the config, so an axis is switched off by giving one option weight 1.

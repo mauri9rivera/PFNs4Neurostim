@@ -22,7 +22,7 @@ RC, BASE, GP = "tabpfn_v2_5_rcft", "tabpfn_v2_5", "gp_mll"
 SYSTEMS = [(BASE, "random", "random", 0.0), (RC, "random", "random", 0.05), (GP, "random", "random", -0.1),
            (BASE, "max_variance", "max_variance:tabpfn_v2_5", 0.02), (RC, "max_variance_rcft", "max_variance_rcft:rcft", 0.07),
            (GP, "max_variance_gp", "max_variance_gp:gp_mll", -0.05),
-           (BASE, "eig", "eig:tabpfn_v2_5", 0.03), (RC, "eig_rcft", "eig_rcft:rcft", 0.08), (GP, "eig_gp", "eig_gp:gp_mll", -0.04),
+           (BASE, "eig_mixture", "eig_mixture:tabpfn_v2_5", 0.03), (RC, "eig_mixture_rcft", "eig_mixture_rcft:rcft", 0.08), (GP, "eig_gp", "eig_gp:gp_mll", -0.04),
            (BASE, "max_entropy", "max_entropy:tabpfn_v2_5", 0.01), (RC, "max_entropy_rcft", "max_entropy_rcft:rcft", 0.06)]
 
 
@@ -69,7 +69,7 @@ def test_the_real_replay_config_loads_and_writes_svg_only() -> None:
     cfg = pf.load_paper_config(str(REPO / "configs" / "paper" / "finetuned_tabpfn_real_replay.yaml"))
     assert cfg["formats"] == ["svg"] and len(cfg["datasets"]) == 4
     figures = {f["name"]: [s["design"] for s in f["systems"]] for f in cfg["active_designs"]["figures"]}
-    assert figures == {"active_designs_with_finetuned_tabpfn_eig": ["eig_rcft", "eig", "eig_gp"]}    # EIG only
+    assert figures == {"active_designs_with_finetuned_tabpfn_eig": ["eig_mixture_rcft", "eig_mixture", "eig_gp"]}    # EIG only
     assert cfg["active_designs"]["elpd"]["fractions"] == [0.25, 0.5, 0.75, 1.0]
 
 
@@ -94,7 +94,7 @@ def test_active_figure_draws_elpd_of_every_system_on_its_own_and_the_reference_d
     pf.render(_config(tmp_path, with_rc=True))
     assert len(drawn) == 2                                                        # one panel per dataset
     table, series = drawn[0]
-    assert series == [(RC, "eig_rcft:rcft", False), (BASE, "eig:tabpfn_v2_5", False), (GP, "eig_gp:gp_mll", False),
+    assert series == [(RC, "eig_mixture_rcft:rcft", False), (BASE, "eig_mixture:tabpfn_v2_5", False), (GP, "eig_gp:gp_mll", False),
                       (RC, "random", True), (BASE, "random", True), (GP, "random", True)]
     assert len(table) == len(series) * 4 and (table["n"] == 12).all()             # 4 snapshots, 6 tasks x 2 reps
 
@@ -104,7 +104,7 @@ def test_replay_runs_without_the_finetuned_rows_and_says_so(tmp_path: Path, caps
     assert len(written) == 2
     out = capsys.readouterr().out
     assert out.count("no tabpfn_v2_5_rcft rows on design 'random'") == 2          # once per run
-    assert out.count("no tabpfn_v2_5_rcft rows on design 'eig_rcft'") == 2
+    assert out.count("no tabpfn_v2_5_rcft rows on design 'eig_mixture_rcft'") == 2
 
 
 def test_replay_fails_when_a_required_model_is_missing_in_the_tables(tmp_path: Path) -> None:

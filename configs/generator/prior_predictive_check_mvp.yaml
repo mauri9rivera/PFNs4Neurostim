@@ -1,6 +1,6 @@
 # Prior-predictive check of the recruitment-curve prior (plan Step 4). DECLARED 2026-12-07.
 #
-# Spec: docs/recruitment_curve_finetuning/plan.md, Step 4. Code: src/pfns4neurostim/analysis/recruitment_prior_check.py
+# Spec: .research_assistant/docs/ideas/recruitment-curve-finetuning/plan.md, Step 4. Code: src/pfns4neurostim/analysis/recruitment_prior_check.py
 # (statistics, design-matched synthetic draws, read-out); figure: visualization/recruitment_prior.py.
 #
 # DECLARED BEFORE ANY REAL RESPONSE WAS READ. This file, the estimator and its synthetic-only validation tests are

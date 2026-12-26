@@ -1450,13 +1450,6 @@ BED_PAIRED_POINT_SIZE: float = 6.0
 BED_PAIRED_SPREAD: float = 0.28
 BED_PAIRED_SAME: str = "{design} (same queries)"
 BED_PAIRED_OWN: str = "{design} (each on its own design)"
-BED_MATRIX_TITLE: str = "Median AUC: design (rows) x reconstructor (columns); outlined = own design"
-BED_MATRIX_XLABEL: str = "Reconstructor"
-BED_MATRIX_YLABEL: str = "Design (queries chosen by)"
-BED_MATRIX_TEXT_COLOR: str = "white"
-BED_MATRIX_TEXT_COLOR_LIGHT_CELL: str = "black"
-#: Normalised cell value above which a matrix cell is light (viridis), so its number is drawn dark.
-BED_MATRIX_LIGHT_THRESHOLD: float = 0.6
 BED_CALIBRATION_TITLE: str = "Calibration: does the predictive SD rank the errors? (1 = perfectly, 0 = not at all)"
 #: Pad of the shared y range (fraction of the recorded values' span); predictions and bands beyond it are clipped (view
 #: only: an extrapolating GP or sigmoid would otherwise flatten the recorded curve).

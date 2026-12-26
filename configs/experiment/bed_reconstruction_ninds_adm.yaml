@@ -1,5 +1,9 @@
 # 2026-12-16 (user): IMSE and EPIG are dropped from the BED comparison, for every model. The candidates are EIG,
-#   max-variance and max-entropy. Their designs stay listed below only so that this run can be reassembled.
+#   max-variance and max-entropy.
+# 2026-12-26 (user): one run per dataset, tag baseline: TabPFN-2.5's EIG is the corrected `eig_mixture`
+#   (.research_assistant/docs/technical-notes/bed_eig_bias.md), each surrogate on its own designs and on random. The runs
+#   with the old EIG, IMSE / EPIG and cross rows are in output/archive/cleanup_2026-12-26/. The finetuned model's rows live
+#   in output/bed/finetuning/bed-reconstruction/ (configs/experiment/finetuning/) and in no other tree.
 # Amended 2026-12-05 (user): ELPD figure on (figures.elpd), zero-density rule = a CONSTANT FLOOR of -20 nats per trial
 #   on the task's range-normalised scale (log density + log ptp(targets)), applied to EVERY model: a truncated log score.
 #   Declared AFTER a diagnostic ELPD on this run had been read (scratch copies, 2026-12-05). Why: TabPFN-2.5 gives a
@@ -66,10 +70,8 @@
 #   TabPFN is chosen after sizing; for GP-MLL the fantasy criteria do not depend on K (frozen GP: the posterior
 #   variance does not depend on the fantasy value; max-entropy = max-variance), so its entries keep the default.
 #   Each phase is the same config with overrides (cells are shared through the cache; never mix hardware in a unit):
-#   TabPFN, GPU:  run_designs=[random,max_variance,max_entropy,eig,imse,epig] reconstructors=[tabpfn_v2_5,observed_mean]
-#   GP-MLL, CPU:  run_designs=[random,max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[gp_mll,observed_mean]
-#   cross, GPU:   run_designs=[max_variance_gp,eig_gp,imse_gp,epig_gp] reconstructors=[tabpfn_v2_5,observed_mean]
-#   cross, CPU:   run_designs=[max_variance,max_entropy,eig,imse,epig] reconstructors=[gp_mll,observed_mean] (after TabPFN)
+#   TabPFN, GPU:  run_designs=[random,max_variance,max_entropy,eig_mixture] reconstructors=[tabpfn_v2_5,observed_mean]
+#   GP-MLL, CPU:  run_designs=[random,max_variance_gp,eig_gp] reconstructors=[gp_mll,observed_mean]
 #   assembly:     no override, --only-cached.
 #
 experiment: bed_reconstruction
@@ -130,15 +132,11 @@ designs:                                 # model-split entries (2026-11-30): a d
   - {name: random, kind: active, acquisition: random, params: {}, models: null}
   - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
   - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}
-  - {name: eig, kind: active, acquisition: eig, params: {n_strata: 32}, models: [tabpfn_v2_5]}
-  - {name: imse, kind: active, acquisition: imse, params: {n_strata: 32}, models: [tabpfn_v2_5]}
-  - {name: epig, kind: active, acquisition: epig, params: {n_strata: 32}, models: [tabpfn_v2_5]}
+  - {name: eig_mixture, kind: active, acquisition: eig_mixture, params: {n_strata: 32}, models: [tabpfn_v2_5]}
   - {name: max_variance_gp, kind: active, acquisition: max_variance, params: {}, models: [gp_mll]}
   - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
-  - {name: imse_gp, kind: active, acquisition: imse, params: {}, models: [gp_mll]}
-  - {name: epig_gp, kind: active, acquisition: epig, params: {}, models: [gp_mll]}
 run_designs: null                        # every design above
-cross: true                              # every design x every reconstructor (separates design and reconstruction effects)
+cross: false                             # own designs + model-free designs only (user, 2026-12-26: no cross reconstructions)
 readouts:
   names: [rmse_norm, r2, sigma_spearman]
   min_sites: 4                           # fewest sites for sigma_spearman (every level is scored)

@@ -257,6 +257,8 @@ def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = 
         used_models |= set(models)
     if raw["run_designs"] is not None and not set(raw["run_designs"]) <= set(names):
         raise ValueError(f"{path}: run_designs {raw['run_designs']} not a subset of the designs {names}.")
+    # a null entry: an `extends` overlay drops a model the base run has and this one does not
+    raw["model_params"] = {m: v for m, v in (raw["model_params"] or {}).items() if v is not None}
     extra = set(raw["model_params"] or {}) - used_models
     if extra:
         raise ValueError(f"{path}: model_params for model(s) {sorted(extra)} that no design or reconstructor uses.")
@@ -722,14 +724,14 @@ def replot(run_dir: str, illustration: dict[str, Any] | None = None,
         target = float(summary["target_error"])
         written += style.save_figure(viz.plot_target_reach(steps_view, readout, target, excluded), figdir,
                                      f"target_reach_{readout}", formats=formats)
-        written += style.save_figure(viz.plot_paired_differences(cells, f"auc_{readout}", str(summary["paired_model"]),
-                                                                 list(summary["paired_against"])),
-                                     figdir, f"paired_difference_auc_{readout}", formats=formats)
+        if summary["paired_against"]:                    # empty: the run holds one model (finetuning tree, 2026-12-26)
+            written += style.save_figure(
+                viz.plot_paired_differences(cells, f"auc_{readout}", str(summary["paired_model"]),
+                                            list(summary["paired_against"])),
+                figdir, f"paired_difference_auc_{readout}", formats=formats)
         calib = str(summary["calibration_readout"])
         written += style.save_figure(viz.plot_calibration(steps_view, calib, excluded), figdir, f"calibration_{calib}",
                                      formats=formats)
-        written += style.save_figure(viz.plot_design_matrix(cells, f"auc_{readout}", excluded), figdir,
-                                     f"design_matrix_auc_{readout}", formats=formats)
     elpd_block = elpd if elpd is not None else resolved["figures"].get("elpd")
     written += write_elpd(run_dir, resolved, elpd_block, formats, list(resolved["figures"]["curves_exclude"] or []))
     waveform_block = waveform if waveform is not None else resolved["figures"].get("waveform_curves")

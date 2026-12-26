@@ -35,10 +35,10 @@ formats: [svg]
 finetuned: tabpfn_v2_5_rcft
 untouched: tabpfn_v2_5
 datasets:
-  - {run: output/bed/finetuning/bed-reconstruction/ninds_tms/apb/baseline, title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
-  - {run: output/bed/finetuning/bed-reconstruction/ninds_tms/adm/baseline, title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
-  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/monopolar/baseline, title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
-  - {run: output/bed/finetuning/bed-reconstruction/hbmep_rat/bipolar/baseline, title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
+  - {run: [output/bed/finetuning/bed-reconstruction/ninds_tms/apb/baseline, output/bed/bed-reconstruction/ninds_tms/apb/baseline], title: "NINDS TMS,\nAPB", tau_config: configs/experiment/bed_reconstruction_ninds_apb.yaml}
+  - {run: [output/bed/finetuning/bed-reconstruction/ninds_tms/adm/baseline, output/bed/bed-reconstruction/ninds_tms/adm/baseline], title: "NINDS TMS,\nADM", tau_config: configs/experiment/bed_reconstruction_ninds_adm.yaml}
+  - {run: [output/bed/finetuning/bed-reconstruction/hbmep_rat/monopolar/baseline, output/bed/bed-reconstruction/hbmep_rat/monopolar/baseline], title: "hbMEP rat,\nmonopolar", tau_config: configs/experiment/bed_reconstruction_hbmep_monopolar.yaml}
+  - {run: [output/bed/finetuning/bed-reconstruction/hbmep_rat/bipolar/baseline, output/bed/bed-reconstruction/hbmep_rat/bipolar/baseline], title: "hbMEP rat,\nbipolar", tau_config: configs/experiment/bed_reconstruction_hbmep_bipolar.yaml}
 random_design:
   name: finetuned_tabpfn_vs_untouched_random_design
   design: random
@@ -55,8 +55,8 @@ active_designs:
   figures:                   # one entry per criterion; each surrogate on its own design (named, not best-design rule)
     - name: active_designs_with_finetuned_tabpfn_eig
       systems:               # EIG, K = 32 strata for both PFNs (the frozen GP's EIG is closed form)
-        - {reconstructor: tabpfn_v2_5_rcft, design: eig_rcft}
-        - {reconstructor: tabpfn_v2_5, design: eig}
+        - {reconstructor: tabpfn_v2_5_rcft, design: eig_mixture_rcft}
+        - {reconstructor: tabpfn_v2_5, design: eig_mixture}
         - {reconstructor: gp_mll, design: eig_gp}
   readouts: {r2: r2_all, nrmse: rmse_norm_all}
   floor: 0.0
