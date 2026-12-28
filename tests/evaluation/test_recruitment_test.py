@@ -51,7 +51,7 @@ class _Fake:
 
 
 def _score(task: CurveTask, model: _Fake, **kw: Any) -> dict[str, float]:
-    args: dict[str, Any] = dict(online_y="none", floor_nats=-20.0, threshold_fraction=0.1, half_max_fraction=0.5,
+    args: dict[str, Any] = dict(online_y="none", floor_nats=-20.0, threshold_fraction=0.1, half_max_fraction=0.5, saturation_fraction=0.95,
                                 flat_signal_tolerance=1e-6, coverage_levels=(0.5, 0.9), crps_levels=200)
     args.update(kw)
     return rt.score_task(task, model, **args)
@@ -157,6 +157,15 @@ def test_uncertainty_ratio_compares_sd_at_the_query_and_the_context_intensities(
     sd_c, sd_q = np.mean(1.0 + task.x_context), np.mean(1.0 + task.x_query)
     assert got["sd_context"] == pytest.approx(sd_c) and got["sd_query"] == pytest.approx(sd_q)
     assert got["sd_ratio"] == pytest.approx(sd_q / sd_c)
+
+
+def test_saturation_error_is_a_share_of_the_rise_and_only_for_curves_that_saturate() -> None:
+    curve = np.array([0.1, 0.5, 1.08])   # offset 0.1, rise 1: 98 % of the rise at the highest intensity
+    task = SimpleNamespace(index=0, split="test", mean_grid=2.0 * curve,
+                           knobs={"floor_mean": 0.0, "native_g": 0.2, "native_h": 2.0})
+    assert rt.saturation_error(task, 2.0 * curve, 0.95) == 0.0
+    assert rt.saturation_error(task, 2.0 * curve - 0.3, 0.95) == pytest.approx(0.15)
+    assert math.isnan(rt.saturation_error(task, 2.0 * curve, 0.99))
 
 
 def test_flat_prediction_excludes_the_crossing_metrics_but_not_the_rest() -> None:

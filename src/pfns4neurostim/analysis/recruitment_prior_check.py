@@ -258,7 +258,7 @@ def synthetic_trials(gen_cfg: Mapping[str, Any], design: TaskDesign, rng: np.ran
     params, curve, _ = axes.sample_visible_curve(gen_cfg, rng)
     grid = np.linspace(0.0, 1.0, int(gen_cfg["store"]["mean_grid_points"]))         # [n_grid]
     knobs = noise.sample_noise_knobs(gen_cfg["noise"], params.moment_case, rng)
-    solved = noise.solve_noise(curve(grid), params.offset, knobs, gen_cfg["noise"])
+    solved = noise.solve_noise(curve(grid), params.offset, knobs, gen_cfg["noise"], rise=params.rise)
     x_trials = np.repeat(design.x, design.counts)                                    # [n]
     y = noise.draw_responses(curve(x_trials), params.offset, solved, rng)          # [n]
     split = np.split(y, np.cumsum(design.counts)[:-1])

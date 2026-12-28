@@ -11,7 +11,7 @@ Public contract (what :mod:`.shards` codes against): :class:`CurveTask`, :data:`
 * the shape-side record ``CurveParams.knobs()`` (``family``, ``moment_case``, ``s50``, ``threshold``, ``rise_width``,
   ``offset``, ``rise``, ``magnitude_mode``, ``outlier_*`` and the family extras ``inflection`` / ``asymmetry``);
 * the solved noise record ``NoiseParams.record()`` (``sigma_floor``, ``floor_mean``, ``floor_cv``, ``snr_db_target``,
-  ``floor_share``, ``c1_over_c2``, ``c1``, ``c2``; or ``beyond_floor_sd`` for beyond-range curves);
+  ``floor_share`` or ``floor_sd_over_rise``, ``c1_over_c2``, ``c1``, ``c2``; or ``beyond_floor_sd`` for beyond-range curves);
 * the placement record (``placement``, ``n_levels``, ``n_repeats``) and the query record (``query_mode``). The spec's
   manifest column ``query_mode_share`` is represented by the recorded ``query_mode``: a single task draws one mode,
   and the share over a split is the mean of ``query_mode == <mode>`` across its manifest rows;
@@ -203,7 +203,7 @@ def sample_curve_task(cfg: Mapping[str, Any], rng: np.random.Generator, index: i
     x_grid = np.linspace(0.0, 1.0, int(store["mean_grid_points"]))                  # [n_grid]
     mu_grid = curve(x_grid)                                                          # [n_grid]
     knobs_noise = noise.sample_noise_knobs(cfg["noise"], params.moment_case, rng)
-    solved = noise.solve_noise(mu_grid, params.offset, knobs_noise, cfg["noise"])
+    solved = noise.solve_noise(mu_grid, params.offset, knobs_noise, cfg["noise"], rise=params.rise)
 
     regime, n_context = placement.sample_context_size(cfg["context_size"], rng, index)
     x_context, placement_record = placement.place_context(cfg["placement"], n_context, rng)   # [n_context]

@@ -72,7 +72,7 @@ EXPERIMENT = "finetune_recruitment"
 BASE_MODELS: tuple[str, ...] = ("tabpfn_v2_5",)
 RESOLVED_CONFIG_NAME = "config.yaml"
 #: Files and folder of the evaluation output (``<run_dir>/evaluate/``).
-EVALUATE_DIR, TIDY_NAME, SUMMARY_NAME = "evaluate", "tidy.csv", "summary.csv"
+TIDY_NAME, SUMMARY_NAME = "tidy.csv", "summary.csv"
 #: Folder and files of the loss-scale measurement (``<output_root>/<generator_id>/loss_scale/``).
 LOSS_SCALE_DIR, LOSS_SCALE_TABLE, LOSS_SCALE_RECORD = "loss_scale", "loss_scale.csv", "loss_scale.yaml"
 #: ``context_size`` value of the summary rows that pool every size.
@@ -97,6 +97,7 @@ class EvaluateConfig:
         online_y_scaler: Affine y scaler fitted on each task's context (``none | minmax | zscore``); Step 8's setting.
         floor_nats: Per-observation log-density floor, nats on the range-normalised scale (Step 8: -20).
         half_max_fraction: Level fraction of the half-maximal intensity (0.5).
+        saturation_fraction: Share of its rise a true curve must reach in range to have a ``saturation_err``.
         flat_signal_tolerance: ``r2_true`` is excluded (NaN, counted) on a task whose true mean varies over its query
             intensities by at most this fraction of the query observations' variance.
         n_boot: Bootstrap resamples of the summary CIs.
@@ -108,6 +109,7 @@ class EvaluateConfig:
         log_every_tasks: Print a progress line every this many tasks.
         coverage_levels: Probabilities of the central predictive intervals whose coverage is reported (plan Step 9).
         crps_levels: Quantile levels of the bar-distribution CRPS integral (plan Step 9).
+        output_dir: Folder name under the run dir, one per test set.
     """
 
     checkpoint: Optional[str]
@@ -116,6 +118,7 @@ class EvaluateConfig:
     online_y_scaler: str
     floor_nats: float
     half_max_fraction: float
+    saturation_fraction: float
     flat_signal_tolerance: float
     n_boot: int
     ci_level: float
@@ -125,6 +128,7 @@ class EvaluateConfig:
     log_every_tasks: int
     coverage_levels: tuple[float, ...]
     crps_levels: int
+    output_dir: str
 
 
 @dataclass(frozen=True)
@@ -210,8 +214,8 @@ class FinetuneRecruitmentConfig:
 
     @property
     def evaluate_dir(self) -> str:
-        """``<run_dir>/evaluate``."""
-        return os.path.join(self.run_dir, EVALUATE_DIR)
+        """``<run_dir>/<evaluate.output_dir>``."""
+        return os.path.join(self.run_dir, str(self.raw["evaluate"]["output_dir"]))
 
     def finetune_config(self) -> FinetuneConfig:
         """The loop's settings, typed from the ``finetune:`` block (``--set`` values such as ``3e-7`` are YAML strings).
@@ -234,6 +238,7 @@ class FinetuneRecruitmentConfig:
             online_y_scaler=str(block["online_y_scaler"]),
             floor_nats=_typed("evaluate.floor_nats", block["floor_nats"], "float"),
             half_max_fraction=_typed("evaluate.half_max_fraction", block["half_max_fraction"], "float"),
+            saturation_fraction=_typed("evaluate.saturation_fraction", block["saturation_fraction"], "float"),
             flat_signal_tolerance=_typed("evaluate.flat_signal_tolerance", block["flat_signal_tolerance"], "float"),
             n_boot=_typed("evaluate.n_boot", block["n_boot"], "int"),
             ci_level=_typed("evaluate.ci_level", block["ci_level"], "float"),
@@ -241,7 +246,7 @@ class FinetuneRecruitmentConfig:
             max_tasks=None if max_tasks is None else _typed("evaluate.max_tasks", max_tasks, "int"),
             log_every_tasks=_typed("evaluate.log_every_tasks", block["log_every_tasks"], "int"),
             coverage_levels=tuple(_typed("evaluate.coverage_levels", v, "float") for v in block["coverage_levels"]),
-            crps_levels=_typed("evaluate.crps_levels", block["crps_levels"], "int"))
+            crps_levels=_typed("evaluate.crps_levels", block["crps_levels"], "int"), output_dir=str(block["output_dir"]))
 
     @property
     def runs_root(self) -> str:
@@ -354,8 +359,10 @@ def _check_evaluate(cfg: FinetuneRecruitmentConfig, path: str) -> None:
         raise ValueError(f"{path}: evaluate.online_y_scaler must be one of {list(ONLINE_Y_MODES)}, got {ev.online_y_scaler!r}.")
     if not np.isfinite(ev.floor_nats):
         raise ValueError(f"{path}: evaluate.floor_nats must be finite.")
-    if not (0.0 < ev.half_max_fraction < 1.0 and 0.0 < ev.ci_level < 1.0):
-        raise ValueError(f"{path}: evaluate.half_max_fraction and evaluate.ci_level must lie in (0, 1).")
+    if not ev.output_dir or os.path.basename(ev.output_dir) != ev.output_dir:
+        raise ValueError(f"{path}: evaluate.output_dir must be a folder name, got {ev.output_dir!r}.")
+    if not (0.0 < ev.half_max_fraction < 1.0 and 0.0 < ev.saturation_fraction < 1.0 and 0.0 < ev.ci_level < 1.0):
+        raise ValueError(f"{path}: evaluate.half_max_fraction, evaluate.saturation_fraction and evaluate.ci_level must lie in (0, 1).")
     if not 0.0 <= ev.flat_signal_tolerance < 1.0:
         raise ValueError(f"{path}: evaluate.flat_signal_tolerance must lie in [0, 1), got {ev.flat_signal_tolerance}.")
     if ev.n_boot < 1 or ev.log_every_tasks < 1:
@@ -483,7 +490,8 @@ def run_generate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False) -> 
 
     Args:
         cfg: Resolved config.
-        overwrite: Replace existing splits instead of refusing.
+        overwrite: Replace existing splits instead of refusing. A complete test split of the same generator is shared by
+            several training generators: without ``overwrite`` it is checked and kept.
 
     Returns:
         The training shard directory ``<shard_root>/<generator_id>`` (the test split is in ``cfg.test_shard_dir``).
@@ -495,6 +503,10 @@ def run_generate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False) -> 
     shard_size, root = int(cfg.raw["shards"]["shard_size"]), str(cfg.raw["shard_root"])
     for generator, counts in ((cfg.generator, cfg.split_counts()), (cfg.test_generator, cfg.test_counts())):
         for split, n_tasks in counts.items():
+            if split == "test" and not overwrite and os.path.isdir(os.path.join(cfg.test_shard_dir, split)):
+                _check_shards(cfg.test_shard_dir, generator, str(cfg.raw["test_generator_config"]), counts)
+                print(f"[finetune_recruitment] kept the {n_tasks} test tasks of {cfg.test_shard_dir}", flush=True)
+                continue
             directory = write_shards(generator, root, split, n_tasks, shard_size, overwrite=overwrite)
             print(f"[finetune_recruitment] wrote {n_tasks} {split} tasks to {directory}", flush=True)
     _write_resolved(cfg, "generate", {})
@@ -756,6 +768,7 @@ def run_evaluate(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
         for done, task in enumerate(tasks, start=1):
             scores = rt.score_task(task, surrogate, online_y=ev.online_y_scaler, floor_nats=ev.floor_nats,
                                    threshold_fraction=threshold_fraction, half_max_fraction=ev.half_max_fraction,
+                                   saturation_fraction=ev.saturation_fraction,
                                    flat_signal_tolerance=ev.flat_signal_tolerance,
                                    coverage_levels=ev.coverage_levels, crps_levels=ev.crps_levels)
             rows.append({"task_index": task.index, "model": name, "model_version": versions[name],
@@ -819,8 +832,8 @@ def run_figures(cfg: FinetuneRecruitmentConfig) -> list[str]:
               f"curves, best validation loss {curve.best_loss:.4f} at {curve.best_tasks_seen:.0f} tasks "
               f"(untouched {curve.step0_loss:.4f})", flush=True)
         curves.append(curve)
-        summaries[label] = _read_run_file(os.path.join(run_dir, EVALUATE_DIR, SUMMARY_NAME))
-        with open(os.path.join(run_dir, EVALUATE_DIR, RESOLVED_CONFIG_NAME), "r", encoding="utf-8") as handle:
+        summaries[label] = _read_run_file(os.path.join(run_dir, cfg.evaluate_config().output_dir, SUMMARY_NAME))
+        with open(os.path.join(run_dir, cfg.evaluate_config().output_dir, RESOLVED_CONFIG_NAME), "r", encoding="utf-8") as handle:
             levels.add(float(yaml.safe_load(handle)["evaluate"]["ci_level"]))
     if len(levels) != 1:
         raise ValueError(f"the evaluations used different CI levels {sorted(levels)}.")

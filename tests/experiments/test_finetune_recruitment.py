@@ -109,6 +109,19 @@ def test_generate_refuses_overwrite_unless_asked(config_path: str) -> None:
     run_generate(cfg, overwrite=True)
 
 
+def test_a_second_training_generator_shares_the_complete_test_split(config_path: str) -> None:
+    """The test shards of an earlier version are checked and kept, not refused or rewritten."""
+    cfg = load_finetune_recruitment_config(config_path)
+    run_generate(cfg)
+    shard = os.path.join(cfg.test_shard_dir, "test", COMPLETE_NAME)
+    os.utime(shard, (1, 1))
+    other = load_finetune_recruitment_config(config_path)
+    other.generator["name"] = "another_version"
+    assert other.shard_dir != cfg.shard_dir
+    run_generate(other)
+    assert os.path.getmtime(shard) == 1 and os.path.exists(os.path.join(other.shard_dir, "train", COMPLETE_NAME))
+
+
 def test_set_typo_raises(config_path: str) -> None:
     with pytest.raises(KeyError):
         load_finetune_recruitment_config(config_path, ["finetune.learnig_rate=1e-5"])
