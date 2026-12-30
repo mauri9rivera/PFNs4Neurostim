@@ -1,0 +1,32 @@
+# Synthetic drift v2, tracking of fast and slow changes on the same patient (Hyp E, task-plan Step 18). EXPLORATORY HEADER,
+# dated 2026-12-25, written before any result of this run was read but AFTER the Stage 1 results (2026-12-24) were read:
+# it fixes which quantities are computed, nothing else.
+#
+# Question. When the same change happens fast or slowly in the same patient, how closely, and how late, does each model's
+# map follow it? Stage 1 cannot answer: it forecasts once per patient, and event duration and patient are confounded.
+#
+# What is computed. A patient = one G5 base map (the Stage 1 draws). Two sessions of 960 stimulations: the first without any
+# change, then the target session with ONE event (swap or migration, the Stage 1 operations) starting at stimulation 256 and
+# lasting 32 (fast) or 512 (slow) stimulations. Within a patient and operation the two speeds share the base map, territories,
+# size of the change, delivery order and noise stream; only the duration differs. Every model is refitted every 64
+# stimulations (origins 192 .. 896) on the whole first session and every target-session trial before the origin, at most
+# 1,856 points: below the GP cap of 2,500, so every model sees the same data. At each origin it forecasts the next 64
+# stimulations and the full map at the origin.
+#
+# Readouts (descriptive). (1) Share of the change followed: the projection of (forecast map - map before) on (map after -
+# map before), 0 = old map, 1 = new map, for the forecasts and for the truth. (2) Delay: stimulations between the truth and
+# the model first reaching half of the change, linear between origins; undefined if the model never does by origin 896.
+# (3) Map error at each origin. Deliveries hit every electrode about once per 64 stimulations, so no model can follow a fast
+# change with a delay much below that.
+experiment: drift_tracking_speed
+base_config: configs/experiment/drift_forecast_sessions_synthetic.yaml   # models, scores, generator, noise, event rules
+output_root: output/neural-drift/drift-synthetic-sessions/forecast/stage1   # inside the Stage 1 run it extends
+tag: tracking-speed
+run_models: [tabpfn_v2_5_t, gp_static_latest, gp_drift_latest, gp_forget_latest]
+tracking:
+  operations: [swap, migration]          # condition names of the base config's synthetic_sessions block
+  durations: {fast: 32, slow: 512}       # stimulations
+  onset: 256                             # stimulation of the target session at which the event starts
+  origins: {first: 192, last: 896, step: 64}
+  n_patients: 6                          # kept per operation; an infeasible draw is replaced by the next index
+  max_draws: 30

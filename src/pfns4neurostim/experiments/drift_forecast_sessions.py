@@ -49,7 +49,7 @@ the expected-score quadrature, the base seed and device, the stored quantile lev
 the context rule (rule, cap, version). Cached under ``<cells_root>/synthetic/drift_forecast_sessions/``.
 
 Writes ``<output_root>/<tag>/``: ``config.yaml`` (resolved) and ``tables/`` (``obs.csv.gz``, ``origins.csv``,
-``grid.csv.gz``). No figures; nothing here is a test (descriptive only).
+``grid.csv.gz``); ``--replot`` draws the figures from them. Nothing here is a test (descriptive only).
 """
 from __future__ import annotations
 
@@ -539,8 +539,16 @@ def _masks(ch: SessionChannel, history: int, origin: int, horizon: int) -> tuple
     return ctx, tgt
 
 
+def _cohort_of(cohorts: dict[str, str], cfg: SessionsConfig, implant: str) -> str:
+    """The implant's cohort stamp, computed once per implant (``cohorts`` is the memo)."""
+    if implant not in cohorts:
+        cohorts[implant] = cell_cohort(cfg.block, implant)
+    return cohorts[implant]
+
+
 def enumerate_session_cells(
-    cfg: SessionsConfig, channels: Sequence[SessionChannel], versions: Mapping[str, str]
+    cfg: SessionsConfig, channels: Sequence[SessionChannel], versions: Mapping[str, str],
+    data_cohorts: Mapping[str, str] | None = None,
 ) -> list[SessionCellSpec]:
     """Every cell of the run, in (channel, history, row) order, with its cache identity.
 
@@ -552,6 +560,8 @@ def enumerate_session_cells(
         cfg: Resolved config.
         channels: Channels to forecast.
         versions: Version string per row (``drift_model_version(model, params)``).
+        data_cohorts: Cohort stamp per implant for series this config's block does not describe
+            (``drift_tracking_speed``); default :func:`cell_cohort` of each implant's condition.
 
     Returns:
         The cells.
@@ -559,7 +569,7 @@ def enumerate_session_cells(
     Raises:
         ValueError: If a history or a channel's origin does not fit its series.
     """
-    cohorts: dict[str, str] = {}
+    cohorts: dict[str, str] = dict(data_cohorts or {})
     sc = cfg.raw["scores"]
     out: list[SessionCellSpec] = []
     for ch in channels:
@@ -578,7 +588,7 @@ def enumerate_session_cells(
                 identity: dict[str, Any] = {
                     "cache_version": SESSIONS_CACHE_VERSION,
                     "experiment": _CELL_EXPERIMENT,
-                    "data_cohort": cohorts.setdefault(ch.implant, cell_cohort(cfg.block, ch.implant)),
+                    "data_cohort": _cohort_of(cohorts, cfg, ch.implant),
                     "implant": ch.implant,
                     "muscle": ch.muscle,
                     "target_session": int(ch.target_session),
@@ -822,8 +832,8 @@ def run(
     if dry_run:
         for name in cfg.rows:
             rs = [s for s in specs if s.row == name]
-            cached = sum(load_cell(root, _CELL_DATASET, _CELL_EXPERIMENT, cell_key(s.identity), s.identity) is not None
-                         for s in rs)
+            cached = sum(_cached_elsewhere(cfg, s) is not None or load_cell(
+                root, _CELL_DATASET, _CELL_EXPERIMENT, cell_key(s.identity), s.identity) is not None for s in rs)
             shared = sum(s.context_rule is not None and not s.rule_binds for s in rs)
             print(f"{name}: {len(rs)} cells, {cached} cached, {shared} rule-free (shared with the other rule row)")
         print(f"channels: {len(channels)}, cells: {len(specs)}, unique cells: "
@@ -873,10 +883,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--cells-only", action="store_true", help="compute the cells only; write no tables (a lane)")
     p.add_argument("--claim-ttl", type=float, default=None,
                    help="with --cells-only: work-pool lane, claim lifetime in seconds (longer than the slowest cell)")
+    p.add_argument("--replot", action="store_true", help="draw the figures of the finished run from its tables")
     args = p.parse_args(list(argv) if argv is not None else None)
     if args.claim_ttl is not None and not args.cells_only:
         p.error("--claim-ttl requires --cells-only")
     cfg = load_sessions_config(args.config, args.set)
+    if args.replot:
+        from .drift_sessions_figures import session_figures  # noqa: PLC0415 - lazy: matplotlib
+
+        print("\n".join(session_figures(cfg)))
+        return 0
     out = run(cfg, dry_run=args.dry_run, cells_only=args.cells_only, claim_ttl_s=args.claim_ttl)
     if out is not None:
         print(out)

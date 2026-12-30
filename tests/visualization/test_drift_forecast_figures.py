@@ -467,14 +467,15 @@ class TestCandidates:
 # ------------------------------------------------------------------------------------------- style identities
 class TestDriftModelStyle:
     EXPECTED = {"tabpfn_v2_5_t": "TabPFN-2.5 + t", "tabpfn_v2_5": "TabPFN-2.5", "tabpfn_recency": "TabPFN-recency", "gp_static": "GP static",
-                "gp_drift": "GP drift", "gp_forget": "GP forget", "persistence": "Persistence"}
+                "gp_drift": "GP drift", "gp_forget": "GP forget", "gp_periodic_fixed": "GP periodic (960)",
+                "gp_periodic_learned": "GP periodic (learned)", "persistence": "Persistence"}
 
     def test_labels_families_and_order(self) -> None:
         for key, label in self.EXPECTED.items():
             assert style.model_label(key) == label
         fam = {k: style.model_style(k).family for k in self.EXPECTED}
         assert fam == {"tabpfn_v2_5_t": "pfn", "tabpfn_v2_5": "pfn", "tabpfn_recency": "pfn", "gp_static": "gp", "gp_drift": "gp",
-                       "gp_forget": "gp", "persistence": "baseline"}
+                       "gp_forget": "gp", "gp_periodic_fixed": "gp", "gp_periodic_learned": "gp", "persistence": "baseline"}
         assert set(style.DRIFT_MODEL_ORDER) == set(self.EXPECTED)
         assert style.model_color("persistence") == style.NEUTRAL_GREY
         assert style.model_style("tabpfn_v2_5_t").linestyle == "-" and style.model_style("gp_static").linestyle != "-"
@@ -486,10 +487,10 @@ class TestDriftModelStyle:
             assert style.model_color(key) == color, key
 
     def test_drift_gps_are_distinct_from_each_other_and_from_the_gp_anchor(self) -> None:
-        drift_gps = ("gp_static", "gp_drift", "gp_forget")
+        drift_gps = ("gp_static", "gp_drift", "gp_forget", "gp_periodic_fixed", "gp_periodic_learned")
         cols = [style.model_color(k) for k in drift_gps]
-        for i in range(3):
-            for j in range(i + 1, 3):
+        for i in range(len(cols)):
+            for j in range(i + 1, len(cols)):
                 assert style.perceptual_distance(cols[i], cols[j]) >= 25.0
             assert style.perceptual_distance(cols[i], style.ANCHOR_GP) >= 25.0
 
