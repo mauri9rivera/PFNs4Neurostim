@@ -1,17 +1,21 @@
 # BED reconstruction with the finetuned TabPFN-2.5 (TabPFN-2.5-RC; finetuning plan Step 8, user 2026-12-09): a thin
 # overlay on the plain run's config (config.load_extended_yaml). It holds ONLY the RC row (tabpfn_v2_5_rcft: TabPFN-2.5
-# finetuned on the synthetic recruitment-curve prior, checkpoint lr_1.0e-5/best.ckpt) on its own designs and on the shared
+# finetuned on the synthetic recruitment-curve prior, checkpoint below) on its own designs and on the shared
 # random design (user, 2026-12-26: two trees, no overlap). TabPFN-2.5, GP-MLL and the comparators are in the plain run
 # under output/bed/bed-reconstruction/; a figure comparing them lists both runs (`run: [finetuning run, plain run]`).
 # EIG is `eig_mixture` (the old `eig_rcft` run is in output/archive/cleanup_2026-12-26/). The cell identity carries the
 # checkpoint's weights hash, not its path.
 #
+# Checkpoint: version E since 2026-12-30 (quiet baseline, 1-120 pulses, loss on threshold, S50 and saturation; the rule that chose it is in
+# configs/experiment/finetune_recruitment_parameters.yaml), run tag `version_e`. The first checkpoint's runs (759e57389c38) stay under `baseline`.
+#
 #   python -m pfns4neurostim bed_reconstruction --config configs/experiment/finetuning/bed_reconstruction_hbmep_bipolar.yaml
 extends: ../bed_reconstruction_hbmep_bipolar.yaml
 output_root: output/bed/finetuning/bed-reconstruction
+tag: version_e
 model_params:
   tabpfn_v2_5: null                      # the base run's model, not in this run
-  tabpfn_v2_5_rcft: {device: cuda, checkpoint: output/bed/finetuning/recruitment-prior/759e57389c38/lr_1.0e-5/best.ckpt}
+  tabpfn_v2_5_rcft: {device: cuda, checkpoint: output/bed/finetuning/recruitment-prior/b80399de514d/lr_1.0e-5_params/best.ckpt}
 reconstructors: [tabpfn_v2_5_rcft]
 designs:
   - {name: random, kind: active, acquisition: random, params: {}, models: null}

@@ -287,8 +287,8 @@ def test_non_finite_knob_raises_naming_the_task(cfg: dict[str, Any], monkeypatch
 def test_colliding_knob_records_raise(cfg: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     real = generator.placement.sample_query
 
-    def colliding(cfg_query: dict[str, Any], rng: np.random.Generator) -> tuple[np.ndarray, dict[str, Any]]:
-        x, record = real(cfg_query, rng)
+    def colliding(cfg_query: dict[str, Any], rng: np.random.Generator, rise: Any = None) -> tuple[np.ndarray, dict[str, Any]]:
+        x, record = real(cfg_query, rng, rise)
         record["family"] = "clash"
         return x, record
 

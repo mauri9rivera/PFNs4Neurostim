@@ -12,7 +12,8 @@ Public contract (what :mod:`.shards` codes against): :class:`CurveTask`, :data:`
   ``offset``, ``rise``, ``magnitude_mode``, ``outlier_*`` and the family extras ``inflection`` / ``asymmetry``);
 * the solved noise record ``NoiseParams.record()`` (``sigma_floor``, ``floor_mean``, ``floor_cv``, ``snr_db_target``,
   ``floor_share`` or ``floor_sd_over_rise``, ``c1_over_c2``, ``c1``, ``c2``; or ``beyond_floor_sd`` for beyond-range curves);
-* the placement record (``placement``, ``n_levels``, ``n_repeats``) and the query record (``query_mode``). The spec's
+* the placement record (``placement``, ``n_levels``, ``n_repeats``) and the query record (``query_mode``, and
+  ``query_centres`` in ``around_rise`` mode). The spec's
   manifest column ``query_mode_share`` is represented by the recorded ``query_mode``: a single task draws one mode,
   and the share over a split is the mean of ``query_mode == <mode>`` across its manifest rows;
 * ``context_regime``, ``n_context``, ``n_resampled`` (redraws of a flat visible-curve draw), ``snr_db_achieved``
@@ -207,7 +208,9 @@ def sample_curve_task(cfg: Mapping[str, Any], rng: np.random.Generator, index: i
 
     regime, n_context = placement.sample_context_size(cfg["context_size"], rng, index)
     x_context, placement_record = placement.place_context(cfg["placement"], n_context, rng)   # [n_context]
-    x_query, query_record = placement.sample_query(cfg["query"], rng)                          # [n_query]
+    window = placement.RiseWindow(onset=curve.level_intensity(curve.shape.rise_fractions[0]), s50=params.s50,
+                                  width=params.rise_width)
+    x_query, query_record = placement.sample_query(cfg["query"], rng, window)                  # [n_query]
 
     y_context = noise.draw_responses(curve(x_context), params.offset, solved, rng)   # [n_context]
     y_query = noise.draw_responses(curve(x_query), params.offset, solved, rng)       # [n_query]

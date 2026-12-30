@@ -78,6 +78,11 @@ finetune:                           # one key per FinetuneConfig field (models/p
   crps_scale: 2.31668               # c (user, 2026-12-10): `loss-scale` on pretrained TabPFN-2.5, median over 16 steps (ratio 1.71-2.67), RTX 3060;
                                     # output/bed/finetuning/recruitment-prior/759e57389c38/loss_scale/. null = not measured (refused when crps_alpha > 0)
   loss_scale_steps: 16              # training steps (x tasks_per_step tasks) the loss-scale median is taken over (first principles: 256 tasks)
+  param_alpha: 0.0                  # weight p of the parameter term, (1 - p) x objective + p x mean_k(c_k L_k); 0 = off, as every run before version E
+  param_scale_threshold: 1.0        # c_k of the parameter term, one per parameter (unused at param_alpha 0)
+  param_scale_s50: 1.0
+  param_scale_saturation: 1.0
+  param_tau: 0.02                   # smoothing of the threshold and S50 crossings, in rise units (first principles: a fifth of the 10 % level)
 
 evaluate:                           # `evaluate` subcommand (plan Step 7); see EvaluateConfig in experiments/finetune_recruitment.py
   checkpoint: null                  # null = <run_dir>/best.ckpt; given to every model whose params have `checkpoint: null`

@@ -632,10 +632,11 @@ def run_loss_scale(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
                   "crps_grad_norm": result.crps_grad_norm,
                   "ratio": np.asarray(result.ce_grad_norm) / np.asarray(result.crps_grad_norm),
                   "ce": result.ce, "crps": result.crps,
+                  **{f"{name}_grad_norm": norms for name, norms in result.param_grad_norm.items()},
                   "task_indices": [" ".join(map(str, ix)) for ix in result.task_indices]}
                  ).to_csv(os.path.join(out_dir, LOSS_SCALE_TABLE), index=False)
     with open(record, "w", encoding="utf-8") as handle:
-        yaml.safe_dump({"crps_scale": result.scale, "statistic": "median of ce_grad_norm / crps_grad_norm",
+        yaml.safe_dump({"crps_scale": result.scale, **{f"param_scale_{k}": v for k, v in result.param_scales.items()}, "statistic": "median of ce_grad_norm / crps_grad_norm",
                         "generator_id": cfg.generator_id, "base_model": cfg.raw["base_model"],
                         "base_model_version": model_version(str(cfg.raw["base_model"])),
                         "finetune": dataclasses.asdict(settings)}, handle, sort_keys=False)

@@ -46,6 +46,25 @@ def test_each_version_changes_only_its_own_axis(name: str, axes: set[str]) -> No
         assert cfg["context_size"] == {"weights": {"uniform": 1.0}, "uniform": [1, 120]}
 
 
+def test_version_d_is_version_c_with_queries_near_the_rise() -> None:
+    c, d = _load("quiet_uniform"), _load("near_rise")
+    assert generator_id(c) == "b80399de514d"
+    assert {k for k in set(c) | set(d) if c.get(k) != d.get(k)} == {"name", "query"}
+    assert d["query"] == {**c["query"], "weights": {"uniform": 0.5, "around_rise": 0.5}}
+    modes = []
+    for i in range(400):
+        t = sample_curve_task(d, task_rng(d, "train", i), index=i)
+        modes.append(t.knobs["query_mode"])
+        assert ("query_centres" in t.knobs) == (modes[-1] == "around_rise")
+        if t.knobs.get("query_centres") == 2 and t.knobs["rise_width"] < 0.1:
+            level = t.knobs["offset"] + t.knobs["floor_mean"] + 0.1 * t.knobs["rise"]
+            grid = np.linspace(0.0, 1.0, t.mean_grid.size)
+            onset = float(np.interp(level, t.mean_grid, grid))      # the 10 % point of the true curve, not the parameter a
+            near = np.minimum(np.abs(t.x_query - onset), np.abs(t.x_query - t.s50))
+            assert np.median(near) < 1.5 * t.knobs["rise_width"]
+    assert abs(modes.count("around_rise") / 400 - 0.5) < 0.1
+
+
 def test_baseline_sd_and_rise_noise_meet_their_own_targets() -> None:
     cfg = _load("quiet_baseline")["noise"]
     rng = np.random.default_rng(0)

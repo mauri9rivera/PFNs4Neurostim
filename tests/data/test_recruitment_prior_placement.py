@@ -184,9 +184,25 @@ def test_query_uniform_on_unit_interval(cfg: dict[str, Any]) -> None:
     assert rec == {"query_mode": "uniform"}
 
 
-def test_query_around_rise_is_declared_but_not_built(cfg: dict[str, Any]) -> None:
-    with pytest.raises(NotImplementedError, match="Stage 3"):
-        pl.sample_query(_only(cfg["query"], "around_rise"), np.random.default_rng(0))
+def test_query_around_rise_centres_on_the_onset_and_s50(cfg: dict[str, Any]) -> None:
+    block = {**_only(cfg["query"], "around_rise"), "n_query": 20000}
+    x, rec = pl.sample_query(block, np.random.default_rng(0), pl.RiseWindow(onset=0.3, s50=0.7, width=0.02))
+    assert rec == {"query_mode": "around_rise", "query_centres": 2}
+    low, high = x[x < 0.5], x[x >= 0.5]
+    assert abs(low.size / x.size - 0.5) < 0.02
+    assert low.mean() == pytest.approx(0.3, abs=1e-3) and high.mean() == pytest.approx(0.7, abs=1e-3)
+    assert low.std() == pytest.approx(0.02, rel=0.03) and high.std() == pytest.approx(0.02, rel=0.03)
+
+
+def test_query_around_rise_truncates_drops_far_centres_and_falls_back_to_uniform(cfg: dict[str, Any]) -> None:
+    block = {**_only(cfg["query"], "around_rise"), "n_query": 20000}
+    x, rec = pl.sample_query(block, np.random.default_rng(1), pl.RiseWindow(onset=0.99, s50=1.2, width=0.1))
+    assert rec["query_centres"] == 1 and 0.0 <= x.min() and x.max() <= 1.0
+    assert (x == 1.0).mean() < 1e-3 and x.mean() == pytest.approx(0.915, abs=0.005)   # truncated, nothing piled on the edge
+    x, rec = pl.sample_query(block, np.random.default_rng(2), pl.RiseWindow(onset=1.1, s50=1.3, width=0.1))
+    assert rec["query_centres"] == 0 and x.mean() == pytest.approx(0.5, abs=0.01) and x.std() == pytest.approx(12 ** -0.5, rel=0.02)
+    with pytest.raises(ValueError, match="RiseWindow"):
+        pl.sample_query(block, np.random.default_rng(0))
 
 
 def test_same_seed_gives_identical_output(cfg: dict[str, Any]) -> None:
