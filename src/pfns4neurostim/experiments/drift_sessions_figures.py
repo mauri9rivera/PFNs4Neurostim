@@ -21,8 +21,9 @@ import pandas as pd
 from ..data.synthetic_drift_tracking import TARGET_SESSION, SpeedSeries, build_speed_series
 from ..visualization import drift_sessions as viz
 from ..visualization import style
-from .drift_forecast_sessions import SessionChannel, SessionsConfig, load_series
+from .drift_forecast_sessions import SessionChannel, SessionsConfig, load_channels, load_series
 from .drift_sessions_illustration import illustrated_channels, trace_electrodes
+from .drift_sessions_read import write_read_tables
 from .drift_tracking_speed import implant_of
 
 __all__ = ["load_tables", "cell_metrics", "session_figures", "illustration_figures", "tracking_figures", "SUMMARY_HISTORY",
@@ -98,7 +99,7 @@ def _one_rule(table: pd.DataFrame, rule: str) -> pd.DataFrame:
 
 
 def session_figures(cfg: SessionsConfig) -> list[str]:
-    """Draw the summary figures of a finished single-target ``drift_forecast_sessions`` run into ``<run_dir>/figures``.
+    """Draw the summary figures of a finished single-target ``drift_forecast_sessions`` run and write its summary tables.
 
     The forecast illustrations need refits of their own: :func:`illustration_figures`.
 
@@ -133,7 +134,8 @@ def session_figures(cfg: SessionsConfig) -> list[str]:
     }
     paths = [p for name, fig in figures.items() for p in style.save_figure(fig, fdir, name)]
     cells.drop(columns=["model_version"]).to_csv(os.path.join(cfg.run_dir, "tables", "cell_metrics.csv"), index=False)
-    return paths
+    channels = [ch for ch in load_channels(cfg) if np.isfinite(ch.onset)]
+    return paths + write_read_tables(cells, channels, os.path.join(cfg.run_dir, "tables"))
 
 
 def _series_forecast(channel: SessionChannel, block: Mapping[str, Any], seed: int, rows: Sequence[str],

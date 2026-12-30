@@ -784,6 +784,27 @@ def _cached_elsewhere(cfg: SessionsConfig, spec: SessionCellSpec) -> tuple[dict[
     return None
 
 
+def load_channels(cfg: SessionsConfig, series: Mapping[str, Any] | None = None) -> list[SessionChannel]:
+    """Every channel of a run, in the order of its implants.
+
+    Args:
+        cfg: Resolved config.
+        series: Pre-built series per implant; default built by the generator.
+
+    Returns:
+        The channels.
+    """
+    series = dict(series) if series is not None else load_series(cfg)
+    gen = sessions_module()
+    channels = []
+    for implant in cfg.raw["implants"]:
+        condition = gen.condition_of(implant, cfg.block)
+        local = cfg.block["conditions"][condition]["type"] in LOCAL_TYPES
+        channels += build_session_channels(series[implant], condition, cfg.raw["muscles"], local=local,
+                                           horizon=cfg.horizon)
+    return channels
+
+
 def run(
     cfg: SessionsConfig,
     *,
@@ -817,14 +838,7 @@ def run(
     if build_model is None or model_version is None:
         default_build, default_version = _default_model_hooks()
         build_model, model_version = build_model or default_build, model_version or default_version
-    series = dict(series) if series is not None else load_series(cfg)
-    gen = sessions_module()
-    channels = []
-    for implant in cfg.raw["implants"]:
-        condition = gen.condition_of(implant, cfg.block)
-        local = cfg.block["conditions"][condition]["type"] in LOCAL_TYPES
-        channels += build_session_channels(series[implant], condition, cfg.raw["muscles"], local=local,
-                                           horizon=cfg.horizon)
+    channels = load_channels(cfg, series)
     versions = {name: model_version(cfg.row(name)["model"], cfg.row(name)["params"]) for name in cfg.rows}
     specs = enumerate_session_cells(cfg, channels, versions)
     root = str(cfg.raw["cells_root"])
