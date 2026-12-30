@@ -32,6 +32,9 @@
 #   - Controls: 10 % of the (patient, target session) pairs (user): with P = 10 and c = P // 4 = 2, the pair (kept position
 #     p, k-th target) is a control iff (p + 2k + 1) % 10 == 0, i.e. 2 controls per target session, 8 distinct patients.
 #
+# AMENDMENT 2026-12-28 (user), before any phase-2 result: fatigue takes phase 1's amended definition (random starting level
+# and decay rate per session); see phase 1's header.
+#
 # Disclosures. (1)-(4) and (7) of phase 1's header hold. (2) here: TabPFN-2.5 conditions on up to 16 x 960 + 896 = 16,256
 # points, the GP rows on at most 2,500. (8) Generator-only audit of this design (2026-12-20, no model score read; 20 kept
 # patients per local condition): swap kept 20 of 21 draws (1 drop: too few territories); migration kept 20 of 31 (10 drops
@@ -125,6 +128,6 @@ synthetic_sessions:
                 duration_range: [8, 1920], origin_u_range: [0.05, 1.0], origin_overshoot: 1.25,
                 jump_log_mean: 0.871, jump_log_sd: 0.592, direction_neighbours: 3, exit_share: 0.075,
                 min_effect_electrodes: 1.0, activation_floor: 0.4, event_tries: 16}
-    fatigue: {type: fatigue, depth_log2: 0.5, tau_stimulations: 320}
+    fatigue: {type: fatigue, depth_log2: 0.5, sd_log2: 0.25, tau_range: [80, 1280]}   # tau in stimulations
     trend: {type: trend, total_log2: -0.75}
     baseline: {type: baseline, sd_log2: 0.25}

@@ -50,7 +50,7 @@ def _block(**changes: Any) -> dict[str, Any]:
             "swap": {"type": "swap", **local},
             "migration": {"type": "local_migration", **local, "jump_log_mean": 0.871, "jump_log_sd": 0.592,
                           "direction_neighbours": 3, "exit_share": 0.075},
-            "fatigue": {"type": "fatigue", "depth_log2": 0.5, "tau_stimulations": 20},
+            "fatigue": {"type": "fatigue", "depth_log2": 0.5, "sd_log2": 0.25, "tau_range": [5, 80]},
             "trend": {"type": "trend", "total_log2": -0.75},
             "baseline": {"type": "baseline", "sd_log2": 0.25},
         },
@@ -138,7 +138,10 @@ def test_valid_block_passes(block: dict[str, Any]) -> None:
     lambda b: b["conditions"]["migration"].update(exit_share=1.5),
     lambda b: b["conditions"]["migration"].update(direction_neighbours=0),
     lambda b: b["conditions"]["migration"].update(jump_log_sd=float("nan")),
-    lambda b: b["conditions"]["fatigue"].update(tau_stimulations=0),
+    lambda b: b["conditions"]["fatigue"].update(tau_range=[0, 80]),
+    lambda b: b["conditions"]["fatigue"].update(tau_range=[80, 5]),
+    lambda b: b["conditions"]["fatigue"].update(sd_log2=-0.1),
+    lambda b: b["conditions"]["fatigue"].update(tau_stimulations=20),                     # the fixed rate is gone
     lambda b: b.update(drifted_rtol=0.0),
     lambda b: b.update(protocols=["zigzag"]),
     lambda b: b["generator"].update(unknown=1),
@@ -285,15 +288,21 @@ def _log2_ratio(block: dict[str, Any], arm: sds.SyntheticSessionSeries, muscle: 
     return np.log2(_signal(arm, muscle) / base)                                                # [S, J, E]
 
 
-def test_fatigue_resets_every_session(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries],
-                                      xy: np.ndarray) -> None:
+def test_fatigue_level_and_rate_per_session(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries],
+                                            xy: np.ndarray) -> None:
     arm = series["msynth_fatigue_shuffle"]
     j = np.arange(N_STIM)
-    expected = -0.5 * (1.0 - np.exp(-j / 20.0))                                                # [J]
     for muscle in arm.emg_names:
-        ratio = _log2_ratio(block, arm, muscle, xy)
-        np.testing.assert_allclose(ratio[:, 0, :], 0.0, atol=1e-12)                            # each session starts at base
-        np.testing.assert_allclose(ratio, np.broadcast_to(expected[None, :, None], ratio.shape), atol=1e-9)
+        ratio = _log2_ratio(block, arm, muscle, xy)                                            # [S, J, E]
+        rows = _events(arm, muscle)
+        assert [(r["kind"], r["onset"]) for r in rows] == [("fatigue", s * N_STIM) for s in range(N_SESSIONS)]
+        level = np.array([r["params"]["log2_gain"] for r in rows])                             # [S]
+        tau = np.array([r["params"]["tau_stimulations"] for r in rows])                        # [S]
+        assert len(set(level)) == len(set(tau)) == N_SESSIONS                                  # both redrawn every session
+        assert (tau >= 5.0).all() and (tau <= 80.0).all()
+        np.testing.assert_allclose(ratio[:, 0, :], np.broadcast_to(level[:, None], ratio[:, 0, :].shape), atol=1e-9)
+        expected = level[:, None] - 0.5 * (1.0 - np.exp(-j[None, :] / tau[:, None]))           # [S, J]
+        np.testing.assert_allclose(ratio, np.broadcast_to(expected[..., None], ratio.shape), atol=1e-9)
 
 
 def test_trend_endpoints(block: dict[str, Any], series: dict[str, sds.SyntheticSessionSeries], xy: np.ndarray) -> None:

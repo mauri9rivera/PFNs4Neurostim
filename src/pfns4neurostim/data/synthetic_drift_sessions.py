@@ -14,8 +14,8 @@ sessions. Each condition of the ``synthetic_sessions:`` block applies one drift 
 - ``local_migration`` (local): a sequence of events; each translates the peaks of ``k`` territories from their current
   centroid toward one of the territory's nearest other seeds, by a log-normal distance; borders stay fixed
   (:func:`~pfns4neurostim.data.synthetic_drift.evaluate_peak_shifts`).
-- ``fatigue``, ``trend``, ``baseline`` (global): one log2 gain on every territory (fatigue within each session, reset at
-  every session; trend linear in ``tau``; baseline one N(0, sd^2) offset per session).
+- ``fatigue``, ``trend``, ``baseline`` (global): one log2 gain on every territory (fatigue: every session starts at its
+  own N(0, sd^2) level and decays at its own rate; trend linear in ``tau``; baseline one N(0, sd^2) offset per session).
 
 **Target sessions** (``target_sessions``, contract 1.1): the sessions whose origins are forecast. Phase 1 has one, the
 last session; phase 2 (snapshots, user 2026-12-20) has several, e.g. ``[4, 8, 12, 16]``. Each target session ``s`` has
@@ -88,7 +88,8 @@ __all__ = [
 ]
 
 #: Cohort stamp of this generator (conditions, time axis, seeding). Bump it whenever one of them changes; the harness
-#: hashes it with :func:`condition_block` into every cell identity.
+#: hashes it with :func:`condition_block` into every cell identity. The 2026-12-28 fatigue change keeps it: its new spec
+#: keys already change the digest of the fatigue cells, and the other five conditions' series are unchanged.
 COHORT: str = "synthetic-drift-sessions-2026-12-18"
 
 _LOG = logging.getLogger(__name__)
@@ -337,8 +338,9 @@ def _validate_condition(spec: Mapping[str, Any], name: str, n_stim: int) -> None
     _exact(spec, kind.keys | {"type"}, where)
     if spec["type"] == "fatigue":
         _number(spec["depth_log2"], f"{where}.depth_log2")
-        if _number(spec["tau_stimulations"], f"{where}.tau_stimulations") <= 0.0:
-            raise ValueError(f"synthetic_sessions{where}.tau_stimulations must be > 0.")
+        if _number(spec["sd_log2"], f"{where}.sd_log2") < 0.0:
+            raise ValueError(f"synthetic_sessions{where}.sd_log2 must be >= 0.")
+        _pair(spec["tau_range"], f"{where}.tau_range", 0.0, math.inf, open_low=True)
     elif spec["type"] == "trend":
         _number(spec["total_log2"], f"{where}.total_log2")
     elif spec["type"] == "baseline":
@@ -559,24 +561,53 @@ def _condition_null(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: 
     return ConditionResult(np.broadcast_to(evaluate(draw, xy), ctx.time.shape + (xy.shape[0],)).copy(), [], {})
 
 
+def _session_event(draw: G5Draw, ctx: PatientContext, session: int, kind: str,
+                   params: Mapping[str, float]) -> dict[str, Any]:
+    """The event row of a level redrawn at the start of one session (onset ``s * J``, duration 0, every territory).
+
+    Args:
+        draw: Base map.
+        ctx: Patient context.
+        session: Session index ``s``.
+        kind: Condition type.
+        params: The session's parameters; ``log2_gain`` is its starting level.
+
+    Returns:
+        One row of the series' ``events`` table (without the muscle).
+    """
+    return {"kind": kind, "onset": float(ctx.time[session, 0]), "duration": 0.0, "is_target": False,
+            "target_session": None, "territories": tuple(range(draw.n_territories)), "params": json.dumps(dict(params)),
+            "best_moved_electrodes": 0.0, "max_ratio": float(np.exp2(params["log2_gain"])), "tries": 1}
+
+
 def _condition_fatigue(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: PatientContext,
                        rng: np.random.Generator) -> ConditionResult:
-    """Fatigue: ``log2 gain(j) = -depth_log2 * (1 - exp(-j / tau_stimulations))`` in every session, reset at each start.
+    """Fatigue: ``log2 gain_s(j) = b_s - depth_log2 * (1 - exp(-j / tau_s))`` in session ``s`` (user, 2026-12-28).
+
+    Every session starts at its own level ``b_s ~ N(0, sd_log2^2)`` (as the baseline condition) and decays at its own
+    rate ``tau_s ~ LogUniform(tau_range)``: a small ``tau_s`` drops early and levels off, a large one declines almost
+    linearly and ends the session before reaching ``depth_log2``. Nothing carries over between sessions.
 
     Args:
         draw: Base map.
         xy: Electrode coordinates, shape [E, 2].
-        spec: ``depth_log2``, ``tau_stimulations``.
+        spec: ``depth_log2``, ``sd_log2``, ``tau_range`` (stimulations).
         ctx: Patient context.
-        rng: Condition generator (unused).
+        rng: Condition generator (the ``S`` levels as one vector, then the ``S`` rates).
 
     Returns:
-        The signal, no events.
+        The signal and one ``fatigue`` event per session (``log2_gain`` = ``b_s`` and ``tau_stimulations`` in params).
     """
-    j = np.arange(ctx.time.shape[1], dtype=float)                                              # [J]
-    gain = -float(spec["depth_log2"]) * (1.0 - np.exp(-j / float(spec["tau_stimulations"])))   # [J]
-    session = _uniform_gain(draw, xy, gain)                                                    # [J, E]
-    return ConditionResult(np.broadcast_to(session, ctx.time.shape + (xy.shape[0],)).copy(), [], {})
+    n_sessions, n_stim = ctx.time.shape
+    j = np.arange(n_stim, dtype=float)                                                          # [J]
+    levels = rng.normal(0.0, float(spec["sd_log2"]), n_sessions)                                # [S]
+    low, high = (float(v) for v in spec["tau_range"])
+    taus = [_log_uniform(rng, low, high) for _ in range(n_sessions)]
+    signal = np.stack([_uniform_gain(draw, xy, b - float(spec["depth_log2"]) * (1.0 - np.exp(-j / tau)))
+                       for b, tau in zip(levels, taus)])                                        # [S, J, E]
+    events = [_session_event(draw, ctx, s, "fatigue", {"log2_gain": float(b), "tau_stimulations": tau})
+              for s, (b, tau) in enumerate(zip(levels, taus))]
+    return ConditionResult(signal, events, {})
 
 
 def _condition_trend(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], ctx: PatientContext,
@@ -615,11 +646,7 @@ def _condition_baseline(draw: G5Draw, xy: np.ndarray, spec: Mapping[str, Any], c
     n_sessions, n_stim = ctx.time.shape
     offsets = rng.normal(0.0, float(spec["sd_log2"]), n_sessions)                               # [S]
     signal = np.stack([_uniform_gain(draw, xy, np.full(n_stim, b)) for b in offsets])           # [S, J, E]
-    every = tuple(range(draw.n_territories))
-    events = [{"kind": "baseline", "onset": float(ctx.time[s, 0]), "duration": 0.0, "is_target": False,
-               "target_session": None, "territories": every, "params": json.dumps({"log2_gain": float(b)}), "best_moved_electrodes": 0.0,
-               "max_ratio": float(np.exp2(b)), "tries": 1}
-              for s, b in enumerate(offsets)]
+    events = [_session_event(draw, ctx, s, "baseline", {"log2_gain": float(b)}) for s, b in enumerate(offsets)]
     return ConditionResult(signal, events, {})
 
 
@@ -1057,7 +1084,7 @@ CONDITION_TYPES: dict[str, ConditionType] = {
     "null": ConditionType(_condition_null, "none", frozenset()),
     "swap": ConditionType(_condition_local, "local", _LOCAL_KEYS),
     "local_migration": ConditionType(_condition_local, "local", _LOCAL_KEYS | _MIGRATION_KEYS),
-    "fatigue": ConditionType(_condition_fatigue, "global", frozenset({"depth_log2", "tau_stimulations"})),
+    "fatigue": ConditionType(_condition_fatigue, "global", frozenset({"depth_log2", "sd_log2", "tau_range"})),
     "trend": ConditionType(_condition_trend, "global", frozenset({"total_log2"})),
     "baseline": ConditionType(_condition_baseline, "global", frozenset({"sd_log2"})),
 }

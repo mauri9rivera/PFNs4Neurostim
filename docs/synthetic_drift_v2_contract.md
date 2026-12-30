@@ -22,7 +22,7 @@ with the forecast kept running); nothing here should make that harder, but it is
 | events overlap freely | **events of a condition are sequential** (the next starts after the previous ends) | the user; overlap/composition is a later phase |
 | three fixed origins `j0 in {240, 480, 720}` | **one origin per patient, placed inside the target event's transition** (+ a 10 % control with the onset inside the horizon) | a forecast is open-loop: an onset inside the horizon is invisible to every model |
 | local migration with no array margin | **at most `exit_share` = 7.5 % of migration events push a moved peak off the array** + an activation floor | the user chose "any moved peak exits" for a 5–10 % cap |
-| periodic GP with a 24 h period | period = **one session (960 stimulations)** | the clock is gone; the session is the only period left (fatigue repeats every session) |
+| periodic GP with a 24 h period | period = **one session (960 stimulations)** | the clock is gone; the session is the only period left (fatigue restarts every session; since 2026-12-28 at a random level and rate) |
 
 ## 1. Design (decided)
 
@@ -41,7 +41,7 @@ with the forecast kept running); nothing here should make that harder, but it is
 | `null` | null | base map throughout |
 | `swap` | swap | sequence of local swap events (section 1.2) ending with the **target event** |
 | `migration` | local_migration | the same with local migrations |
-| `fatigue` | fatigue | every session: log2 gain(j) = −`depth_log2`·(1 − exp(−j/`tau_stimulations`)), 0.5 and 320; **resets** every session |
+| `fatigue` | fatigue | session s: log2 gain(j) = b_s − `depth_log2`·(1 − exp(−j/τ_s)), depth 0.5; b_s ~ N(0, `sd_log2`²), sd 0.25 (as `baseline`), and τ_s ~ LogUniform(`tau_range`) = [80, 1280] stimulations, both **redrawn** every session (user, 2026-12-28; before: b_s = 0, τ = 320) |
 | `trend` | trend | log2 gain linear in `tau`, 0 at the first stimulation and `total_log2` = −0.75 at the last of the series |
 | `baseline` | baseline | log2 gain b_s ~ N(0, `sd_log2`²), sd 0.25, constant within session s, **redrawn** every session (reset) |
 
@@ -130,7 +130,7 @@ synthetic_sessions:
                 duration_range: [8, 1920], origin_u_range: [0.05, 1.0], origin_overshoot: 1.25,
                 jump_log_mean: 0.871, jump_log_sd: 0.592, direction_neighbours: 3, exit_share: 0.075, min_effect_electrodes: 1.0,
                 activation_floor: 0.4, event_tries: 16}
-    fatigue: {type: fatigue, depth_log2: 0.5, tau_stimulations: 320}
+    fatigue: {type: fatigue, depth_log2: 0.5, sd_log2: 0.25, tau_range: [80, 1280]}   # tau in stimulations
     trend: {type: trend, total_log2: -0.75}
     baseline: {type: baseline, sd_log2: 0.25}
 ```

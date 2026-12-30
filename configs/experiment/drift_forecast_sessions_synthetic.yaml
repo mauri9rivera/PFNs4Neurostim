@@ -28,6 +28,12 @@
 # onset to past completion) for the local conditions; NOT drifted, which is True for nearly every electrode late in a local
 # series.
 #
+# AMENDMENT 2026-12-28 (user), made AFTER the Stage 1 results of 2026-12-24 were read. fatigue only: every session now
+# starts at its own log2 level b_s ~ N(0, 0.25^2) (as baseline) and decays at its own rate, tau_s ~ LogUniform[80, 1280]
+# stimulations; before, every session started at the base map with tau = 320. Reason: realism (a patient is not equally
+# tired, nor tires in the same way, at every session), not a score. The depth (0.5), the other five conditions and their
+# cached cells are unchanged; the fatigue cells of 2026-12-24 belong to the old definition and must not be mixed in.
+#
 # Declared defaults (2026-12-18, agreed with the user, not tuned; disclosure 7 lists those the orchestrator proposed).
 #   - Sessions: 17 x 960 stimulations; nothing happens between sessions; a transition still running at a session's end
 #     continues at the next session's start (local conditions).
@@ -36,7 +42,8 @@
 #     its own duration D ~ LogUniform[8, 1920] stimulations along a half-cosine ramp with exact onset and completion; the
 #     last event is the TARGET event, whose onset is placed so that j0 falls inside its transition: u ~ U(0.05, 1.0), onset =
 #     tau(S - 1, j0) - u * 1.25 * D, so j0 lies between just after the onset and 25 % of D past completion); fatigue (every
-#     session, log2 gain -0.5 (1 - exp(-j / 320)), full recovery); trend (log2 gain linear in tau, 0 at the first stimulation
+#     session s, log2 gain b_s - 0.5 (1 - exp(-j / tau_s)), b_s ~ N(0, 0.25^2), tau_s ~ LogUniform[80, 1280], nothing carried
+#     over; amended 2026-12-28); trend (log2 gain linear in tau, 0 at the first stimulation
 #     and -0.75 at the last); baseline (per-session log2 gain ~ N(0, 0.25^2), redrawn every session). Global operations act on
 #     every electrode.
 #   - Controls (local conditions): 10 % of the kept patients (the 10th and 20th of 20) have the target onset inside the
@@ -57,8 +64,8 @@
 #     stimulations), and gp_periodic_learned with the period learned by type-II ML from gpytorch's default initialisation
 #     (no hint).
 #
-# Disclosures. (1) There is no clock (user, 2026-12-18): the only period left is the session (fatigue repeats every session,
-# baseline is redrawn every session); a daily cycle is not modelled, and the baseline condition stands in for day-to-day
+# Disclosures. (1) There is no clock (user, 2026-12-18): the only period left is the session (fatigue restarts every session
+# at a random level and rate, so it is not exactly periodic since 2026-12-28; baseline is redrawn every session); a daily cycle is not modelled, and the baseline condition stands in for day-to-day
 # reactivity. (2) The GP rows see at most 2,500 points while TabPFN-2.5 conditions on the full context (up to 16 x 960 + 896
 # = 16,256 points), so a history contrast mixes model and context size. (3) The GP scales t to [0, 1] over the context window
 # by max(span, 1) (the engine is unchanged from v1); with t in stimulations every context spans >= 63 stimulations, so it is
@@ -164,6 +171,6 @@ synthetic_sessions:
                 duration_range: [8, 1920], origin_u_range: [0.05, 1.0], origin_overshoot: 1.25,
                 jump_log_mean: 0.871, jump_log_sd: 0.592, direction_neighbours: 3, exit_share: 0.075,
                 min_effect_electrodes: 1.0, activation_floor: 0.4, event_tries: 16}
-    fatigue: {type: fatigue, depth_log2: 0.5, tau_stimulations: 320}
+    fatigue: {type: fatigue, depth_log2: 0.5, sd_log2: 0.25, tau_range: [80, 1280]}   # tau in stimulations
     trend: {type: trend, total_log2: -0.75}
     baseline: {type: baseline, sd_log2: 0.25}
