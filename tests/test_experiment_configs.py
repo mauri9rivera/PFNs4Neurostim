@@ -9,6 +9,7 @@ import glob
 import os
 
 import pytest
+import yaml
 
 from pfns4neurostim.config import load_experiment_config
 from pfns4neurostim.experiments.bed_reconstruction import load_bed_reconstruction_config
@@ -40,6 +41,11 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
         load_finetune_recruitment_config(path)
     elif os.path.basename(path).startswith("drift_synthetic_noise_"):
         load_drift_noise_config(path)
+    elif os.path.basename(path) == "bed_loo_elpd.yaml":   # read as plain YAML by scripts/bed_loo_elpd.py, no experiment runner
+        with open(path, encoding="utf-8") as f:
+            cfg_loo = yaml.safe_load(f)
+        roles = set(cfg_loo["models"].values())
+        assert cfg_loo["datasets"] and all(roles <= set(d) for d in cfg_loo["datasets"].values())
     else:
         cfg = load_experiment_config(path)
         assert cfg.models, f"{path}: no models"

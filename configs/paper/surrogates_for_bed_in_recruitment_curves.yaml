@@ -1,0 +1,72 @@
+# *Surrogates for BED in recruitment curves* (user, 2026-12-26): replaces *Active reconstruction (BED)*, *TabPFN-2.5-RC against
+# TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC*. Modelled on Fig. 3 of Tyagi et al. 2025.
+#
+#   CUDA_VISIBLE_DEVICES= python scripts/paper_figures.py --config configs/paper/surrogates_for_bed_in_recruitment_curves.yaml
+#
+# Environment pfns4neurostim-hbmep, on CPU: row 1 refits four models on one curve, the rectified-logistic among them.
+#
+# Finetuned model: version E since 2026-12-30 (user; checkpoint and rule: configs/experiment/finetune_recruitment_parameters.yaml).
+#   The example curve below was screened with the first checkpoint and is kept.
+# Row 1: one rat epidural SCS curve, each model fitted on the SAME first t pulses of the random design. t = the query count
+#   with the largest median R^2 gap between TabPFN-2.5-RC and the rectified-logistic model over the rat curves of row 3,
+#   among t >= min_queries (below 8 pulses the per-curve fit is only a constant mean, so its gap there is an artefact).
+#   The example curve is a DISPLAY CHOICE (user, 2026-12-27: narrow intervals, a visible saturation), not a typical or random one.
+#   Screened: the monopolar curves whose full-data rectified-logistic fit saturates inside the tested range (reach >= 0.95 of the
+#   plateau, >= 8 pulses on it; curve-parameters-shadow-test/tables/reference_parameters.csv) x repetitions with R^2 >= 0.6 for
+#   all four models at t and the finetuned model above the rectified-logistic: 58 pairs. Taken: the one whose four predicted
+#   curves change least over the last quarter of the range (at most 8 % of the target range). Panels print R^2.
+# Row 2: leave-one-out ELPD summed over every pulse of the dataset, absolute, as Fig. 3e-g: circle = ELPD, bar = its SE, triangle =
+#   difference from the best model with its SE (scripts/bed_loo_elpd.py, configs/experiment/bed_loo_elpd.yaml). hbMEP rat = the
+#   paper's own 900 curves / 46,056 pulses. TabPFN-2.5, its finetuned version and GP-MLL: exact, one refit per pulse, one curve
+#   at a time. Rectified-logistic: hbMEP's hierarchical Bayesian model, all curves jointly, PSIS-LOO.
+#   Per-pulse scores are floored at -20 nats on the range-normalised scale (rule of 2026-12-05): TabPFN's far-tail bars hold
+#   exactly zero mass, so its unfloored sum would be -inf on three datasets. The paper has no floor.
+# Row 3: R^2 over all sites against queries on the shared random design, median and IQR over curves (repetitions averaged per
+#   curve); y axis 0.4-1.0 (user), so anything lower is cut off. Rat = the 96 monopolar + 96 bipolar curves of the BED runs. The
+#   rectified-logistic model is fitted per curve by maximum likelihood here, and drawn from 8 queries on.
+# Caption must also say: the finetuned checkpoint was chosen after reading NINDS, hbMEP rat and TMS results (its rule used their ELPD); R^2 counts queried
+#   pulses too; the random design is used because the rectified-logistic model drives no design.
+kind: recruitment_surrogates
+name: surrogates_for_bed_in_recruitment_curves
+out_dir: output/paper-draft
+formats: [svg]
+models: [hbmep_rectified_logistic, gp_mll, tabpfn_v2_5, tabpfn_v2_5_rcft]
+design: random
+examples:
+  dataset: hbmep_rat
+  gap: {model: tabpfn_v2_5_rcft, other: hbmep_rectified_logistic, min_queries: 8}
+  task_id: hbmep_rat/monopolar/C8_med/amap08/LECR
+  rep: 4
+  interval: 0.95
+  dense_points: 200
+  check_atol: 0.01
+  device: cpu
+elpd:
+  dir: output/bed/loo-elpd
+  model_dirs: {tabpfn_v2_5_rcft: output/bed/finetuning/recruitment-prior/b80399de514d/lr_1.0e-5_params/loo-elpd}
+  order: [hbmep_rectified_logistic, tabpfn_v2_5, tabpfn_v2_5_rcft, gp_mll]   # top to bottom, same in every panel (user, 2026-12-27)
+  files: {hbmep_rectified_logistic: hbmep_bayes_rectified_logistic}   # the row 2 fit of this model is the hierarchical one
+r2: {readout: r2_all, ylim: [0.4, 1.0], first_query: {hbmep_rectified_logistic: 8}}
+datasets:
+  - key: hbmep_rat
+    title: "hbMEP rat SCS"
+    runs:                        # each entry: runs read together; several entries are pooled
+      - [output/bed/finetuning/bed-reconstruction/hbmep_rat/monopolar/version_e, output/bed/bed-reconstruction/hbmep_rat/monopolar/baseline]
+      - [output/bed/finetuning/bed-reconstruction/hbmep_rat/bipolar/version_e, output/bed/bed-reconstruction/hbmep_rat/bipolar/baseline]
+  - key: hbmep_tms
+    title: "hbMEP human TMS"
+    runs:
+      - [output/bed/finetuning/bed-reconstruction/hbmep_tms/version_e, output/bed/bed-reconstruction/hbmep_tms/baseline, output/bed/bed-reconstruction/hbmep_tms/rectified_logistic]
+  - key: ninds_apb
+    title: "NINDS TMS, APB"
+    runs:
+      - [output/bed/finetuning/bed-reconstruction/ninds_tms/apb/version_e, output/bed/bed-reconstruction/ninds_tms/apb/baseline, output/bed/bed-reconstruction/ninds_tms/apb/rectified_logistic]
+  - key: ninds_adm
+    title: "NINDS TMS, ADM"
+    runs:
+      - [output/bed/finetuning/bed-reconstruction/ninds_tms/adm/version_e, output/bed/bed-reconstruction/ninds_tms/adm/baseline, output/bed/bed-reconstruction/ninds_tms/adm/rectified_logistic]
+width: double
+height: 6.6                    # inches
+row_heights: [1.0, 1.0, 1.0]
+letter_xy: [-0.42, 1.2]           # one letter per row, at its first panel
+legend_ncol: 4

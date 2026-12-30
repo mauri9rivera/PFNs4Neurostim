@@ -43,8 +43,8 @@ def _valid(kind: str) -> dict[str, Any]:
 # ── KINDS ─────────────────────────────────────────────────────────────────────
 
 def test_kinds_registry_lists_the_figure_kinds() -> None:
-    assert set(pf.KINDS) == {"bo_overview", "bo_grid", "stress_regimes", "active_reconstruction",
-                             "drift_context_sensitivity", "finetuned_replay", "hbmep_style_comparison",
+    assert set(pf.KINDS) == {"bo_overview", "bo_grid", "stress_regimes", "recruitment_surrogates",
+                             "drift_context_sensitivity", "hbmep_style_comparison",
                              "reconstructions_across_models"}
 
 
@@ -54,11 +54,6 @@ def test_kinds_entry_is_a_renderer_and_a_key_set(kind: str) -> None:
     assert callable(renderer)
     assert isinstance(keys, frozenset) and keys
     assert not (keys & pf._COMMON_KEYS)   # the common keys are never repeated per kind
-
-
-def test_active_reconstruction_keys_carry_the_best_design_rule_and_the_reach_block() -> None:
-    keys = pf.KINDS["active_reconstruction"][1]
-    assert {"best_design", "reach", "convergence", "datasets", "recruitment"} <= keys
 
 
 # ── load_paper_config ─────────────────────────────────────────────────────────
@@ -169,138 +164,6 @@ def test_knob_from_run_missing_config_raises(tmp_path: Path) -> None:
         pf._knob_from_run(str(tmp_path))
 
 
-# ── Active reconstruction (BED): best own design, series, E2 ───
-
-PFN, GP, HB = "tabpfn_v2_5", "gp_mll", "hbmep_logistic5"
-SELECTION = {"metric": "auc_rmse_norm_all", "lower_is_better": True, "references": ["random"]}
-
-
-def _cells(auc: dict[tuple[str, str], float]) -> pd.DataFrame:
-    """``cells.csv``-like rows from (reconstructor, design_label) -> AUC; the design model is parsed from the label."""
-    rows = []
-    for (recon, label), value in auc.items():
-        design, _, model = label.partition(":")
-        for rep in (0, 1):
-            rows.append({"reconstructor": recon, "design": design, "design_label": label, "design_kind": "active",
-                         "design_model": model, "acq_type": design.removesuffix("_gp"),
-                         "auc_rmse_norm_all": value + 0.001 * rep})
-    return pd.DataFrame(rows)
-
-
-@pytest.fixture
-def cells() -> pd.DataFrame:
-    """Two surrogates with two own designs each, a cross-design cell, random for everyone, and a comparator."""
-    return _cells({
-        (PFN, "eig:tabpfn_v2_5"): 0.12, (PFN, "max_variance:tabpfn_v2_5"): 0.15, (PFN, "random"): 0.20,
-        (GP, "eig_gp:gp_mll"): 0.14, (GP, "max_variance_gp:gp_mll"): 0.11, (GP, "random"): 0.21,
-        (PFN, "max_variance_gp:gp_mll"): 0.01,        # a cross cell (GP's design read by the PFN): never the PFN's own design
-        (HB, "random"): 0.001,                # a comparator: must neither win nor appear
-        ("observed_mean", "random"): 0.3})
-
-
-def test_resolve_systems_picks_each_surrogates_best_own_design(cells: pd.DataFrame) -> None:
-    out = pf.resolve_systems(cells, [PFN, GP], SELECTION)
-    assert list(out.columns) == ["reconstructor", "design_label", "design", "role", "acq_type"]
-    got = list(zip(out["reconstructor"], out["design_label"], out["role"]))
-    assert got == [(PFN, "eig:tabpfn_v2_5", "best"), (GP, "max_variance_gp:gp_mll", "best"),
-                   (PFN, "random", "reference"), (GP, "random", "reference")]
-    assert out["acq_type"].tolist() == ["eig", "max_variance", "random", "random"]
-    assert out["design"].tolist() == ["eig", "max_variance_gp", "random", "random"]
-
-
-def test_resolve_systems_follows_the_drawing_order_and_the_metric_direction(cells: pd.DataFrame) -> None:
-    out = pf.resolve_systems(cells, [GP, PFN], SELECTION)
-    assert out["reconstructor"].tolist() == [GP, PFN, GP, PFN]
-    flipped = pf.resolve_systems(cells, [GP, PFN], {**SELECTION, "lower_is_better": False})   # highest AUC wins
-    assert flipped["design_label"].tolist() == ["random", "random"]   # random is each one's best, so no reference rows
-    assert flipped["role"].tolist() == ["best", "best"]
-
-
-def test_resolve_systems_omits_a_reference_that_is_the_best_design() -> None:
-    only_random = _cells({(PFN, "random"): 0.2, (GP, "random"): 0.2})
-    out = pf.resolve_systems(only_random, [PFN, GP], SELECTION)
-    assert out["role"].tolist() == ["best", "best"] and set(out["design_label"]) == {"random"}
-
-
-def test_resolve_systems_raises_for_a_surrogate_without_an_own_design(cells: pd.DataFrame) -> None:
-    with pytest.raises(ValueError, match="no own active design for \\['ghost'\\]"):
-        pf.resolve_systems(cells, [PFN, "ghost"], SELECTION)
-
-
-def test_resolve_systems_raises_for_a_reference_design_not_in_the_run(cells: pd.DataFrame) -> None:
-    with pytest.raises(ValueError, match="not in the run"):
-        pf.resolve_systems(cells, [PFN, GP], {**SELECTION, "references": ["halton"]})
-
-
-def test_declared_tau_reads_the_experiment_configs_block(tmp_path: Path) -> None:
-    path = _write(tmp_path / "e.yaml", {"figures": {"queries_to_tau": {"readout": "r2_all", "tau": 0.8}}})
-    assert pf.declared_tau(path, "r2_all") == 0.8
-
-
-@pytest.mark.parametrize("raw", [{"figures": {"queries_to_tau": None}}, {"figures": None}, {}])
-def test_declared_tau_is_none_when_the_config_declares_none(tmp_path: Path, raw: dict[str, Any]) -> None:
-    assert pf.declared_tau(_write(tmp_path / "e.yaml", raw), "r2_all") is None
-
-
-def test_declared_tau_is_none_without_a_config_path() -> None:
-    assert pf.declared_tau(None, "r2_all") is None
-
-
-def test_declared_tau_raises_on_another_readout(tmp_path: Path) -> None:
-    path = _write(tmp_path / "e.yaml", {"figures": {"queries_to_tau": {"readout": "r2_heldout", "tau": 0.8}}})
-    with pytest.raises(ValueError, match="readout 'r2_heldout'"):
-        pf.declared_tau(path, "r2_all")
-
-
-def test_real_bed_experiment_configs_declare_the_datasets_taus() -> None:
-    cfg = pf.load_paper_config(str(REPO / "configs" / "paper" / "active_reconstruction_bed.yaml"))
-    taus = {os.path.basename(str(d["tau_config"])).removeprefix("bed_reconstruction_").removesuffix(".yaml"):
-            pf.declared_tau(str(REPO / d["tau_config"]), cfg["reach"]["readout"]) for d in cfg["datasets"]}
-    assert taus["ninds_apb"] == taus["ninds_adm"] == 0.9 and taus["sparc9_cervical"] == 0.6
-    assert taus["hbmep_monopolar"] == taus["hbmep_bipolar"] == 0.8 and taus["inhouse"] is None   # in-house: undeclared
-
-
-def test_system_series_formats_the_legend_by_role(cells: pd.DataFrame) -> None:
-    spec = {"best": {"linestyle": "-", "legend": "{model}, own best design"},
-            "reference": {"linestyle": ":", "legend": "{model}, {design} design"}}
-    series = pf.system_series(pf.resolve_systems(cells, [PFN, GP], SELECTION), spec)
-    assert [s["legend"] for s in series] == ["TabPFN-2.5, own best design", "GP-MLL, own best design",
-                                            "TabPFN-2.5, random design", "GP-MLL, random design"]
-    assert [s["reference"] for s in series] == [False, False, True, True]
-    assert [s["linestyle"] for s in series] == ["-", "-", ":", ":"]
-    assert series[1]["design"] == "max_variance_gp" and series[1]["design_label"] == "max_variance_gp:gp_mll"
-
-
-def _steps(rows: list[tuple[str, str, int, int, float]]) -> pd.DataFrame:
-    """``steps.csv``-like rows from (reconstructor, design_label, task, query count, R^2); one rep."""
-    return pd.DataFrame([{"task_id": f"t{t}", "rep": 0, "design": lab.partition(":")[0], "design_label": lab,
-                          "reconstructor": r, "n_queries": n, "r2_all": v} for r, lab, t, n, v in rows])
-
-
-def test_reach_by_system_counts_censored_cells_in_the_denominator() -> None:
-    # PFN on its best design: task 0 crosses 0.9 at 10, task 1 at 15, task 2 never (censored); GP: all cross at 5
-    rows = []
-    for t, curve in enumerate(({5: 0.5, 10: 0.95, 15: 0.96}, {5: 0.5, 10: 0.6, 15: 0.92}, {5: 0.5, 10: 0.6, 15: 0.7})):
-        rows += [(PFN, "eig:tabpfn_v2_5", t, n, v) for n, v in curve.items()]
-        rows += [(GP, "max_variance_gp:gp_mll", t, n, 0.99) for n in curve]
-        rows += [(PFN, "other:tabpfn_v2_5", t, n, 0.99) for n in curve]          # not a drawn system: ignored
-    systems = pd.DataFrame([{"reconstructor": PFN, "design_label": "eig:tabpfn_v2_5", "design": "eig", "role": "best",
-                             "acq_type": "eig"},
-                            {"reconstructor": GP, "design_label": "max_variance_gp:gp_mll", "design": "max_variance_gp", "role": "best",
-                             "acq_type": "max_variance"}])
-    out = pf.reach_by_system(_steps(rows), systems, "r2_all", 0.9, "first")
-    pfn = out[out["reconstructor"] == PFN].sort_values("n_queries")
-    np.testing.assert_allclose(pfn["share"], [0.0, 1 / 3, 2 / 3])
-    gp = out[out["reconstructor"] == GP].sort_values("n_queries")
-    np.testing.assert_allclose(gp["share"], [1.0, 1.0, 1.0])
-    assert set(out["design_label"]) == {"eig:tabpfn_v2_5", "max_variance_gp:gp_mll"} and set(out["n_cells"]) == {3}
-
-
-def test_reach_by_system_raises_on_an_unknown_crossing() -> None:
-    systems = pd.DataFrame([{"reconstructor": PFN, "design_label": "random", "design": "random", "role": "best",
-                             "acq_type": "random"}])
-    with pytest.raises(ValueError, match="crossing 'sometime'"):
-        pf.reach_by_system(_steps([(PFN, "random", 0, 5, 0.5)]), systems, "r2_all", 0.9, "sometime")
 
 
 def test_legend_deduplicates_labels_across_axes_and_skips_private_ones() -> None:
@@ -405,3 +268,32 @@ def test_render_bo_grid_on_the_real_runs_writes_an_svg(tmp_path: Path) -> None:
         os.chdir(cwd)
         plt.close("all")
     assert written and all(p.endswith(".svg") and os.path.exists(p) for p in written)
+
+
+# ── Surrogates for BED in recruitment curves ──────────────────────────────────
+
+def test_largest_gap_count_takes_the_largest_median_gap_over_curves() -> None:
+    gaps = {5: (9.0, 9.0, 9.0), 8: (0.1, 0.3, 0.8), 9: (0.0, 0.2, 5.0)}     # n = 5 is below min_queries; the mean peaks at 9
+    rows = [{"task_id": t, "rep": rep, "design": "random", "reconstructor": m, "n_queries": n, "r2_all": r2 + 0.01 * rep}
+            for n, g in gaps.items() for t, d in zip("abc", g) for rep in (0, 1) for m, r2 in (("rc", d), ("hb", 0.0))]
+    rows.append({**rows[0], "design": "eig", "n_queries": 12, "r2_all": 99.0})        # another design: ignored
+    gap = {"model": "rc", "other": "hb", "min_queries": 8}
+    t, medians = pf.largest_gap_count(pd.DataFrame(rows), "random", "r2_all", gap)
+    assert t == 8 and medians.index.tolist() == [8, 9]
+    with pytest.raises(ValueError, match="no query count"):
+        pf.largest_gap_count(pd.DataFrame(rows), "random", "r2_all", {**gap, "min_queries": 50})
+
+
+def test_read_loo_stacks_shards_maps_names_and_fails_when_absent(tmp_path: Path) -> None:
+    (tmp_path / "d").mkdir()
+    for name in ("gp.0of2", "gp.1of2", "hier"):
+        pd.DataFrame({"task_id": [name], "lpd": [1.0]}).to_csv(tmp_path / "d" / f"{name}.csv", index=False)
+    out = pf.read_loo({"dir": str(tmp_path), "files": {"rl": "hier"}}, "d", ["gp", "rl"])
+    assert out["gp"]["task_id"].tolist() == ["gp.0of2", "gp.1of2"] and out["rl"]["task_id"].tolist() == ["hier"]
+    (tmp_path / "other" / "d").mkdir(parents=True)
+    pd.DataFrame({"task_id": ["own"], "lpd": [2.0]}).to_csv(tmp_path / "other" / "d" / "gp.csv", index=False)
+    block = {"dir": str(tmp_path), "model_dirs": {"gp": str(tmp_path / "other")}, "files": {"rl": "hier"}}
+    out = pf.read_loo(block, "d", ["gp", "rl"])
+    assert out["gp"]["task_id"].tolist() == ["own"] and out["rl"]["task_id"].tolist() == ["hier"]
+    with pytest.raises(FileNotFoundError):
+        pf.read_loo({"dir": str(tmp_path), "files": {}}, "d", ["absent"])

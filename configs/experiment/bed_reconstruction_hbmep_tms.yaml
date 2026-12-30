@@ -1,0 +1,77 @@
+# BED reconstruction on hbMEP's own human TMS data (Tyagi et al. 2025; user, 2026-12-16): 27 participants x 6 muscles = 162
+# recruitment curves. Built for one comparison: every surrogate against the authors' TMS rectified-logistic model
+# (scripts/hbmep_paper_joint_fit.py --study tms) after the last of 20 random queries.
+# Choices: every participant, muscle and pulse of the authors' analysis, 0 % MSO included; a site's target is the mean of its recorded
+# pulses; requery true (a repeated intensity returns its next pulse). Exploratory. Many proximal-muscle curves are flat, where an
+# error divided by the curve's range is mostly noise: report all curves, and the curves whose median response in the top
+# fifth of intensities reaches 0.05 mV (the usual MEP criterion), side by side. That split was set before any model was scored.
+experiment: bed_reconstruction
+tasks:
+  builder: hbmep_tms                     # key of experiments/bed_reconstruction.py::TASK_BUILDERS
+  args:
+    screening_config: configs/experiment/bed_screening_hbmep_tms.yaml
+  select:                                # filters on task meta (lists of values; null keeps all)
+    subject: null
+    condition: null
+    channel: null
+  max_tasks: null
+data_root: ./data
+output_root: output/bed/bed-reconstruction   # hierarchical layout (user, 2026-12-09): <root>/<dataset>[/<condition>]/<tag>
+cells_root: output/cells
+condition: null
+tag: baseline
+seed: 42
+device: cpu
+n_reps: 5                                # as the hbMEP rat runs
+held_out:
+  fraction: 0.0                          # no held-out set (user, 2026-11-27)
+requery: true
+online_y_scaler: minmax                  # 2026-11-30 (user): GP-MLL fails on raw y; TabPFN invariant
+budget: 20                               # pulses queried, n_init included; as the hbMEP rat runs
+n_init: 5                                 # = Boltzmann min_points, so its first scored prefix is a real fit (user, 2026-11-26)
+model_params: {tabpfn_v2_5: {device: cuda}}   # fantasy designs on the GPU (2026-11-30)
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean]   # full set; each phase overrides it (header)
+designs:                                 # final-query comparison on the shared random pulses; active designs not run yet
+  - {name: random, kind: active, acquisition: random, params: {}, models: null}
+run_designs: null
+cross: false
+readouts:
+  names: [rmse_norm, r2, sigma_spearman]
+  min_sites: 4                           # fewest sites for sigma_spearman (every level is scored)
+figures:
+  formats: [svg]
+  readout: rmse_norm_all                 # primary: every site, queried ones included (user, 2026-11-26)
+  curves_exclude: [observed_mean]         # left out of the error-curve figure (user, 2026-11-27); kept in the tables
+  fit_summary:                           # extra figures (user, 2026-11-29)
+    design_view: deployment              # curves / reach / calibration: each model on its own design + random
+    target_error: 0.10                   # queries to reach all-site nRMSE <= 10 % of the target range
+    paired_model: tabpfn_v2_5            # per-task AUC difference: this model minus each of
+    paired_against: [gp_mll]
+    calibration_readout: sigma_spearman_all   # SD vs |error| rank agreement (no coverage readout recorded)
+  illustration:                          # per-task reconstruction figures (refit on stored prefixes; small by default)
+    designs: all                         # every design of the run, one sub-folder each (user, 2026-12-01)
+    reps: [0]
+    max_tasks: null                      # every task of the run
+    snapshots: [0.25, 0.5, 0.75, 1.0]    # fractions of the queries (user, 2026-12-01: 4 panels)
+    reconstructors: null                 # all configured reconstructors
+    interval: 0.8                        # central coverage of the bands (mean +/- z SD), null = no band
+    bands_2d: false                      # bands on 2-D tasks
+    layout_2d: curves                     # 2-D layout: curves | surfaces (user, 2026-12-04)
+    dense_points: 120                    # prediction grid points per curve
+    check_atol: 0.01                     # refit vs stored all-site nRMSE (CPU refit of GPU cells)
+    device: cpu                          # refits never compete with GPU lanes
+    workers: 4                           # processes, one task each
+  elpd:                                  # ELPD (user, 2026-12-05): floor declared in the header
+    snapshots: [0.25, 0.5, 0.75, 1.0]
+    designs: deployment
+    device: cpu
+    workers: 4
+    floor_nats: -20.0                    # per-trial floor, nats on the range-normalised scale, every model
+  waveform_curves: null                  # screening views from the surrogate maps: in-house 3-D sweep only (2026-12-02)
+  queries_to_tau:                        # E2 (user, 2026-12-04; header): queries to R^2 >= tau, all sites
+    readout: r2_all
+    tau: 0.9                             # declared 2026-11-30 (user)
+    tau_grid: [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.92, 0.94, 0.96, 0.98]   # sensitivity (secondary figure)
+    best_by: auc_rmse_norm_all           # each surrogate's best own design: lowest median AUC of all-site nRMSE
+    lower_is_better: true
+    references: [random]                 # each surrogate on the shared random design

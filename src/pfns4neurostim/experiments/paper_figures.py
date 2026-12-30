@@ -8,14 +8,8 @@ Figures are named by title, never by number (research_design section 0 figure pl
   per BO outcome.
 * ``stress_regimes``       -- *NHP stress regimes (in vivo)*: row 1 what each knob does to one real channel, row 2 R^2 and
   row 3 exploration against each knob's x-axis.
-* ``active_reconstruction`` -- *Active reconstruction (BED)*: an example recruitment curve, Watson-style interaction
-  curves, then per dataset (columns) the R^2 convergence, the paired effect of a PFN- vs GP-driven design and E2 (the
-  share of tasks that reached the dataset's declared R^2 threshold by each query count). Every surrogate is drawn on its
-  best own design, resolved per dataset from the run's tables by one declared rule.
-* ``finetuned_replay``     -- *TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* and *Active designs with
-  TabPFN-2.5-RC*: the finetuned model against its untouched base on the real recruitment datasets (random design:
-  convergence, paired median difference, ELPD), then the active designs of both and of GP-MLL. The finetuned rows may be
-  absent from the tables (placeholders and a printed note), so the same command re-renders once they exist.
+* ``recruitment_surrogates`` -- *Surrogates for BED in recruitment curves*: one curve fitted by each model, leave-one-out
+  ELPD per dataset (after Tyagi et al. 2025, Fig. 3), R^2 against queries on the shared random design.
 * ``hbmep_style_comparison`` -- *hbMEP-style comparison on the hbMEP rat data*: the paper-style ELPD panels and example
   fits at declared percentiles, written into each run's ``figures/<preview_dir>/`` (the run's own figures are untouched).
 * ``reconstructions_across_models`` -- *Reconstructions across models*: example curves at declared percentiles, one
@@ -31,7 +25,7 @@ The built workshop items (*Multi-PFN benchmark table*, *How TabPFN updates*) are
 """
 from __future__ import annotations
 
-import copy
+import glob
 import os
 from typing import Any, Callable, Mapping, Sequence
 
@@ -40,10 +34,6 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from ..analysis import bed_threshold as E2
-from ..analysis.bed_elpd import elpd_by_system, paired_elpd
-from ..analysis.bed_replay_compare import paired_median_difference
-from ..analysis.bed_waveform_curves import best_designs
 from ..visualization import paper as P
 from ..visualization import stress as ST
 from ..visualization import style as S
@@ -56,8 +46,6 @@ __all__ = ["KINDS", "load_paper_config", "render"]
 _COMMON_KEYS: frozenset[str] = frozenset({"kind", "name", "out_dir", "formats"})
 #: Columns of ``steps.csv`` the BED panels read besides the readout (the file is large; nothing else is loaded).
 _STEP_COLUMNS: tuple[str, ...] = ("task_id", "rep", "design", "design_label", "reconstructor", "n_queries")
-#: Columns of ``cells.csv`` the best-design rule reads besides its metric.
-_CELL_COLUMNS: tuple[str, ...] = ("reconstructor", "design", "design_label", "design_kind", "design_model", "acq_type")
 
 
 def load_paper_config(path: str) -> dict[str, Any]:
@@ -270,18 +258,6 @@ def render_stress_regimes(cfg: dict[str, Any], out_dir: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # Active reconstruction (BED)
 # ---------------------------------------------------------------------------
-def _bed_run(run_dir: str, device: str | None = None) -> tuple[Any, dict[str, Any]]:
-    """A BED run's config object (models moved to ``device`` when given) and its raw resolved config."""
-    from .bed_reconstruction import BedReconstructionConfig  # noqa: PLC0415
-    from .bed_reconstruction_figures import _on_device  # noqa: PLC0415
-
-    with open(os.path.join(run_dir, "config.yaml"), encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh)
-    raw.pop("resolved", None)
-    raw = _on_device(raw, device) if device else copy.deepcopy(raw)
-    return BedReconstructionConfig(raw), raw
-
-
 def _task(cfg: Any, task_id: str) -> Any:
     """One task of a BED run, rebuilt from the data (the run config's builder)."""
     from .bed_reconstruction import build_tasks  # noqa: PLC0415
@@ -292,463 +268,154 @@ def _task(cfg: Any, task_id: str) -> Any:
     return found[0]
 
 
-def resolve_systems(cells: pd.DataFrame, reconstructors: Sequence[str], selection: Mapping[str, Any]) -> pd.DataFrame:
-    """The systems drawn for one run: each surrogate on its best own design, then each on the reference designs.
-
-    The best own design is :func:`~pfns4neurostim.analysis.bed_waveform_curves.best_designs` (the rule every BED run's
-    config declares), computed over the drawn surrogates only: the comparators (hbMEP curves, observed mean) never
-    compete for, or appear among, the drawn systems.
-
-    Args:
-        cells: ``tables/cells.csv`` of a run (:data:`_CELL_COLUMNS` and the rule's metric).
-        reconstructors: The surrogates drawn, in drawing order.
-        selection: ``{metric, lower_is_better, references}``.
-
-    Returns:
-        ``reconstructor, design_label, design, acq_type, role`` (``best`` rows in drawing order, then ``reference``
-        rows), the same columns whatever the run.
-
-    Raises:
-        ValueError: If a drawn surrogate has no own active design, or a reference design is not in the run.
-    """
-    drawn = [str(r) for r in reconstructors]
-    others = sorted(set(cells["reconstructor"].astype(str)) - set(drawn))
-    best = best_designs(cells, str(selection["metric"]), bool(selection["lower_is_better"]), exclude=others)
-    absent = [r for r in drawn if r not in set(best["reconstructor"])]
-    if absent:
-        raise ValueError(f"no own active design for {absent}.")
-    systems = E2.system_cells(cells, best, [str(r) for r in selection["references"]])
-    acq = dict(zip(best["design_label"], best["acq_type"]))
-    systems["acq_type"] = [acq.get(lab, lab) for lab in systems["design_label"]]                 # a reference: itself
-    systems = systems[systems["reconstructor"].isin(drawn)]
-    rank = systems["role"].map({"best": 0, "reference": 1}) * len(drawn) + systems["reconstructor"].map(
-        {r: i for i, r in enumerate(drawn)})
-    return systems.assign(_rank=rank).sort_values("_rank", kind="stable").drop(columns="_rank").reset_index(drop=True)
-
-
-def declared_tau(config_path: str | None, readout: str) -> float | None:
-    """The E2 threshold a BED experiment config declares (``figures.queries_to_tau.tau``), or None if it declares none.
-
-    Args:
-        config_path: The experiment YAML (``configs/experiment/bed_reconstruction_*.yaml``), or None.
-        readout: The readout this figure scores; must be the one the config declares.
-
-    Returns:
-        ``tau``, or None when the config has no ``queries_to_tau`` block (E2 not declared for that dataset).
-
-    Raises:
-        ValueError: If the declared readout differs from ``readout``.
-    """
-    if config_path is None:
-        return None
-    with open(config_path, encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh) or {}
-    block = (raw.get("figures") or {}).get("queries_to_tau")
-    if not block:
-        return None
-    if str(block["readout"]) != readout:
-        raise ValueError(f"{config_path}: E2 readout {block['readout']!r} is not {readout!r}.")
-    return float(block["tau"])
-
-
-def system_series(systems: pd.DataFrame, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Drawing series of the systems: linestyle and legend text by role (``best`` or ``reference``).
-
-    Args:
-        systems: :func:`resolve_systems` output.
-        spec: ``{best: {linestyle, legend}, reference: {linestyle, legend}}``; a legend is formatted with ``model`` and
-            ``design`` (the design name, e.g. ``random``).
-
-    Returns:
-        One ``{reconstructor, design, design_label, reference, linestyle, legend}`` per system, in order.
-    """
-    out = []
-    for row in systems.itertuples():
-        block = spec[str(row.role)]
-        model = S.model_label(str(row.reconstructor))
-        out.append({"reconstructor": str(row.reconstructor), "design": str(row.design),
-                    "design_label": str(row.design_label), "reference": row.role == "reference",
-                    "linestyle": block["linestyle"], "legend": str(block["legend"]).format(model=model, design=row.design)})
-    return out
-
-
-def reach_by_system(steps: pd.DataFrame, systems: pd.DataFrame, readout: str, tau: float, crossing: str) -> pd.DataFrame:
-    """E2 share reached by each query count for every system (censored cells stay in the denominator).
-
-    Args:
-        steps: Steps of the run (:data:`~pfns4neurostim.analysis.bed_threshold.CELL_KEYS`, ``n_queries``, ``readout``).
-        systems: :func:`resolve_systems` output.
-        readout: Per-step score column, higher is better.
-        tau: Declared threshold.
-        crossing: One of :data:`~pfns4neurostim.analysis.bed_threshold.CROSSINGS`.
-
-    Returns:
-        ``reconstructor, design_label, crossing, n_queries, share, n_cells``.
-
-    Raises:
-        ValueError: On an unknown ``crossing``.
-    """
-    if crossing not in E2.CROSSINGS:
-        raise ValueError(f"crossing {crossing!r} is not one of {E2.CROSSINGS}.")
-    mine = steps.merge(systems[["reconstructor", "design_label"]], on=["reconstructor", "design_label"])
-    grid = sorted(int(n) for n in mine["n_queries"].unique())
-    reach = E2.reach_share(E2.queries_to_threshold(mine, readout, tau), grid)
-    return reach[reach["crossing"] == crossing]
-
-
-def _draw_recruitment(ax: Any, block: Mapping[str, Any], selection: Mapping[str, Any]) -> None:
-    """One 1-D task refitted on each surrogate's best own design at one snapshot (the run's illustration code)."""
-    from ..evaluation import reconstruction as rc  # noqa: PLC0415
-    from ..visualization import bed_reconstruction as bviz  # noqa: PLC0415
-    from . import bed_reconstruction_figures as bf  # noqa: PLC0415
-
-    run = str(block["run"])
-    cfg, raw = _bed_run(run, str(block["device"]))
-    task = _task(cfg, str(block["task_id"]))
-    protected = sorted({int(s) for r in cfg.fixed_rules() for s in rc.fixed_rule_sites(task, r)})
-    split = rc.split_task(task, float(raw["held_out"]["fraction"]), cfg.seed, protected)
-    tdir = os.path.join(run, "tables")
-    cells = pd.read_csv(os.path.join(tdir, "cells.csv"))
-    systems = resolve_systems(cells, list(block["reconstructors"]), selection)
-    own = systems[systems["role"] == "best"].set_index("reconstructor")["design_label"]          # recon -> label
-    sequences = pd.read_csv(os.path.join(tdir, "sequences.csv"))
-    steps = pd.read_csv(os.path.join(tdir, "steps.csv"))
-    rep = int(block["rep"])
-    members = {}
-    for recon in block["reconstructors"]:
-        mine = cells[(cells["task_id"] == task.task_id) & (cells["rep"] == rep)
-                     & (cells["design_label"] == own[recon]) & (cells["reconstructor"] == recon)]
-        if mine.empty:
-            raise ValueError(f"{run}: no {recon} cell on design {own[recon]!r} for {task.task_id} rep {rep}.")
-        label = str(mine["design_label"].iloc[0])
-        seq = bf._sequence(task, split, sequences[(sequences["task_id"] == task.task_id) & (sequences["rep"] == rep)
-                                                  & (sequences["design_label"] == label)], "active")
-        stored = steps[(steps["task_id"] == task.task_id) & (steps["rep"] == rep) & (steps["design_label"] == label)]
-        members[recon] = (label, seq, stored)
-    snap = bf.resolve_snapshots(next(iter(members.values()))[1], [float(block["snapshot"])])
-    ill = bf.build_illustration(cfg, task, split, members, design=str(own.iloc[0]).partition(":")[0], rep=rep, snapshots=snap,
-                                coverage=float(block["interval"]), dense_points=int(block["dense_points"]),
-                                check_atol=float(block["check_atol"]))
-    ill = bviz.as_percent_of_max(ill)
-    bviz._panel_1d(ax, ill, ill.snapshots[0], bviz.interval_z(float(block["interval"])))
-    ax.set_xlabel(ill.axis_labels[0])
-    ax.set_ylabel(ill.response_label)
-    ax.set_title(str(block["title"]).format(t=ill.snapshots[0].t, total=len(next(iter(members.values()))[1])),
-                 fontsize=S.FONT_SIZES["title"])
-
-
-def _draw_interactions(axes: Sequence[Any], block: Mapping[str, Any]) -> None:
-    """Interaction curves of the truth map and of each surrogate's stored predicted map (``waveform_maps.csv``)."""
-    from ..analysis.bed_waveform_curves import map_pair_surfaces  # noqa: PLC0415
-    from ..data.bed_tasks import RESPONSE_LABEL_KEY  # noqa: PLC0415
-
-    run = str(block["run"])
-    cfg, _ = _bed_run(run)
-    task = _task(cfg, str(block["task_id"]))
-    maps = pd.read_csv(os.path.join(run, "tables", "waveform_maps.csv"))
-    meta = task.meta
-    names = (meta.get("subject", ""), meta.get("condition", ""), meta.get("channel", ""))
-    panels = [(str(block["truth_title"]), map_pair_surfaces(task.targets(), task.X_sites, task.axes, *names))]
-    for recon in block["reconstructors"]:
-        part = maps[(maps["task_id"] == task.task_id) & (maps["reconstructor"] == recon)
-                    & (maps["rep"] == int(block["rep"]))].sort_values("site")
-        if part.empty:
-            raise ValueError(f"{run}: waveform_maps.csv has no {recon} map of {task.task_id}.")
-        title = str(block["model_title"]).format(model=S.model_label(recon),
-                                                 design=str(part["design_label"].iloc[0]).split(":")[0],
-                                                 t=int(part["n_queries"].iloc[0]), total=int(part["n_total"].iloc[0]))
-        panels.append((title, map_pair_surfaces(part["mean"].to_numpy(float), task.X_sites, task.axes, *names)))
-    x_axis, s_axis = str(block["x_axis"]), str(block["series_axis"])
-    for i, (ax, (title, pairs)) in enumerate(zip(axes, panels)):
-        P.draw_interaction_curves(ax, pairs, x_axis, s_axis, label_levels=i == 0,
-                                  level_format=str(block["level_format"]))
-        ax.set_title(title, fontsize=S.FONT_SIZES["title"])
-        ax.set_xlabel(task.labels.get(x_axis, S.axis_label(x_axis)))
-        ax.set_xscale(str(block["x_scale"]))
-    axes[0].set_ylabel(task.labels.get(RESPONSE_LABEL_KEY, S.axis_label("bed_response")))
-    for ax in axes[1:]:
-        ax.sharey(axes[0])
-        ax.tick_params(labelleft=False)
-    handles, labels = axes[0].get_legend_handles_labels()                              # the levels, labelled once
-    axes[-1].legend(handles, labels, title=task.labels.get(s_axis, s_axis), loc="center left",
-                    bbox_to_anchor=(1.02, 0.5), frameon=False, fontsize=S.FONT_SIZES["annotation"],
-                    title_fontsize=S.FONT_SIZES["annotation"], ncol=1, handlelength=1.0, borderaxespad=0.2,
-                    labelspacing=0.2)
-
-
-def render_active_reconstruction(cfg: dict[str, Any], out_dir: str) -> list[str]:
-    """*Active reconstruction (BED)*: example curves, then R^2 convergence and E2 per dataset.
-
-    Rows: (1) the recruitment example and the Watson-style interaction curves; (2) R^2 vs queries; (3) E2, the share of
-    tasks (x reps) at ``R^2 >= tau`` by each query count, ``tau`` read from the dataset's experiment config (a
-    placeholder when it declares none). Rows 2-3 draw each surrogate on its best own design (:func:`resolve_systems`,
-    one declared rule) and on the reference designs; the design name is written in the row-2 panel, never in the
-    legend. No cross reconstruction (a surrogate on the other's design) is drawn (user, 2026-12-05).
-
-    Args:
-        cfg: The config (``recruitment``, ``interactions``, ``datasets`` each ``{run, title, tau_config}``,
-            ``best_design`` ``{metric, lower_is_better, references}``, ``convergence`` ``{reconstructors, best,
-            reference, design_note, floor}``, ``reach``
-            ``{readout, crossing, ylim}``, ``width``, ``height``, ``row_heights``, ``letter_xy``, ``legend_ncol``).
-        out_dir: Destination directory.
-
-    Returns:
-        Written paths.
-    """
-    S.apply_style()
-    datasets = list(cfg["datasets"])
-    conv_cfg, reach_cfg, selection = cfg["convergence"], cfg["reach"], cfg["best_design"]
-    readout, metric = str(reach_cfg["readout"]), str(selection["metric"])
-    fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(cfg["height"])), layout=S.LAYOUT_ENGINE)
-    rows = fig.subfigures(3, 1, height_ratios=[float(h) for h in cfg["row_heights"]])
-    ex = np.atleast_1d(rows[0].subplots(1, 1 + 1 + len(cfg["interactions"]["reconstructors"])))
-    _draw_recruitment(ex[0], cfg["recruitment"], selection)
-    _draw_interactions(list(ex[1:]), cfg["interactions"])
-    conv = np.atleast_1d(rows[1].subplots(1, len(datasets)))
-    reach_axes = np.atleast_1d(rows[2].subplots(1, len(datasets)))
-    for j, d in enumerate(datasets):
-        tables = os.path.join(str(d["run"]), "tables")
-        cells = pd.read_csv(os.path.join(tables, "cells.csv"), usecols=lambda c: c in {*_CELL_COLUMNS, metric})
-        systems = resolve_systems(cells, list(conv_cfg["reconstructors"]), selection)
-        steps = pd.read_csv(os.path.join(tables, "steps.csv"), usecols=[*_STEP_COLUMNS, readout])
-        steps = steps[steps["reconstructor"].isin(list(conv_cfg["reconstructors"]))]
-        shown = set(zip(systems["reconstructor"], systems["design_label"]))
-        drawn = steps[[pair in shown for pair in zip(steps["reconstructor"], steps["design_label"])]]  # the systems
-        series = system_series(systems, conv_cfg)
-        P.draw_r2_convergence(conv[j], drawn, series, floor=float(conv_cfg["floor"]))
-        notes = [(str(r.reconstructor), str(conv_cfg["design_note"]).format(design=r.acq_type))
-                 for r in systems[systems["role"] == "best"].itertuples()]
-        P.draw_design_note(conv[j], notes)
-        conv[j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
-        tau = declared_tau(d["tau_config"], readout)
-        if tau is None:
-            P.placeholder(reach_axes[j], S.PAPER_TAU_NOT_DECLARED_TEXT)
-        else:
-            reach = reach_by_system(drawn, systems, readout, tau, str(reach_cfg["crossing"]))
-            P.draw_queries_reach(reach_axes[j], reach, series, tau=tau, ylim=reach_cfg["ylim"])
-        if j:
-            for ax in (conv[j], reach_axes[j]):
-                ax.set_ylabel("")
-                ax.tick_params(labelleft=False)
-    _legend(rows[1], conv, int(cfg["legend_ncol"]))
-    _letters(cfg, [*ex, *conv, *reach_axes])
-    return S.save_figure(fig, out_dir, str(cfg["name"]), formats=tuple(cfg["formats"]))
-
-
-# ---------------------------------------------------------------------------
-# TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves / Active designs with TabPFN-2.5-RC
-# ---------------------------------------------------------------------------
-#: Columns of ``steps.csv`` the replay figures read besides the readouts.
-_REPLAY_STEP_COLUMNS: tuple[str, ...] = ("task_id", "rep", "design", "design_label", "reconstructor", "n_queries")
-#: The two paired metrics of the random-design figure (keys of ``random_design.readouts``).
-_PAIRED_METRICS: tuple[str, ...] = ("r2", "nrmse")
-
-
 def _replay_steps(run: str | Sequence[str], readouts: Sequence[str]) -> pd.DataFrame:
     """The columns of the run(s)' ``steps.csv`` the replay figures read (the file is large; nothing else is loaded)."""
     from .bed_reconstruction_figures import read_run_table  # noqa: PLC0415
 
-    wanted = {*_REPLAY_STEP_COLUMNS, *readouts}
+    wanted = {*_STEP_COLUMNS, *readouts}
     return read_run_table(run, "steps", usecols=lambda c: c in wanted)
 
 
-def _has_rows(steps: pd.DataFrame, reconstructor: str, design: str) -> bool:
-    """Whether the run holds ``reconstructor`` rows on ``design`` (the finetuned row appears once it has been run)."""
-    return bool(((steps["reconstructor"] == reconstructor) & (steps["design"] == design)).any())
-
-
-def _note_absent(run_dir: str | Sequence[str], reconstructor: str, design: str) -> None:
-    """Say, once per run and model, that a model's rows are not in the tables yet (the panel is then a placeholder)."""
-    print(f"[paper_figures] {run_dir}: no {reconstructor} rows on design {design!r} yet; its panels are placeholders.",
-          flush=True)
-
-
-def _replay_series(models: Sequence[str], design: str) -> list[dict[str, Any]]:
-    """Drawing series of ``models`` on one design (colour and linestyle from the model's style)."""
-    return [{"reconstructor": m, "design": design, "linestyle": S.model_style(m).linestyle,
-             "legend": S.PAPER_REPLAY_MODEL_LEGEND.format(model=S.model_label(m))} for m in models]
-
-
-def _render_replay_random(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
-    """*TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves*: four rows by one column per dataset.
-
-    Rows: all-site R^2 against queries and all-site nRMSE against queries (median and IQR over tasks, the read-out window
-    shaded); the median paired difference RC minus untouched at the declared query counts with its bootstrap CI (R^2 and
-    nRMSE); ELPD against the share of the budget. All on one model-free design (random), so both models reconstruct the
-    same queries. A dataset without RC rows draws the untouched model and placeholders.
+# ---------------------------------------------------------------------------
+# Surrogates for BED in recruitment curves
+# ---------------------------------------------------------------------------
+def per_curve_r2(steps: pd.DataFrame, design: str, readout: str) -> pd.DataFrame:
+    """R^2 per curve, model and query count on one design, repetitions averaged.
 
     Args:
-        cfg: The ``finetuned_replay`` config.
+        steps: ``steps.csv`` rows.
+        design: The design.
+        readout: Step readout column.
+
+    Returns:
+        ``task_id, n_queries`` index, one column per reconstructor.
+    """
+    rows = steps[steps["design"] == design]
+    return rows.groupby(["task_id", "n_queries", "reconstructor"])[readout].mean().unstack("reconstructor")
+
+
+def largest_gap_count(steps: pd.DataFrame, design: str, readout: str, gap: Mapping[str, Any]) -> tuple[int, pd.Series]:
+    """The query count with the largest median R^2 gap between two models (median over curves, repetitions averaged).
+
+    Args:
+        steps: ``steps.csv`` rows of the example dataset.
+        design: The shared design.
+        readout: Step readout column.
+        gap: ``{model, other, min_queries}``; the gap is ``model - other`` and only counts ``>= min_queries`` compete.
+
+    Returns:
+        ``(t, median gap per query count)``; ties go to the smaller count.
+
+    Raises:
+        ValueError: If no query count is eligible.
+    """
+    wide = per_curve_r2(steps, design, readout)
+    diff = (wide[str(gap["model"])] - wide[str(gap["other"])]).dropna()
+    diff = diff[diff.index.get_level_values("n_queries") >= int(gap["min_queries"])]
+    if diff.empty:
+        raise ValueError(f"largest_gap_count: no query count >= {gap['min_queries']} holds both models.")
+    medians = diff.groupby("n_queries").median()                                             # [Q]
+    return int(medians.idxmax()), medians
+
+
+def read_loo(block: Mapping[str, Any], dataset: str, models: Sequence[str]) -> dict[str, pd.DataFrame]:
+    """Pointwise leave-one-out rows of each model on one dataset (``scripts/bed_loo_elpd.py``; shards stacked).
+
+    ``block`` holds ``dir``, ``files`` (model -> file stem) and optionally ``model_dirs`` (model -> its own folder, e.g. one
+    checkpoint's).
+
+    Raises:
+        FileNotFoundError: If a model has no file.
+    """
+    out: dict[str, pd.DataFrame] = {}
+    for m in models:
+        folder = str(dict(block.get("model_dirs") or {}).get(m, block["dir"]))
+        stem = os.path.join(folder, dataset, str(dict(block["files"]).get(m, m)))
+        paths = [f"{stem}.csv"] if os.path.exists(f"{stem}.csv") else sorted(glob.glob(f"{glob.escape(stem)}.*of*.csv"))
+        if not paths:
+            raise FileNotFoundError(f"no leave-one-out rows at {stem}*.csv; run scripts/bed_loo_elpd.py.")
+        out[m] = pd.concat([pd.read_csv(p) for p in paths], ignore_index=True)
+    return out
+
+
+def _draw_examples(container: Any, axes: Sequence[Any], cfg: Mapping[str, Any], steps: pd.DataFrame,
+                   dataset: Mapping[str, Any]) -> None:
+    """Row 1: the config's example curve refitted by every model on the same first ``t`` random pulses."""
+    from ..evaluation import reconstruction as rc  # noqa: PLC0415
+    from . import bed_reconstruction_figures as bf  # noqa: PLC0415
+    from .bed_reconstruction import BedReconstructionConfig  # noqa: PLC0415
+
+    blk, design, readout = cfg["examples"], str(cfg["design"]), str(cfg["r2"]["readout"])
+    task_id, rep = str(blk["task_id"]), int(blk["rep"])
+    t, medians = largest_gap_count(steps, design, readout, blk["gap"])
+    run = next(r for r in dataset["runs"] if task_id in set(_replay_steps(r, [])["task_id"]))
+    raw = bf.read_run_config(run)
+    raw.pop("resolved")
+    bed = BedReconstructionConfig(bf._on_device(raw, str(blk["device"])))
+    task = _task(bed, task_id)
+    split = rc.split_task(task, float(raw["held_out"]["fraction"]), bed.seed, [])
+    seqs, stored = (x[(x["task_id"] == task_id) & (x["rep"] == rep) & (x["design_label"] == design)]
+                    for x in (bf.read_run_table(run, "sequences"), bf.read_run_table(run, "steps")))
+    seq = bf._sequence(task, split, seqs, "active")
+    ill = bf.build_illustration(bed, task, split, {m: (design, seq, stored) for m in cfg["models"]}, design=design, rep=rep,
+                                snapshots=[t], coverage=float(blk["interval"]), dense_points=int(blk["dense_points"]),
+                                check_atol=float(blk["check_atol"]))
+    here = steps[(steps["task_id"] == task_id) & (steps["rep"] == rep) & (steps["n_queries"] == t)]
+    scores = here.set_index("reconstructor")[readout].to_dict()
+    print(f"[paper_figures] example {task_id}, rep {rep}, t = {t} of {len(seq)}; median gap per query count: "
+          f"{medians.round(3).to_dict()}", flush=True)
+    print(f"[paper_figures] R^2 of the example: { {m: round(v, 3) for m, v in scores.items()} }", flush=True)
+    P.draw_recruitment_examples(axes, ill, scores)
+    container.suptitle(S.PAPER_RECRUITMENT_NOTE.format(title=dataset["title"], t=t, total=len(seq),
+                                                       percent=100.0 * t / len(seq)), fontsize=S.FONT_SIZES["title"])
+    container.supxlabel(ill.axis_labels[0], fontsize=S.FONT_SIZES["axis_label"])
+
+
+def render_recruitment_surrogates(cfg: dict[str, Any], out_dir: str) -> list[str]:
+    """*Surrogates for BED in recruitment curves*: example fits, leave-one-out ELPD, R^2 against queries.
+
+    Row 1 has one panel per model, rows 2 and 3 one per dataset. Every rule is in the config header.
+
+    Args:
+        cfg: The config.
         out_dir: Destination directory.
 
     Returns:
         Written paths.
     """
-    from .bed_reconstruction_figures import read_run_table, run_list  # noqa: PLC0415
+    from ..evaluation.loo_elpd import summarise_loo  # noqa: PLC0415
 
-    blk, rc, base, design = cfg["random_design"], str(cfg["finetuned"]), str(cfg["untouched"]), None
-    design = str(blk["design"])
-    datasets, readouts = list(cfg["datasets"]), dict(blk["readouts"])
-    boot, elpd_blk = blk["bootstrap"], blk["elpd"]
-    fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(blk["height"])), layout=S.LAYOUT_ENGINE)
-    rows = fig.subfigures(4, 1, height_ratios=[float(h) for h in blk["row_heights"]])
-    axes = [np.atleast_1d(row.subplots(1, len(datasets))) for row in rows]                   # [row][dataset]
-    for j, d in enumerate(datasets):
-        run = run_list(d["run"])
-        steps = _replay_steps(run, list(readouts.values()))
-        have = _has_rows(steps, rc, design)
-        if not have:
-            _note_absent(run, rc, design)
-        series = _replay_series([m for m in (base, rc) if _has_rows(steps, m, design)], design)
-        P.draw_convergence(axes[0][j], steps, series, value=readouts["r2"], ylabel=S.axis_label("r2_all_median"),
-                           ylim=[float(blk["floor"]), 1.0], window=blk["window"])
-        P.draw_convergence(axes[1][j], steps, series, value=readouts["nrmse"],
-                           ylabel=S.axis_label("rmse_norm_all_median"), ylim=[0.0, None], window=blk["window"])
-        axes[0][j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
-        tables = {m: paired_median_difference(steps, design=design, model=rc, other=base, readout=readouts[m],
-                                              query_counts=[int(n) for n in blk["query_counts"]],
-                                              n_boot=int(boot["n_boot"]), level=float(boot["level"]),
-                                              seed=int(boot["seed"])) for m in _PAIRED_METRICS} if have else {}
-        has_table = all(os.path.exists(os.path.join(r, "tables", "elpd.csv")) for r in run)
-        elpd = read_run_table(run, "elpd") if has_table else None
-        if have:
-            P.draw_paired_median_difference(axes[2][j], tables, model=rc, other=base, level=float(boot["level"]))
-        else:
-            P.placeholder(axes[2][j], S.PAPER_REPLAY_NO_ROWS_TEXT.format(model=S.model_label(rc)))
-        has_elpd = (elpd is not None and rc in set(elpd.loc[elpd["group"] == elpd_blk["group"], "reconstructor"]))
-        if has_elpd:
-            table = paired_elpd(elpd, rows=[base, rc], snapshots=[float(f) for f in elpd_blk["fractions"]],
-                                snapshot_key="frac", group=str(elpd_blk["group"]), n_sem=float(elpd_blk["n_sem"]))
-            P.draw_elpd_by_fraction(axes[3][j], table, [base, rc])
-        else:
-            P.placeholder(axes[3][j], S.PAPER_REPLAY_NO_ROWS_TEXT.format(model=S.model_label(rc)))
-        if j:
-            axes[0][j].set_ylabel("")
-            axes[0][j].tick_params(labelleft=False)                  # the R^2 axis is the same fixed range everywhere
-    _legend(rows[1], [*axes[0], *axes[1]], int(cfg["legend_ncol"]))
-    _legend(rows[2], list(axes[2]), len(_PAIRED_METRICS))
-    _letters(cfg, [ax for row in axes for ax in row])
-    return S.save_figure(fig, out_dir, str(blk["name"]), formats=tuple(cfg["formats"]))
-
-
-def _render_replay_active(cfg: Mapping[str, Any], out_dir: str) -> list[str]:
-    """*Active designs with TabPFN-2.5-RC*, one figure per entry of ``active_designs.figures`` (one per criterion).
-
-    Args:
-        cfg: The ``finetuned_replay`` config; ``active_designs`` holds the shared settings and ``figures``, a list of
-            ``{name, systems}``.
-        out_dir: Destination directory.
-
-    Returns:
-        Written paths, in the order of ``figures``.
-    """
-    shared = {k: v for k, v in cfg["active_designs"].items() if k != "figures"}
-    written: list[str] = []
-    for fig_spec in cfg["active_designs"]["figures"]:
-        written += _render_replay_active_one(cfg, {**shared, **fig_spec}, out_dir)
-    return written
-
-
-def _render_replay_active_one(cfg: Mapping[str, Any], blk: Mapping[str, Any], out_dir: str) -> list[str]:
-    """One active-design figure: R^2 and nRMSE against queries, E2, and ELPD, one column per dataset.
-
-    Each system of ``blk["systems"]`` is a reconstructor on its OWN design for one criterion (named explicitly, not
-    resolved by the best-design rule: the same criterion run by each surrogate), drawn solid; each
-    system's reconstructor on the shared reference design (random) is drawn lighter and thinner. Row 3 is E2: the share of
-    tasks (x reps) at ``R^2 >= tau`` by each query count, ``tau`` from the dataset's experiment config. Row 4 is the
-    held-out log predictive density of the same systems (mean +/- SEM) at ``blk["elpd"]["fractions"]`` of the budget; on
-    their own designs the systems are scored on different held-out trials, so no difference between them is tested. A
-    system with no rows in a run (not computed yet) is left out of that column, with a printed note.
-
-    Args:
-        cfg: The ``finetuned_replay`` config.
-        blk: The shared ``active_designs`` settings merged with one ``figures`` entry (``name``, ``systems``).
-        out_dir: Destination directory.
-
-    Returns:
-        Written paths.
-    """
-    from .bed_reconstruction_figures import read_run_table, run_list  # noqa: PLC0415
-
-    datasets = list(cfg["datasets"])
-    reach_cfg, ref_design = blk["reach"], str(blk["reference_design"])
-    readouts = dict(blk["readouts"])
-    fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(blk["height"])), layout=S.LAYOUT_ENGINE)
-    rows = fig.subfigures(4, 1, height_ratios=[float(h) for h in blk["row_heights"]])
-    axes = [np.atleast_1d(row.subplots(1, len(datasets))) for row in rows]                   # [row][dataset]
-    for j, d in enumerate(datasets):
-        run = run_list(d["run"])
-        steps = _replay_steps(run, list(readouts.values()))
-        series, systems = [], []
-        for spec in blk["systems"]:
-            recon, design = str(spec["reconstructor"]), str(spec["design"])
-            if not _has_rows(steps, recon, design):
-                _note_absent(run, recon, design)
-                continue
-            label = steps.loc[(steps["reconstructor"] == recon) & (steps["design"] == design), "design_label"].unique()
-            systems.append({"reconstructor": recon, "design_label": str(label[0]), "design": design})
-            series.append({"reconstructor": recon, "design": design, "design_label": str(label[0]), "linestyle": "-",
-                           "legend": S.PAPER_REPLAY_ACTIVE_LEGEND.format(model=S.model_label(recon), design=design)})
-        for spec in list(systems):                                   # the shared reference of each drawn reconstructor
-            recon = spec["reconstructor"]
-            if _has_rows(steps, recon, ref_design):
-                label = steps.loc[(steps["reconstructor"] == recon) & (steps["design"] == ref_design),
-                                  "design_label"].unique()
-                systems.append({"reconstructor": recon, "design_label": str(label[0]), "design": ref_design})
-                series.append({"reconstructor": recon, "design": ref_design, "design_label": str(label[0]),
-                               "linestyle": "-", "reference": True,
-                               "legend": S.PAPER_REPLAY_REFERENCE_LEGEND.format(model=S.model_label(recon),
-                                                                                design=ref_design)})
-        if not systems:                                              # none of this figure's systems is in the run yet
-            names = ", ".join(S.model_label(str(spec["reconstructor"])) for spec in blk["systems"])
-            for row in axes:
-                P.placeholder(row[j], S.PAPER_REPLAY_NO_ROWS_TEXT.format(model=names))
-            axes[0][j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
-            continue
-        P.draw_convergence(axes[0][j], steps, series, value=readouts["r2"], ylabel=S.axis_label("r2_all_median"),
-                           ylim=[float(blk["floor"]), 1.0])
-        P.draw_convergence(axes[1][j], steps, series, value=readouts["nrmse"],
-                           ylabel=S.axis_label("rmse_norm_all_median"), ylim=[0.0, None])
-        axes[0][j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
-        tau = declared_tau(d["tau_config"], str(reach_cfg["readout"]))
-        if tau is None:
-            P.placeholder(axes[2][j], S.PAPER_TAU_NOT_DECLARED_TEXT)
-        else:
-            frame = pd.DataFrame(systems)
-            drawn = steps.merge(frame[["reconstructor", "design_label"]], on=["reconstructor", "design_label"])
-            reach = reach_by_system(drawn, frame, str(reach_cfg["readout"]), tau, str(reach_cfg["crossing"]))
-            P.draw_queries_reach(axes[2][j], reach, series, tau=tau, ylim=reach_cfg["ylim"])
-        elpd = read_run_table(run, "elpd")
-        P.draw_elpd_by_system(axes[3][j], elpd_by_system(elpd, pd.DataFrame(systems), blk["elpd"]["fractions"]), series)
-        if j:
-            axes[0][j].set_ylabel("")
-            axes[0][j].tick_params(labelleft=False)
-            axes[3][j].set_ylabel("")
-            axes[2][j].set_ylabel("")
-            axes[2][j].tick_params(labelleft=False)                  # E2's share axis is 0-100 % everywhere
-    _legend(rows[1], [*axes[0], *axes[1]], int(cfg["legend_ncol"]))
-    _letters(cfg, [ax for row in axes for ax in row])
-    return S.save_figure(fig, out_dir, str(blk["name"]), formats=tuple(cfg["formats"]))
-
-
-def render_finetuned_replay(cfg: dict[str, Any], out_dir: str) -> list[str]:
-    """*TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC*.
-
-    Two figures from one config (the finetuned model and its untouched base, four real-recruitment datasets): the
-    random-design comparison (:func:`_render_replay_random`) and the active designs (:func:`_render_replay_active`).
-    Both read the runs' tables only; the finetuned rows may be absent (placeholders, a printed note), so the same
-    command re-renders once the runs have been computed.
-
-    Args:
-        cfg: The config (``datasets`` each ``{run, title, tau_config}``, ``finetuned``, ``untouched``, ``random_design``,
-            ``active_designs``, ``width``, ``letter_xy``, ``legend_ncol``).
-        out_dir: Destination directory.
-
-    Returns:
-        Written paths.
-    """
     S.apply_style()
-    return _render_replay_random(cfg, out_dir) + _render_replay_active(cfg, out_dir)
+    models, datasets = [str(m) for m in cfg["models"]], list(cfg["datasets"])
+    design, r2 = str(cfg["design"]), cfg["r2"]
+    first = {str(m): int(n) for m, n in dict(r2["first_query"]).items()}
+    fig = plt.figure(figsize=(S.FIG_WIDTHS[cfg["width"]], float(cfg["height"])), layout=S.LAYOUT_ENGINE)
+    rows = fig.subfigures(3, 1, height_ratios=[float(h) for h in cfg["row_heights"]])
+    top = np.atleast_1d(rows[0].subplots(1, len(models), sharex=True, sharey=True))
+    mid = np.atleast_1d(rows[1].subplots(1, len(datasets)))
+    low = np.atleast_1d(rows[2].subplots(1, len(datasets), sharey=True))
+    for j, d in enumerate(datasets):
+        steps = pd.concat([_replay_steps(r, [str(r2["readout"])]) for r in d["runs"]], ignore_index=True)
+        steps = steps[(steps["design"] == design) & steps["reconstructor"].isin(models)]
+        if str(d["key"]) == str(cfg["examples"]["dataset"]):
+            _draw_examples(rows[0], top, cfg, steps, d)
+        table = summarise_loo(read_loo(cfg["elpd"], str(d["key"]), models), models)
+        print(f"[paper_figures] {d['key']} leave-one-out ELPD\n{table.round(1).to_string(index=False)}", flush=True)
+        P.draw_loo_elpd(mid[j], table, order=cfg["elpd"]["order"], title=str(d["title"]))
+        shown = steps[steps["n_queries"] >= steps["reconstructor"].map(first).fillna(0)]
+        series = [{"reconstructor": m, "design": design, "linestyle": S.model_style(m).linestyle,
+                   "legend": S.PAPER_RECRUITMENT_LEGEND.get(m, S.model_label(m)),
+                   "color": S.PAPER_RECRUITMENT_COLORS.get(m, S.model_color(m))} for m in models]
+        P.draw_convergence(low[j], shown, series, value=str(r2["readout"]),
+                           ylabel=S.axis_label("r2_all_median") if j == 0 else "", ylim=r2["ylim"],
+                           band_alpha=S.PAPER_RECRUITMENT_BAND_ALPHA)
+        low[j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
+    handles, labels = mid[0].get_legend_handles_labels()
+    rows[1].legend(handles, labels, loc="outside lower center", ncols=len(labels), frameon=False,
+                   title=S.PAPER_LOO_XLABEL, title_fontsize=S.FONT_SIZES["axis_label"])
+    _legend(rows[2], list(low), int(cfg["legend_ncol"]))
+    _letters(cfg, [top[0], mid[0], low[0]])
+    return S.save_figure(fig, out_dir, str(cfg["name"]), formats=tuple(cfg["formats"]))
 
 
 # ---------------------------------------------------------------------------
@@ -878,11 +545,9 @@ KINDS: dict[str, tuple[Callable[[dict[str, Any], str], list[str]], frozenset[str
     "stress_regimes": (render_stress_regimes, frozenset({
         "knobs", "knob_titles", "models", "metrics", "min_snr_db", "default_marker_knobs", "schematic", "width",
         "height", "row_heights", "letter_xy", "legend_ncol"})),
-    "active_reconstruction": (render_active_reconstruction, frozenset({
-        "recruitment", "interactions", "datasets", "best_design", "convergence", "reach", "width",
-        "height", "row_heights", "letter_xy", "legend_ncol"})),
-    "finetuned_replay": (render_finetuned_replay, frozenset({
-        "datasets", "finetuned", "untouched", "random_design", "active_designs", "width", "letter_xy", "legend_ncol"})),
+    "recruitment_surrogates": (render_recruitment_surrogates, frozenset({
+        "models", "design", "examples", "elpd", "r2", "datasets", "width", "height", "row_heights", "letter_xy",
+        "legend_ncol"})),
     "hbmep_style_comparison": (render_hbmep_style_comparison, frozenset({
         "datasets", "preview_dir", "examples_dir", "elpd", "illustration"})),
     "reconstructions_across_models": (render_reconstructions_across_models, frozenset({

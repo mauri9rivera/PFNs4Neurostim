@@ -935,14 +935,16 @@ def split_queried_trials(trials: Sequence[np.ndarray], query_sites: np.ndarray, 
 
 
 def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, model: str, z: float,
-                 colored: bool = False) -> None:
+                 colored: bool = False, color: str | None = None, target: bool = True, note: str | None = None) -> None:
     """One (model, snapshot) panel: queried pulses, other pulses, predictive mean and its central band.
 
     ``colored`` False is the hbMEP-paper style (black mean, grey band, no target). ``colored`` True draws the mean and
-    band in the model's own colour and adds the target (site mean of the recorded trials) as a dashed line.
+    band in the model's own colour and adds the target (site mean of the recorded trials) as a dashed line; ``color`` replaces the model colour and
+    ``target`` False leaves that line out. ``note`` replaces the nRMSE in the corner.
     """
+    model_color = color or style.model_color(model)
     x_sites, xd = ill.X_sites[:, 0], ill.X_dense[:, 0]                                  # [S], [G]
-    if colored:
+    if colored and target:
         order = np.argsort(x_sites, kind="stable")                                     # [S]
         ax.plot(x_sites[order], ill.targets[order], color=style.BED_ILLUSTRATION_TARGET_COLOR,
                 ls=style.BED_ILLUSTRATION_TARGET_LINESTYLE, lw=style.LINE_WIDTH, zorder=2)
@@ -954,18 +956,18 @@ def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot,
         ax.plot(np.full(len(left), x_sites[i]), left, linestyle="", marker="o", color=style.BED_HBMEP_UNQUERIED_COLOR,
                 ms=style.MARKER_SIZE * style.BED_HBMEP_UNQUERIED_SIZE, mew=0, zorder=1)
     mean, std = np.asarray(snap.mean[model]), np.asarray(snap.std[model])               # [G], [G]
-    band_color = style.model_color(model) if colored else style.BED_HBMEP_BAND_COLOR
+    band_color = model_color if colored else style.BED_HBMEP_BAND_COLOR
     band_alpha = style.BAND_ALPHA if colored else style.BED_HBMEP_BAND_ALPHA
     if not (colored and model in style.BED_ILLUSTRATION_NO_BAND):
         ax.fill_between(xd, mean - z * std, mean + z * std, color=band_color, alpha=band_alpha, lw=0, zorder=2)
     ax.plot(x_sites[q_sites[:t]], q_vals[:t], linestyle="", marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
             ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE, mew=0, zorder=3)
     if colored:
-        ax.plot(xd, mean, **{**style.plot_kwargs(model, marker="", label="_nolegend_"), "zorder": 4})
+        ax.plot(xd, mean, **{**style.plot_kwargs(model, marker="", label="_nolegend_"), "zorder": 4, "color": model_color})
     else:
         ax.plot(xd, mean, color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH, zorder=4)
     ax.text(style.BED_ILLUSTRATION_TEXT_INSET, 1.0 - style.BED_ILLUSTRATION_TEXT_INSET,
-            style.BED_HBMEP_TEXT["score"].format(rmse=snap.rmse[model]) + _fallback_suffix(snap, model),
+            (note or style.BED_HBMEP_TEXT["score"].format(rmse=snap.rmse[model])) + _fallback_suffix(snap, model),
             transform=ax.transAxes, ha="left", va="top", fontsize=style.FONT_SIZES["annotation"], zorder=8,
             bbox=_TEXT_BOX)
 

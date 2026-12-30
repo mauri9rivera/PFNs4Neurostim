@@ -28,6 +28,7 @@ LOADERS: dict[str, Callable[..., BedTrials]] = {
     "5d_rat_slice": _lazy("bed_5d_rat", "load_5d_rat_slice"),
     "inhouse_7x7x7x10": _lazy("bed_inhouse_waveform", "load_inhouse_7x7x7x10"),
     "hbmep_rat": _lazy("bed_hbmep_rat", "load_hbmep_rat"),
+    "hbmep_tms": _lazy("bed_hbmep_tms", "load_hbmep_tms"),
     "sparc9": _lazy("bed_sparc9", "load_sparc9"),
     "ninds_tms": _lazy("bed_ninds_tms", "load_ninds_tms"),
 }
