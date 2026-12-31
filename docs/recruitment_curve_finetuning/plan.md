@@ -232,7 +232,7 @@ at 25 % and 50 % of the budget and loses about 0.13 nats per trial at 75–100 %
 Step 10 needs a new generator family, built while Step 9 trains, and trains with Step 9's chosen loss. Both compare
 against the Step 7 checkpoint at the same compute (100,000 tasks), and both select on synthetic data only.*
 
-- [ ] **Step 9: Add a CRPS term to the finetuning loss.**
+- [x] **Step 9: Add a CRPS term to the finetuning loss.** *Closed 2026-12-13: α = 0 chosen; the α = 1 arm is retired (user).*
   - Loss = (1 − α) · CE + α · c · CRPS, both from TabPFN's `_compute_regression_loss` (`crps_loss_weight`; CRPS is
     computed on the bar CDF, weighted by bar width). Both terms are proper scoring rules, so the loss stays proper.
   - No per-point weights, and none derived from the true curve parameters (user, 2026-12-10): they would make the
@@ -261,7 +261,9 @@ against the Step 7 checkpoint at the same compute (100,000 tasks), and both sele
     | 0.5 (`crps_0.5`) | 0.888 | 0.485 | 0.579 (0.563–0.595) | 0.1178 | 0.746 |
     Both arms are eligible (cover_90 0.884–0.895 at every context size). Paired per task, α = 0.5 − α = 0 is
     −0.0034 nats ELPD (bootstrap 95 % CI −0.0040 to −0.0028) and 0.0000 CRPS. **Under the rule, α = 0 is chosen** among the
-    two arms run; the CRPS term at α = 0.5 changed neither calibration nor CRPS. Whether α = 1 is run is open.
+    two arms run; the CRPS term at α = 0.5 changed neither calibration nor CRPS.
+  - *Closed 2026-12-13 (user):* the α = 1 arm is retired, not run. α = 0 is the Step 7 `lr_1.0e-5` checkpoint, already
+    replayed in Step 8, so the replay of the chosen arm needs no new run. Step 10's warp weight 0 is this checkpoint.
   - *Built 2026-12-10, not yet run on the cluster.* Loop: `objective`, `batch_loss_terms` and `measure_loss_scale` in
     `models/pfn/finetune/loop.py`; both terms in the train and validation logs (`ce`, `crps`). Config keys
     `finetune.crps_alpha`, `crps_scale`, `loss_scale_steps`; a CRPS run with `crps_scale: null` is refused. Evaluation:
@@ -283,6 +285,21 @@ against the Step 7 checkpoint at the same compute (100,000 tasks), and both sele
   - Success: the 5–12-query gain of Step 8 survives; the late-budget ELPD loss on NINDS (about −0.13 nats per trial
     at 75–100 %) closes; the predictive standard deviation shrinks more at queried than at unqueried intensities
     than in Step 7's logistic-only baseline.
+  - *Built 2026-12-13.* `gp_warp` in `families.py`: a logistic-4 on the warped axis `u(x) = s + (C(x) − C(s)) / C'(s)`,
+    with `C` the cumulative integral of `softplus(f)`, `f` one squared-exponential GP draw (lengthscale log-uniform
+    [0.05, 0.5]) on 256 knots over the tested range, extended linearly beyond it. Monotone by construction; s50 exact;
+    the 10–90 % rise width is solved exactly (not only the slope at s rescaled); the GP seed `warp_seed` is a manifest
+    knob; the draw runs BLAS single-threaded so its bytes do not depend on the thread count. The mvp and test generators,
+    their ids and draws are unchanged (pinned in tests). 38 new tests (`tests/data/test_recruitment_prior_gp_warp.py`).
+  - *GP amplitude 2.0 (user, 2026-12-13), chosen from synthetic shapes only.* Share of in-range warp curves whose largest
+    gap from the matched logistic-4 (same s50 and width) exceeds 0.10 h: 1 % at amplitude 0.5, 12 % at 1.0, 31 % at 2.0
+    (median gap 0.045 h). At 1.0 a null result would say little about the family.
+  - Arms: `configs/generator/recruitment_prior_warp025.yaml` (`62d5a3ce5b07`, weights 0.375 / 0.375 / 0.25) and
+    `_warp050.yaml` (`a47c349514c4`, 0.25 / 0.25 / 0.5); overlays `configs/experiment/finetuning/
+    finetune_recruitment_warp0{25,50}.yaml` (lr 1.0e-5, crps_alpha 0, test set unchanged). Trained locally.
+  - Known gap: `generate` stops with `FileExistsError` on the shared test split once it exists (train and validation are
+    complete by then); it should skip a complete split whose recorded config matches. The Step 8 replay of a warp
+    checkpoint needs the BED overlays to name it (they point at `lr_1.0e-5/best.ckpt`).
 
 ## Stage 2 — Second arm and stronger comparators (after a "go")
 
@@ -293,10 +310,47 @@ against the Step 7 checkpoint at the same compute (100,000 tasks), and both sele
   - Legacy defects not to carry over: an empty checkpoint saved after fit; checkpoint resume failing; the `.mlp.` pattern
     also matching `encoder.5.mlp`; an adapter initialisation 5–7× that of the parameter-efficient finetuning library (Hugging Face PEFT).
   - Tests: only the adapter weights receive gradients; merging is exact.
+  - *Built 2026-12-13, not yet run.* `models/pfn/finetune/lora.py`: 26 adapters (item-attention `_w_qkv` / `_w_out` and
+    `mlp.linear1/2` in layers 12–17 of 18, plus `decoder_dict.standard.0/.2`), matched by anchored paths and checked
+    against the expected set (`encoder.5.mlp` is never adapted); rank 8, α 8 (scaling 1), no dropout; PEFT
+    initialisation (A kaiming-uniform a = √5 on [r, in], B = 0; the legacy defect stored A as [in, r], 4.9–6.9× too
+    wide). 158,272 trainable parameters (1.55 %). L2-SP 0.003 on the effective weights (Σ‖sBA‖², the full arm's
+    Σ‖θ − θ₀‖² exactly), AdamW weight decay 0. Checkpoints hold the merged weights plus the adapters, so
+    `tabpfn_v2_5_rcft` serves them unchanged (its version string for full checkpoints is byte-identical). Config:
+    top-level `lora:` key (`null` = full; the contract test fixes the `finetune:` block's fields), overlay
+    `configs/experiment/finetuning/finetune_recruitment_lora.yaml`.
+  - Resume (`--resume`, `resume.state` after every interval validation) for both arms; the full arm had none. Resumed and
+    uninterrupted runs give identical weights and logs on CPU (not proven on GPU, where AMP may break bit-equality). The
+    full path is unchanged: same best and final weights hashes and log digests before and after the edits.
+  - Local smoke (29 steps): 0.76× the full arm's step time, 197 vs 513 MiB GPU memory; about 4.7 h projected on Narval.
+  - *Learning rate open (user).* Proposed sweep 1.0e-4 / 3.0e-4 / 1.0e-3, chosen on synthetic validation only, as in
+    Step 7 (1.0e-4 moves the effective weights about as fast as the full arm's 1.0e-5).
 - [ ] **Step 12: Same evaluation as Steps 7–8**, now with three rows: off-the-shelf, full + L2 penalty, low-rank
   adaptation.
 - [ ] **Step 13: Active designs and the hierarchical Bayesian comparator.**
   - Replay the finetuned rows on each model's declared best own design.
+  - *Done 2026-12-13 (active designs).* TabPFN-2.5-RC (`lr_1.0e-5`) now drives three designs on all four datasets:
+    `max_variance_rcft` (2026-12-09), `max_entropy_rcft` and `eig_rcft` (EIG, K = 32 strata, fantasy refit with the
+    finetuned weights). IMSE and EPIG are not run for the RC row (user, 2026-12-10). Computed locally on the RTX 3060
+    (2026-12-10 to 12-13), 0 failed cells; the finetuning BED runs under `output/bed/finetuning/bed-reconstruction/`
+    were assembled from the cache (hbMEP: 17,760 cells each). Figures: *Active designs with TabPFN-2.5-RC*, one per
+    criterion (max-variance, EIG, max-entropy; `configs/paper/finetuned_tabpfn_real_replay.yaml`). Paired statistics
+    on these designs are not run yet.
+  - *Hierarchical Bayesian row built 2026-12-13* (`hbmep_bayes_rectified_logistic`, `models/baselines/hbmep_bayes.py`):
+    hbMEP StandardHB rectified-logistic + Gamma, NUTS at the paper's real-data settings (4 chains × 4000 warmup / 4000
+    samples, thinning 4, target accept 0.8). A joint transductive row: one fit per (random design, rep, ELPD snapshot t)
+    over all 96 tasks of a condition, scored into `tables/elpd.csv` (group `same`) and `tables/joint_*.csv`, never into
+    the per-task tables (no AUC, no E2). Response scale C = median over tasks of each task's largest observed response
+    (causal; replaces the 2026-12-06 constant 1.494). Divergences are counted over every transition (NumPyro records them
+    only at kept draws). Existing cells stay cache hits (12,960 hits, identical tables).
+  - *Convergence and t = 5 (user, 2026-12-13), decided after the declared-settings smoke, before any comparison with
+    another model was read.* At t = 5 the posterior did not converge (max split R-hat 3.22, min bulk ESS 2.2; 29 of 96
+    tasks with scored R-hat(µ) > 1.01); from t = 10 the scored quantities were nearly converged (worst task 1.03). The row
+    is fitted from 10 queries (`min_queries: 10`): t = 10, 15, 20, 15 fits per condition. Convergence is judged per task
+    on the scored quantities (`hb_scored_converged`: split R-hat of the predictive mean at every scored site and of the
+    log density at every held-out trial ≤ 1.01). The all-parameter flag (R-hat ≤ 1.01, ESS ≥ 400, 0 divergences) is
+    still recorded and reported but does not decide; no fit or task is dropped.
+  - Local CPU portfolio: 4 lanes × 4 chains, about 1.1 GB each; starts after the Step 10 trainings finish.
   - Add the hbMEP hierarchical Bayesian transductive fit (idea document, "Bayesian hbMEP baseline") to the expected log
     predictive density comparison.
 

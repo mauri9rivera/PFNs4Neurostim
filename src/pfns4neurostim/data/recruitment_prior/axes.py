@@ -23,7 +23,7 @@ from pfns4neurostim.data.recruitment_prior.families import (
 )
 from pfns4neurostim.data.recruitment_prior.noise import is_flat
 from pfns4neurostim.data.recruitment_prior.sampling import (
-    draw_log_uniform, draw_option, draw_uniform, require_finite,
+    draw_integer, draw_log_uniform, draw_option, draw_uniform, require_finite,
 )
 
 __all__ = [
@@ -79,7 +79,7 @@ class CurveParams:
     """Every shape-side knob of one curve (the manifest record of Axes 1-4 and 6).
 
     Attributes:
-        family: Registry name (``rectified_logistic`` | ``logistic5``).
+        family: Registry name (``rectified_logistic`` | ``logistic5`` | ``gp_warp``).
         moment_case: ``in_range`` | ``late`` | ``beyond`` | ``early``.
         s50: Half-maximal intensity (x units; [0, 1] is the tested range).
         threshold: Threshold per the family convention (library ``a`` for the rectified-logistic, the intensity of the
@@ -89,8 +89,9 @@ class CurveParams:
         rise: Rise ``h`` (1.0 in the normalised magnitude mode).
         magnitude_mode: ``normalised`` | ``raw``.
         outlier_mode: ``none`` | ``some``.
-        extras: Family-specific values: ``inflection`` (rectified-logistic ``v``, response units) or ``asymmetry``
-            (logistic-5 ``v``).
+        extras: Family-specific values: ``inflection`` (rectified-logistic ``v``, response units), ``asymmetry``
+            (logistic-5 ``v``), or ``gp_lengthscale`` and ``warp_seed`` (Gaussian-process warp; the seed of the warp's
+            draw, so the curve is reproducible from its manifest row and the config).
         outlier_share: Share of outlying trials (0 when ``outlier_mode == 'none'``).
         outlier_scale_over_rise: Outlier scale in units of the rise (0 when ``none``).
     """
@@ -143,10 +144,10 @@ def sample_family(block: Mapping[str, Any], rng: np.random.Generator) -> str:
         The family name.
 
     Raises:
-        NotImplementedError: If a deferred family (``gp_warp``) is drawn.
+        ValueError: If an unknown family is drawn.
     """
     name = draw_option(block["weights"], rng)
-    get_family(name)  # raises NotImplementedError for a deferred family, ValueError for an unknown one
+    get_family(name)  # raises ValueError for an unknown family
     return name
 
 
@@ -162,14 +163,17 @@ def sample_family_extras(
         rng: Random generator.
 
     Returns:
-        Extras by name (e.g. ``{'inflection': v}``).
+        Extras by name (e.g. ``{'inflection': v}``); an integer knob is stored as a float.
     """
     spec = get_family(family)
     out: dict[str, float] = {}
     for knob in spec.extras:
         bounds = block[family][knob.cfg_key]
-        draw = draw_log_uniform if knob.log_uniform else draw_uniform
-        value = draw(bounds, rng, f"family.{family}.{knob.cfg_key}")
+        name = f"family.{family}.{knob.cfg_key}"
+        if knob.integer:
+            value = float(draw_integer(bounds, rng, name))
+        else:
+            value = (draw_log_uniform if knob.log_uniform else draw_uniform)(bounds, rng, name)
         out[knob.name] = value * rise if knob.scale_by_rise else value
     return out
 
@@ -285,12 +289,13 @@ def sample_curve_params(
     extras = sample_family_extras(family, cfg["family"], magnitude.rise, rng)
     fractions = check_fractions(cfg["steepness"]["rise_fractions"])
     spec = get_family(family)
+    block = cfg["family"][family]
     if moment.quantity == "s50":
         s50 = moment.value
-        threshold = spec.threshold_from_s50(s50, rise_width, magnitude.rise, extras, fractions)
+        threshold = spec.threshold_from_s50(s50, rise_width, magnitude.rise, extras, fractions, block)
     else:
         threshold = moment.value
-        s50 = spec.s50_from_threshold(threshold, rise_width, magnitude.rise, extras, fractions)
+        s50 = spec.s50_from_threshold(threshold, rise_width, magnitude.rise, extras, fractions, block)
     return CurveParams(
         family=family, moment_case=moment.case, s50=s50, threshold=threshold, rise_width=rise_width,
         offset=magnitude.offset, rise=magnitude.rise, magnitude_mode=magnitude.mode, outlier_mode=outliers.mode,
@@ -335,8 +340,9 @@ def build_curve(params: CurveParams, cfg: Mapping[str, Any], rng: np.random.Gene
     Args:
         params: Output of :func:`sample_curve_params`.
         cfg: The loaded generator config (family block and ``steepness.rise_fractions``).
-        rng: Random generator for families that draw a random function (none in this generator version; the
-            deferred Gaussian-process warp will); the two logistic families do not consume it.
+        rng: Unused; kept so a family that draws at build time can. No family does: the Gaussian-process warp draws
+            its seed (``warp_seed``) with the other extras in :func:`sample_curve_params`, so its threshold is known
+            before the curve is built and the curve is a pure function of its knobs.
 
     Returns:
         A callable :class:`Curve` (``curve(x) -> mu``, ``.s50``, ``.threshold``, ``.native_params()``).

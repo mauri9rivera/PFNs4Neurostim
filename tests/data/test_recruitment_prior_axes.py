@@ -1,6 +1,8 @@
 """Shape-side axis samplers of the recruitment-curve prior (plan Step 2): shares, off switches, fail-fast.
 
-The generator config is loaded read-only; every "axis off" case edits a deep copy.
+The generator config is loaded read-only; every "axis off" case edits a deep copy. The fixture is the minimal first
+version's file with the ``family.gp_warp`` block of the generator version 2 file (plan Step 10), whose implementation
+keys the minimal first version does not declare; every other key, the weights included, is the minimal first version's.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from pfns4neurostim.data.recruitment_prior.families import FAMILIES
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _CFG = os.path.join(_ROOT, "configs", "generator", "recruitment_prior_mvp.yaml")
+_CFG_V2 = os.path.join(_ROOT, "configs", "generator", "recruitment_prior_warp050.yaml")
 FAMILY_NAMES = tuple(FAMILIES)
 N_SHARE_DRAWS = 10_000  # generator_spec.md, tests table: shares within 2 % over 10,000 draws
 SHARE_ATOL = 0.02
@@ -29,7 +32,10 @@ S50_ATOL = 1e-8
 @pytest.fixture(scope="module")
 def cfg() -> dict[str, Any]:
     with open(_CFG, encoding="utf-8") as fh:
-        return yaml.safe_load(fh)
+        out = yaml.safe_load(fh)
+    with open(_CFG_V2, encoding="utf-8") as fh:
+        out["family"]["gp_warp"] = yaml.safe_load(fh)["family"]["gp_warp"]
+    return out
 
 
 def _one_hot(weights: dict[str, float], name: str) -> dict[str, float]:
@@ -187,7 +193,7 @@ def test_logistic5_with_v1_is_the_four_parameter_logistic(cfg: dict[str, Any]) -
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Record, reproducibility, deferred family, fail-fast
+# Record, reproducibility, the warp family, fail-fast
 # ----------------------------------------------------------------------------------------------------------------------
 def test_knobs_is_a_flat_record_of_every_sampled_value(cfg: dict[str, Any]) -> None:
     for p in _draw(cfg, 40):
@@ -204,13 +210,14 @@ def test_same_seed_same_params(cfg: dict[str, Any]) -> None:
     assert _draw(cfg, 30, seed=7) != _draw(cfg, 30, seed=8)
 
 
-def test_drawing_the_deferred_gp_warp_family_raises(cfg: dict[str, Any]) -> None:
+def test_gp_warp_family_is_drawn_with_its_two_extras(cfg: dict[str, Any]) -> None:
+    """Generator version 2 (plan Step 10): the warp is no longer deferred; it draws a lengthscale and a seed."""
     arm = _with(cfg, "family", "gp_warp")
-    with pytest.raises(NotImplementedError, match="later generator version"):
-        sample_curve_params(arm, np.random.default_rng(0))
-    p = _draw(cfg, 1)[0]
-    with pytest.raises(NotImplementedError, match="later generator version"):
-        build_curve(CurveParams(**{**p.__dict__, "family": "gp_warp"}), cfg, np.random.default_rng(0))
+    lo, hi = cfg["family"]["gp_warp"]["lengthscale"]
+    for p in _draw(arm, 100):
+        assert p.family == "gp_warp" and set(p.extras) == {"gp_lengthscale", "warp_seed"}
+        assert lo <= p.extras["gp_lengthscale"] <= hi
+        assert p.extras["warp_seed"] == int(p.extras["warp_seed"])
 
 
 def test_weight_zero_gp_warp_is_never_drawn(cfg: dict[str, Any]) -> None:

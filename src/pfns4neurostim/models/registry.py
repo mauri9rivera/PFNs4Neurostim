@@ -52,6 +52,10 @@ class ModelSpec:
             ``version_fn(params) -> version string`` that includes the file's weights hash. ``model_version(name,
             params)`` calls it; ``None`` for every other row, whose ``version`` is a fixed string.
         notes: Short provenance note for tables and captions.
+        joint_unit: True for a reconstructor fitted jointly over every task of a BED run at one (design, rep, query
+            count) instead of per task (the hbMEP hierarchical Bayesian row); ``experiments/bed_reconstruction`` runs it
+            as joint units, never through the per-task reconstruction cells. Its factory returns the raw engine (no
+            ``SurrogateAdapter``).
     """
 
     key: str
@@ -64,6 +68,7 @@ class ModelSpec:
     bar_acquisition: bool = False
     version_fn: Optional[Callable[[Mapping[str, Any]], str]] = None
     notes: str = ""
+    joint_unit: bool = False
 
 
 def _build_tabpfn_v2_5(device: str = "cpu", n_estimators: int = 1, acquisition_form: str = "bars", **kwargs: Any) -> Any:
@@ -100,17 +105,28 @@ def _rcft_checkpoint(params: Mapping[str, Any]) -> str:
     checkpoint = params.get("checkpoint")
     if not checkpoint:
         raise ValueError(
-            "tabpfn_v2_5_rcft needs its checkpoint: set model_params.tabpfn_v2_5_rcft.checkpoint to the path of a "
-            "checkpoint written by finetune.checkpoint.save_checkpoint (configs/model/tabpfn_v2_5_rcft.yaml).")
+            "a finetuned row (tabpfn_v2_5_rcft*) needs its checkpoint: set model_params.<row>.checkpoint to the path of a "
+            "checkpoint written by finetune.checkpoint.save_checkpoint (configs/model/tabpfn_v2_5_rcft*.yaml).")
     return str(checkpoint)
 
 
 def _rcft_version(params: Mapping[str, Any]) -> str:
-    """Version string of the finetuned row: names the prior and carries the checkpoint's weights hash (P0.1)."""
-    from .pfn.finetune.checkpoint import checkpoint_hash  # noqa: PLC0415 - heavy import, load on demand
+    """Version string of the finetuned row: names the prior and carries the checkpoint's weights hash (P0.1).
 
-    return ("TabPFN v2.5 finetuned on the recruitment-curve prior (finetuning plan Step 5), weights "
-            f"{checkpoint_hash(_rcft_checkpoint(params))}, target transform off")
+    A low-rank adaptation checkpoint (plan Step 11) stores merged weights, so it loads exactly like a full-finetuning one;
+    its version adds the adapter settings. The string of a full-finetuning checkpoint is unchanged.
+    """
+    from .pfn.finetune.checkpoint import checkpoint_hash, checkpoint_record  # noqa: PLC0415 - heavy import, load on demand
+
+    path = _rcft_checkpoint(params)
+    version = ("TabPFN v2.5 finetuned on the recruitment-curve prior (finetuning plan Step 5), weights "
+               f"{checkpoint_hash(path)}, target transform off")
+    record = checkpoint_record(path)
+    if record["finetune_method"] == "lora":
+        lora = record["lora_config"]
+        version += (f", low-rank adaptation (plan Step 11): rank {lora['rank']}, alpha {lora['alpha']:g}, last "
+                    f"{lora['n_layers']} layers, targets {'+'.join(lora['targets'])}, base weights {record['base_model_version']}")
+    return version
 
 
 def _build_tabpfn_v2_5_rcft(device: str = "cpu", n_estimators: int = 1, acquisition_form: str = "bars",
@@ -246,6 +262,22 @@ def _build_hbmep_logistic5(device: str = "cpu", **kwargs: Any) -> Any:
     return HbmepCurveSurrogate(curve="logistic5", **kwargs)
 
 
+def _build_hbmep_bayes_rectified_logistic(device: str = "cpu", **kwargs: Any) -> Any:
+    """Construct the hbMEP hierarchical Bayesian joint fit (StandardHB by NUTS; hbmep environment only).
+
+    Args:
+        device: Ignored (CPU NUTS); kept for a uniform factory signature.
+        **kwargs: NUTS settings and unit rules forwarded to ``HbmepBayesJointFit``
+            (``configs/model/hbmep_bayes_rectified_logistic.yaml``).
+
+    Returns:
+        An ``HbmepBayesJointFit`` (a joint-unit engine, not wrapped in a ``SurrogateAdapter``).
+    """
+    from .baselines.hbmep_bayes import HbmepBayesJointFit  # noqa: PLC0415 - load on demand (needs libs/hbmep)
+
+    return HbmepBayesJointFit(curve="rectified_logistic", **kwargs)
+
+
 def _build_boltzmann(device: str = "cpu", **kwargs: Any) -> Any:
     """Construct the 4-parameter Boltzmann comparator (NINDS TMS reconstruction, Hyp D).
 
@@ -346,6 +378,19 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
             "the weights hash, so read it with model_version(key, params). One-dimensional curves only."
         ),
     ),
+    # Plan Step 10 arms (2026-12-13): the same finetuned surrogate on a checkpoint trained on generator version 2 (Gaussian-
+    # process warp family at weight 0.25 / 0.5). Separate rows so one BED run can hold them next to tabpfn_v2_5_rcft.
+    **{f"tabpfn_v2_5_rcft_warp{tag}": ModelSpec(
+        key=f"tabpfn_v2_5_rcft_warp{tag}",
+        version=f"TabPFN v2.5 finetuned on the recruitment-curve prior with the GP warp at weight {weight} (plan Step 10)",
+        family="pfn",
+        factory=_build_tabpfn_v2_5_rcft,
+        supports=("ei", "ucb", "ts_marginal"),
+        bar_acquisition=True,
+        version_fn=_rcft_version,
+        notes=(f"As tabpfn_v2_5_rcft, on a checkpoint finetuned on generator version 2 (gp_warp weight {weight}). Needs "
+               "model_params.checkpoint; the version string carries the weights hash."),
+    ) for tag, weight in (("025", "0.25"), ("050", "0.5"))},
     "gp_mll": ModelSpec(
         key="gp_mll",
         version="gpytorch ExactGP (RBF), converged L-BFGS MLL, float64, 5 starts ranked by train-mode NLML, noise floor 1e-3",
@@ -515,6 +560,25 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         notes=(
             "The paper's best sigmoid (logistic-5; v = 1 is the Boltzmann form), same Gamma ML fit and rules as "
             "hbmep_rectified_logistic. pfns4neurostim-hbmep environment only; never drives a design."
+        ),
+    ),
+    "hbmep_bayes_rectified_logistic": ModelSpec(
+        key="hbmep_bayes_rectified_logistic",
+        version="hbMEP StandardHB rectified-logistic + Gamma (libs/hbmep v0.9.0), hierarchical Bayesian transductive "
+                "joint fit over every task at one (design, rep, query count), NumPyro NUTS via hbmep.infer.run "
+                "(4 chains x 4000 warmup / 4000 samples, thinning 4, target accept 0.8, tree depth 10: the paper's "
+                "real-data settings), one feature level per task, x = 100 x MinMax, y / C (C = median over tasks of "
+                "the largest observed response), posterior-predictive mean / total-variance SD / log-mean-exp Gamma "
+                "density, divergences over every transition, raw y v2 2026-12-13",
+        family="baseline",
+        factory=_build_hbmep_bayes_rectified_logistic,
+        supports=("random",),
+        joint_unit=True,
+        notes=(
+            "The paper's own estimator (Tyagi et al. 2025): StandardHB fitted by NUTS, pooling every task of the run "
+            "through shared hyperpriors (transductive: each task's first t queries, all tasks at the same t). Joint "
+            "units (rep x ELPD snapshot), random design only; scored at the ELPD snapshots only (no AUC, no E2). "
+            "pfns4neurostim-hbmep environment only; never drives a design. Report `hb_converged` next to any claim."
         ),
     ),
 }

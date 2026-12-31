@@ -7,6 +7,8 @@ Five subcommands, each with ``--config`` and dotted ``--set`` overrides (one-lin
     python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetune_recruitment_mvp.yaml --set evaluate.checkpoint=<path>
     python -m pfns4neurostim finetune_recruitment figures --config configs/experiment/finetune_recruitment_mvp.yaml
     python -m pfns4neurostim finetune_recruitment loss-scale --config configs/experiment/finetune_recruitment_mvp.yaml
+    python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetuning/finetune_recruitment_lora.yaml --set finetune.learning_rate=3.0e-4 tag=lora_r8_lr_3.0e-4
+    python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetuning/finetune_recruitment_lora.yaml --set finetune.learning_rate=3.0e-4 tag=lora_r8_lr_3.0e-4 --resume
 
 ``loss-scale`` (plan Step 9) measures ``finetune.crps_scale`` (c), the median ratio of the CE and CRPS step-gradient
 norms of the pretrained model over the first ``finetune.loss_scale_steps`` training steps, and writes ``loss_scale.csv``
@@ -26,10 +28,17 @@ number of tasks excluded from a metric) to ``<run_dir>/evaluate/``. No pass/fail
 from the logs and ``evaluate/summary.csv`` of the runs named by ``figures.runs`` under ``<output_root>/<generator_id>/``
 and writes the SVGs to ``<output_root>/<generator_id>/<figures.output_dir>/``; nothing is recomputed.
 Nothing is overwritten unless ``--overwrite`` is given, and ``finetune`` and ``evaluate`` refuse shards whose generator
-id differs from the one computed from their generator config.
+id differs from the one computed from their generator config. ``finetune --resume`` continues an interrupted run from its
+``resume.state`` (plan Step 11; the loop writes it after every interval validation).
+
+**Low-rank adaptation (plan Step 11).** The top-level ``lora:`` key selects the method: ``null`` is full finetuning
+(Steps 5-9, unchanged), a mapping with every :class:`~pfns4neurostim.models.pfn.finetune.lora.LoRAConfig` field
+(``rank``, ``alpha``, ``n_layers``, ``targets``) trains only low-rank adapters. It is a key of its own, not part of the
+``finetune:`` block, so the block keeps exactly the :class:`FinetuneConfig` fields. A config may be a thin overlay
+(``extends:``, :func:`pfns4neurostim.config.load_extended_yaml`), e.g. ``configs/experiment/finetuning/finetune_recruitment_lora.yaml``.
 
 Config keys: ``experiment`` (``finetune_recruitment``), ``tag``, ``generator_config``, ``test_generator_config``,
-``shard_root``, ``output_root``, ``base_model``, ``shards`` (``n_train``, ``n_validation``, ``n_test``, ``shard_size``),
+``shard_root``, ``output_root``, ``base_model``, ``lora`` (``null`` or the adapter block), ``shards`` (``n_train``, ``n_validation``, ``n_test``, ``shard_size``),
 the ``finetune`` block (one key per :class:`~pfns4neurostim.models.pfn.finetune.loop.FinetuneConfig` field;
 ``learning_rate`` has no default anywhere) the ``evaluate`` block (:class:`EvaluateConfig`) and the ``figures`` block (:class:`FiguresConfig`).
 """
@@ -47,7 +56,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from pfns4neurostim.config import _load_group, apply_overrides
+from pfns4neurostim.config import _load_group, apply_overrides, load_extended_yaml
 from pfns4neurostim.data.preprocessing import ONLINE_Y_MODES
 from pfns4neurostim.data.recruitment_prior.generator import generator_id
 from pfns4neurostim.data.recruitment_prior.placement import FIXED_REGIME
@@ -55,9 +64,10 @@ from pfns4neurostim.data.recruitment_prior.shards import COMPLETE_NAME, CONFIG_N
 from pfns4neurostim.evaluation import recruitment_test as rt
 from pfns4neurostim.evaluation.robustness import bootstrap_ci
 from pfns4neurostim.models.pfn.finetune.checkpoint import checkpoint_hash
+from pfns4neurostim.models.pfn.finetune.lora import LoRAConfig, validate_lora_config
 from pfns4neurostim.models.pfn.finetune.loop import (
-    BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME, TRAIN_LOG_NAME, VALIDATION_LOG_NAME, FinetuneConfig, FinetuneResult,
-    LossScale, Y_TRANSFORMS_OFF, finetune, measure_loss_scale, validate_config,
+    BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME, RESUME_STATE_NAME, TRAIN_LOG_NAME, VALIDATION_LOG_NAME, FinetuneConfig,
+    FinetuneResult, LossScale, Y_TRANSFORMS_OFF, finetune, measure_loss_scale, validate_config,
 )
 from pfns4neurostim.models.registry import build_surrogate, model_version
 from pfns4neurostim.seeding import rng_for, set_seed
@@ -80,7 +90,8 @@ ALL_SIZES = "all"
 #: Top-level keys the run adds to its resolved ``config.yaml``; the loader skips them, so that file reloads as a config.
 _RUN_RECORD_KEYS: frozenset[str] = frozenset({"command", "resolved"})
 #: Files of a finished run; ``--overwrite`` removes them before training, so a crash never leaves the old run's files.
-_RUN_OUTPUTS: tuple[str, ...] = (BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME, TRAIN_LOG_NAME, VALIDATION_LOG_NAME)
+_RUN_OUTPUTS: tuple[str, ...] = (BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME, TRAIN_LOG_NAME, VALIDATION_LOG_NAME,
+                                  RESUME_STATE_NAME)
 #: The test task's knob columns copied next to the metrics of every tidy row.
 _TASK_COLUMNS: tuple[str, ...] = ("family", "moment_case", "placement", "snr_db_achieved", "flat_context_flag")
 
@@ -156,7 +167,8 @@ class FiguresConfig:
 #: Allowed keys per scope (every key is required: there are no defaults in code).
 _KEYS: dict[str, set[str]] = {
     "": {"experiment", "tag", "generator_config", "test_generator_config", "shard_root", "output_root", "base_model",
-         "shards", "finetune", "evaluate", "figures"},
+         "lora", "shards", "finetune", "evaluate", "figures"},
+    "lora": {f.name for f in dataclasses.fields(LoRAConfig)},   # checked only when lora is not null (full finetuning)
     "shards": {"n_train", "n_validation", "n_test", "shard_size"},
     "finetune": {f.name for f in dataclasses.fields(FinetuneConfig)},
     "evaluate": {f.name for f in dataclasses.fields(EvaluateConfig)},
@@ -223,6 +235,15 @@ class FinetuneRecruitmentConfig:
         types = {f.name: str(f.type) for f in dataclasses.fields(FinetuneConfig)}
         return FinetuneConfig(**{name: _typed(f"finetune.{name}", value, types[name]) for name, value in block.items()
                                  if not (name == "crps_scale" and value is None)})
+
+    def lora_config(self) -> Optional[LoRAConfig]:
+        """The ``lora:`` block, typed; ``None`` (``lora: null``) means full finetuning."""
+        block = self.raw["lora"]
+        if block is None:
+            return None
+        return LoRAConfig(rank=_typed("lora.rank", block["rank"], "int"), alpha=_typed("lora.alpha", block["alpha"], "float"),
+                          n_layers=_typed("lora.n_layers", block["n_layers"], "int"),
+                          targets=tuple(str(t) for t in (block["targets"] or ())))
 
     def evaluate_config(self) -> EvaluateConfig:
         """The ``evaluate:`` block, typed (``--set`` values such as ``-20`` or ``3e-7`` need an explicit cast)."""
@@ -306,6 +327,8 @@ def _typed(key: str, value: Any, kind: str) -> Any:
 def _check_keys(raw: dict[str, Any], path: str) -> None:
     """Raise on an unknown or missing key in any scope of the config."""
     for scope, allowed in _KEYS.items():
+        if scope == "lora" and raw.get("lora") is None:
+            continue  # full finetuning: the adapter block is null
         node: Any = raw
         for part in [p for p in scope.split(".") if p]:
             node = node.get(part, {}) if isinstance(node, dict) else {}
@@ -416,8 +439,7 @@ def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str
         KeyError: If an override names a key that does not exist.
         FileNotFoundError: If ``generator_config`` or ``test_generator_config`` does not exist.
     """
-    with open(path, "r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+    raw = load_extended_yaml(path)  # a thin overlay names its base with `extends:` (plan Step 11's LoRA config)
     raw = {key: value for key, value in raw.items() if key not in _RUN_RECORD_KEYS}
     if overrides:
         raw = apply_overrides(raw, list(overrides))
@@ -439,6 +461,9 @@ def load_finetune_recruitment_config(path: str, overrides: Optional[Sequence[str
     _check_figures(cfg, path)
     settings = cfg.finetune_config()
     validate_config(settings)  # the loop's own checks, before any model is built or file written
+    lora = cfg.lora_config()
+    if lora is not None:
+        validate_lora_config(lora)
     if settings.crps_alpha > 0.0 and raw["finetune"]["crps_scale"] is None:
         raise ValueError(f"{path}: finetune.crps_alpha is {settings.crps_alpha} but finetune.crps_scale is null; measure "
                          "it with the loss-scale subcommand and declare it before training.")
@@ -556,37 +581,61 @@ def build_base_regressor(config: FinetuneConfig) -> Any:
 
 
 def run_finetune(cfg: FinetuneRecruitmentConfig, *, overwrite: bool = False,
-                 regressor_factory: RegressorFactory = build_base_regressor) -> FinetuneResult:
+                 regressor_factory: RegressorFactory = build_base_regressor, resume: bool = False) -> FinetuneResult:
     """Finetune on the shards of the generator config and write the run directory.
+
+    ``lora: null`` is full finetuning; a ``lora:`` block trains low-rank adapters (plan Step 11). The loop is called
+    exactly as before for a fresh full-finetuning run; ``lora`` and ``resume`` are passed only when they are used.
 
     Args:
         cfg: Resolved config.
         overwrite: Replace the checkpoints of an existing run directory instead of refusing.
         regressor_factory: Builds the regressor to finetune from the run settings (the seam a test uses to inject a
             tiny stand-in; the default loads TabPFN-2.5).
+        resume: Continue an interrupted run from ``<run_dir>/resume.state`` (its ``config.yaml`` is kept until the run
+            finishes; the loop refuses a state written under other settings).
 
     Returns:
         The loop's result (paths, weight hashes, counts).
 
     Raises:
-        FileExistsError: The run directory already holds checkpoints and ``overwrite`` is False. With ``overwrite``
-            the previous run's checkpoints and logs are removed before training.
-        FileNotFoundError, ValueError: The shards are missing, stale or of another size (see :func:`_check_shards`).
+        FileExistsError: The run directory already holds checkpoints and ``overwrite`` is False, or (``resume``) the
+            run has already finished. With ``overwrite`` the previous run's checkpoints and logs are removed before
+            training.
+        FileNotFoundError: (``resume``) no ``resume.state`` in the run directory; or the shards are missing.
+        ValueError: ``resume`` together with ``overwrite``; or the shards are stale or of another size (see
+            :func:`_check_shards`).
     """
     settings = cfg.finetune_config()
     validate_config(settings)  # again here: a config built in code skips the loader
+    lora = cfg.lora_config()
+    if lora is not None:
+        validate_lora_config(lora)
     set_seed(settings.seed)
     _check_shards(cfg.shard_dir, cfg.generator, str(cfg.raw["generator_config"]), cfg.split_counts())
-    finished = [name for name in (BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME)
-                if os.path.exists(os.path.join(cfg.run_dir, name))]
-    if finished and not overwrite:
-        raise FileExistsError(f"{cfg.run_dir} already holds {finished}; pass --overwrite to replace the run.")
-    for name in _RUN_OUTPUTS:  # only reached with overwrite (or a run dir without checkpoints)
-        stale = os.path.join(cfg.run_dir, name)
-        if os.path.exists(stale):
-            os.remove(stale)
-    _write_resolved(cfg, "finetune", {"status": "started"})  # a crash still leaves the settings behind
-    result = finetune(regressor_factory(settings), cfg.shard_dir, cfg.run_dir, settings)
+    if resume:
+        if overwrite:
+            raise ValueError("--resume and --overwrite exclude each other: resume continues the run, overwrite replaces it.")
+        if os.path.exists(os.path.join(cfg.run_dir, FINAL_CHECKPOINT_NAME)):
+            raise FileExistsError(f"{cfg.run_dir} holds {FINAL_CHECKPOINT_NAME}: the run has finished, nothing to resume.")
+        if not os.path.exists(os.path.join(cfg.run_dir, RESUME_STATE_NAME)):
+            raise FileNotFoundError(f"no {RESUME_STATE_NAME} under {cfg.run_dir}: nothing to resume (start a fresh run).")
+    else:
+        finished = [name for name in (BEST_CHECKPOINT_NAME, FINAL_CHECKPOINT_NAME)
+                    if os.path.exists(os.path.join(cfg.run_dir, name))]
+        if finished and not overwrite:
+            raise FileExistsError(f"{cfg.run_dir} already holds {finished}; pass --overwrite to replace the run.")
+        for name in _RUN_OUTPUTS:  # only reached with overwrite (or a run dir without checkpoints)
+            stale = os.path.join(cfg.run_dir, name)
+            if os.path.exists(stale):
+                os.remove(stale)
+        _write_resolved(cfg, "finetune", {"status": "started"})  # a crash still leaves the settings behind
+    options: dict[str, Any] = {}
+    if lora is not None:
+        options["lora"] = lora
+    if resume:
+        options["resume"] = True
+    result = finetune(regressor_factory(settings), cfg.shard_dir, cfg.run_dir, settings, **options)
     _write_resolved(cfg, "finetune", {"status": "finished", "result": dataclasses.asdict(result)})
     return result
 
@@ -852,6 +901,9 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--overwrite", action="store_true",
                        help="replace existing shards (generate), checkpoints (finetune), evaluation output (evaluate) "
                             "or a loss-scale measurement (loss-scale)")
+        if name == "finetune":
+            p.add_argument("--resume", action="store_true",
+                           help="continue an interrupted run from its resume.state (same config; plan Step 11)")
     return parser
 
 
@@ -872,7 +924,7 @@ def main(argv: Optional[Sequence[str]] = None, *, regressor_factory: RegressorFa
     if args.command == "generate":
         print(run_generate(cfg, overwrite=args.overwrite))
     elif args.command == "finetune":
-        result = run_finetune(cfg, overwrite=args.overwrite, regressor_factory=regressor_factory)
+        result = run_finetune(cfg, overwrite=args.overwrite, regressor_factory=regressor_factory, resume=args.resume)
         print(result.best_checkpoint)
         print(result.final_checkpoint)
     elif args.command == "evaluate":

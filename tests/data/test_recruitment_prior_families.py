@@ -150,9 +150,9 @@ def test_threshold_and_s50_conversions_are_inverse(family: str) -> None:
     spec = fam.get_family(family)
     extras = {"inflection": 0.3} if family == "rectified_logistic" else {"asymmetry": 2.5}
     for s50 in (-0.3, 0.2, 0.7, 1.3):
-        thr = spec.threshold_from_s50(s50, 0.15, 1.0, extras, FRACTIONS)
+        thr = spec.threshold_from_s50(s50, 0.15, 1.0, extras, FRACTIONS, {})
         assert thr < s50
-        assert spec.s50_from_threshold(thr, 0.15, 1.0, extras, FRACTIONS) == pytest.approx(s50, abs=1e-12)
+        assert spec.s50_from_threshold(thr, 0.15, 1.0, extras, FRACTIONS, {}) == pytest.approx(s50, abs=1e-12)
 
 
 def test_raw_mode_eps_is_in_rise_units(cfg: dict[str, Any]) -> None:
@@ -170,10 +170,10 @@ def test_raw_mode_eps_is_in_rise_units(cfg: dict[str, Any]) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # Registry and fail-fast
 # ----------------------------------------------------------------------------------------------------------------------
-def test_registry_holds_the_two_logistic_families_and_defers_gp_warp() -> None:
-    assert set(fam.FAMILIES) == {"rectified_logistic", "logistic5"}
-    with pytest.raises(NotImplementedError, match="later generator version"):
-        fam.get_family("gp_warp")
+def test_registry_holds_the_three_families() -> None:
+    """The two logistic families and, since generator version 2 (plan Step 10), the Gaussian-process warp."""
+    assert set(fam.FAMILIES) == {"rectified_logistic", "logistic5", "gp_warp"}
+    assert not hasattr(fam, "DEFERRED_FAMILIES")
     with pytest.raises(ValueError, match="unknown family"):
         fam.get_family("no_such_family")
 

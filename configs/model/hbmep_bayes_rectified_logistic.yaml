@@ -1,0 +1,63 @@
+# hbMEP hierarchical Bayesian (HB) rectified-logistic, fitted by NUTS: the paper's own estimator (Tyagi et al. 2025, Brain
+# Stimulation, doi 10.1016/j.brs.2025.09.008; arXiv 2407.08709) as a BED reconstruction comparator of the hbMEP rat SCS
+# tasks (finetuning plan Step 13; written 2026-12-13). Model, curve, Gamma likelihood and priors are the library's
+# StandardHB (libs/hbmep @ v0.9.0, hbmep.model.standard; rectified-logistic with EPS = 1e-3), run in the
+# pfns4neurostim-hbmep environment only. Engine: models/baselines/hbmep_bayes.py (every rule in its module docstring).
+#
+# Who chose what:
+#   * Design: the idea document's "Bayesian hbMEP baseline" (.research_assistant/docs/ideas/
+#     tfm-finetuning-recruitment-curves.md, proposed 2026-12-05, amended 2026-12-06 after one timed fit the user
+#     approved). Transductive HB = one joint fit per (design, rep, query count t) over EVERY task's first t queries.
+#   * Encoding (amended 2026-12-06): one feature level per task, one response column. StandardHB's hyperpriors are
+#     scalars shared by all (feature, response) cells and the cells are i.i.d. given them, so the observed cells have
+#     the same posterior as the paper's rat encoding (features (participant, contact) x 6 muscle responses,
+#     J_RCML_000.toml), without 288 data-free cells (38 min vs 6.4 min for the same fit). Monopolar and bipolar are
+#     separate runs, fitted separately; pooling spans the run's selected tasks (96 per condition).
+#   * MCMC (amended 2026-12-06): the paper's real-data settings, 4 chains x 4000 warmup / 4000 samples, thinning 4,
+#     target accept 0.8 (max_tree_depth 10 = the library default). The library defaults (4 x 2000 / 1000, the paper's
+#     accuracy simulation) did not converge on hbMEP monopolar t = 10 (max R-hat 1.21, min ESS 18, 7 divergences); the
+#     real-data settings gave max R-hat 1.065, min ESS 63, 21 divergences in 17.2 min (4 parallel chains).
+#   * Windows (2026-12-06): progress_bar false (NumPyro's progress callback returns int32 where jax expects int64 and
+#     the fit dies when the samples are collected); parallel chains on host devices
+#     (XLA_FLAGS=--xla_force_host_platform_device_count=4; the engine raises if jax exposes fewer devices).
+#   * Units (proposed 2026-12-05): x = 100 x the task's MinMax (a_loc ~ TruncatedNormal(50, 50) reads "% of the tested
+#     range"); y / C so the library's g / h / c priors apply unchanged. C RULE DEVIATES from the 2026-12-06 timed fit
+#     (C = 1.494, computed from the full task data by a scratch script that is gone): here C = the median over the
+#     unit's tasks of each task's largest OBSERVED (queried) response, so nothing outside the fit enters the model
+#     (declared 2026-12-13, before any result of this row was read). Densities are mapped back with -log C.
+#   * Convergence (declared 2026-12-06): a fit with R-hat > rhat_max or any divergence is KEPT, FLAGGED (hb_converged =
+#     0) and reported with and without. ess_min = 400 (100 per chain; Vehtari et al. 2021) is added to the flag
+#     (2026-12-13). A NaN / infinite draw raises (the unit fails, nothing is cached).
+#     Divergences are counted over EVERY post-warmup transition: NumPyro records extra fields only at kept draws,
+#     so the chains are collected at thinning 1 and thinned in the engine (same kept draws; 2026-12-13).
+#   * Scoring: posterior-predictive mean (R^2, nRMSE), SD by the law of total variance, ELPD = log of the
+#     posterior-averaged Gamma density (log-mean-exp over draws), floored like every model (figures.elpd.floor_nats).
+#   * Scope (2026-12-13): random design only (it never drives a design; the active designs are each model's own and
+#     cross: false); scored at the ELPD snapshots only (figures.elpd.snapshots: t = 5, 10, 15, 20 of budget 20), so it
+#     has no AUC endpoint and no E2 row. Logistic-5 HB and replays of the active designs are not run (each would add
+#     20 fits per condition).
+#   * Convergence criterion (user, 2026-12-13, same moment as min_queries below): judged per task on the SCORED
+#     quantities, the split R-hat of the predictive mean at every scored site and of the log density at every held-out
+#     trial <= rhat_max (hb_scored_converged). The all-parameter flag above (hb_converged: R-hat, ESS, divergences) is
+#     still recorded and reported, but does not decide: at t >= 10 it failed on ESS while the scored quantities were
+#     nearly converged (worst task 1.03).
+#   * min_queries 10 (user, 2026-12-13, after the declared-settings smoke and before any comparison with another model
+#     was read): the t = 5 snapshot is not fitted. At 5 queries per curve the hierarchical posterior did not converge
+#     (max split R-hat 3.22, min bulk ESS 2.2; 29 of 96 tasks with scored R-hat(mu) > 1.01), while from t = 10 the scored
+#     quantities were nearly converged (worst task 1.03). The row has t = 10, 15, 20: 15 fits per condition.
+name: hbmep_bayes_rectified_logistic
+params:
+  x_scale: 100.0              # x enters as 100 x MinMax (0-100, like % MSO)
+  y_scale_quantile: 0.5       # C = median over tasks of each task's largest observed response
+  num_chains: 4
+  num_warmup: 4000
+  num_samples: 4000
+  thinning: 4                 # 1000 kept per chain, 4000 draws
+  target_accept_prob: 0.8
+  max_tree_depth: 10
+  chain_method: parallel      # one host device per chain (XLA_FLAGS, see header)
+  rhat_max: 1.01              # convergence thresholds (kept and flagged, never dropped); rhat_max also bounds the scored R-hat
+  ess_min: 400.0
+  divergences_max: 0
+  progress_bar: false
+  min_queries: 10             # smallest prefix fitted as a joint unit (user, 2026-12-13; header)

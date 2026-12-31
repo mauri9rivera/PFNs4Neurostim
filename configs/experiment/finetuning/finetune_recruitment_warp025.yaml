@@ -1,0 +1,41 @@
+# Finetune TabPFN-2.5 on generator version 2 with Gaussian-process warp weight 0.25 (finetuning plan Step 10, written
+# 2026-12-13): a thin overlay on the Step 7 / Step 9 config (config.load_extended_yaml). Only the training prior, the run
+# tag and the winning arm's learning rate and loss change; everything else (100,000 tasks, one pass, 16 tasks per step,
+# L2 penalty 0.003, clipping 1.0, 2 estimators, validation every 500 steps, seed 42, evaluate block) is the base file's.
+#
+# The arm. Training prior configs/generator/recruitment_prior_warp025.yaml: family weights rectified-logistic / logistic-5 /
+#   gp_warp = 0.375 / 0.375 / 0.25 (warp weight w, the rest split equally between the logistic families, so their 0.5 / 0.5
+#   ratio is kept). The validation split comes from the same file (validation_seed 43), so this arm selects its best
+#   checkpoint on validation tasks of its own prior. The TEST SET IS UNCHANGED (test_generator_config of the base file,
+#   rectified-logistic only, 10,002 tasks), so every Step 10 arm is scored on the same tasks as lr_1.0e-5.
+#   Warp weight 0 is the Step 7 checkpoint lr_1.0e-5 (crps_alpha 0, chosen in Step 9); it is not re-run.
+#
+# Success criteria (plan Step 10, user 2026-12-10), read against lr_1.0e-5 at the same compute and loss:
+#   1. the 5-12-query gain of Step 8 over TabPFN-2.5 survives (all-site R^2 and nRMSE, random design, four datasets);
+#   2. the late-budget ELPD loss on NINDS (about -0.13 nats per trial at 75-100 % of the budget) closes;
+#   3. the predictive standard deviation shrinks more at queried than at unqueried intensities than in Step 7's
+#      logistic-only baseline.
+#   Selection on synthetic data only (validation and test); the real-data replay (Step 8) is read, never tuned on.
+#
+# Who chose what:
+#   * user, 2026-12-10 (plan Step 10): arms at warp weight 0 / small (0.2-0.3) / large (about 0.5), same compute, same
+#     loss as Step 9's winner.
+#   * user, 2026-12-13 (Step 9 closed): crps_alpha 0 at learning_rate 1.0e-5 (the lr_1.0e-5 arm).
+#   * lead, 2026-12-13: w = 0.25 and 0.5; tag warp025.
+#
+# Commands (one line each; the test split of the base file is shared, see the note on generate below):
+#   python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetuning/finetune_recruitment_warp025.yaml
+#   python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetuning/finetune_recruitment_warp025.yaml
+#   python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetuning/finetune_recruitment_warp025.yaml
+# generate writes train and validation under the new generator id, then the test split of the unchanged test generator
+#   (80d0b1c3869d); where that split already exists it stops there with FileExistsError, after train and validation are
+#   complete. Do not pass --overwrite only to get past it: that rewrites the shared test split (same bytes).
+# figures: the base file's figures.runs (the Step 7 lr_* runs) merge with this overlay and do not exist under this
+#   arm's generator id; figures for the Step 10 arms need their own figures.runs list.
+# Run dir: output/bed/finetuning/recruitment-prior/62d5a3ce5b07/warp025/.
+extends: ../finetune_recruitment_mvp.yaml
+tag: warp025
+generator_config: configs/generator/recruitment_prior_warp025.yaml
+finetune:
+  learning_rate: 1.0e-5             # the Step 7 / Step 9 winner (lr_1.0e-5)
+  crps_alpha: 0.0                   # Step 9 closed at alpha = 0 (user, 2026-12-13)

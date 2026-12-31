@@ -1,0 +1,25 @@
+# Step 8 replay of the plan Step 10 arms (finetuning plan, 2026-12-13): TabPFN-2.5 finetuned on generator version 2 (GP
+# warp at weight 0.25 / 0.5, amplitude 2.0), next to the logistic-only RC row (lr_1.0e-5) and the untouched TabPFN-2.5.
+# A thin overlay on the finetuning run (config.load_extended_yaml): every cell of the existing rows is a cache hit; only
+# the two warp rows compute. Its own tag, so the finetuning run under .../baseline is not touched.
+#
+# What it answers (plan Step 10 success criteria, read against tabpfn_v2_5_rcft at the same compute and loss):
+#   1. the 5-12-query gain over TabPFN-2.5 survives (all-site R^2 and nRMSE, random design);
+#   2. the late-budget ELPD loss on NINDS (about -0.13 nats per trial at 75-100 % of the budget) closes.
+#   Criterion 3 (predictive SD shrinkage at queried intensities) is read on the synthetic test set, not here.
+#
+# cross: false -- the warp rows reconstruct the model-free random design (and nothing else): the criteria are random-
+#   design read-outs, and no warp row drives a design. reconstructors is written out (not appended) so the run does not
+#   need the hbMEP hierarchical Bayesian row's joint fits (a separate Step 13 portfolio).
+# Checkpoints: best.ckpt of each arm, chosen on its own synthetic validation only (the runs must have finished).
+#
+#   python -m pfns4neurostim bed_reconstruction --config configs/experiment/finetuning/bed_reconstruction_ninds_adm_warp.yaml
+extends: bed_reconstruction_ninds_adm.yaml
+tag: warp-replay
+cross: false
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean, tabpfn_v2_5_rcft, tabpfn_v2_5_rcft_warp025, tabpfn_v2_5_rcft_warp050]
+model_params:
+  tabpfn_v2_5_rcft_warp025: {device: cuda, checkpoint: output/bed/finetuning/recruitment-prior/62d5a3ce5b07/warp025/best.ckpt}
+  tabpfn_v2_5_rcft_warp050: {device: cuda, checkpoint: output/bed/finetuning/recruitment-prior/a47c349514c4/warp050/best.ckpt}
+append:
+  figures.fit_summary.paired_against: [tabpfn_v2_5_rcft_warp025, tabpfn_v2_5_rcft_warp050]

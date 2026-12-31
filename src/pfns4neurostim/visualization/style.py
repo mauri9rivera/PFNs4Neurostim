@@ -473,6 +473,8 @@ MODEL_ORDER: tuple[str, ...] = (
     "tabpfn_v2_5_t",  # drift forecasters (Hyp E, 2026-11-25): appended after the PFN members so no colour moves
     "tabpfn_recency",
     "tabpfn_v2_5_rcft",  # TabPFN-2.5 finetuned on the recruitment-curve prior (2026-12-07): after the PFN members, so no colour moves
+    "tabpfn_v2_5_rcft_warp025",  # plan Step 10 arms (2026-12-13): after the RC row, so no colour moves
+    "tabpfn_v2_5_rcft_warp050",
     "random",
     "persistence",
     "boltzmann",  # parametric comparator of the NINDS TMS reconstruction (Hyp D, 2026-11-26); grey, moves no colour
@@ -480,6 +482,7 @@ MODEL_ORDER: tuple[str, ...] = (
     "hbmep_rectified_logistic",  # hbMEP comparators (Hyp D, 2026-12-02); baseline family, grey, move no colour
     "hbmep_logistic5",
     "separable_product",  # BED separable product baseline (Hyp D E4, 2026-12-04); grey, moves no colour
+    "hbmep_bayes_rectified_logistic",  # hbMEP hierarchical Bayesian (NUTS) comparator (2026-12-13); grey, moves no colour
 )
 
 #: ``key -> (label, linestyle, marker, family, zorder)``; colours come from the anchors.
@@ -508,6 +511,9 @@ _MODEL_SPECS: dict[str, tuple[str, Linestyle, str, str, int]] = {
     "tabpfn_recency": ("TabPFN-recency", "-", "v", "pfn", 3),
     # TabPFN-2.5 finetuned on the synthetic recruitment-curve prior (Hyp D exploratory arm, ``models/pfn/finetune``).
     "tabpfn_v2_5_rcft": ("TabPFN-2.5-RC", "-", "8", "pfn", 4),
+    # Plan Step 10 arms: the RC row trained on generator version 2, GP warp at weight 0.25 / 0.5.
+    "tabpfn_v2_5_rcft_warp025": ("TabPFN-2.5-RC warp 0.25", "-", "p", "pfn", 4),
+    "tabpfn_v2_5_rcft_warp050": ("TabPFN-2.5-RC warp 0.5", "-", "*", "pfn", 4),
     "gp_static": ("GP static", "--", "s", "gp", 4),
     "gp_drift": ("GP drift", (0, (5, 1.5, 1, 1.5)), "D", "gp", 4),
     "gp_forget": ("GP forget", (0, (1, 1)), "^", "gp", 4),
@@ -520,6 +526,8 @@ _MODEL_SPECS: dict[str, tuple[str, Linestyle, str, str, int]] = {
     "hbmep_rectified_logistic": ("Rect.-logistic (hbMEP)", (0, (4, 1, 1, 1)), "1", "baseline", 2),
     "hbmep_logistic5": ("Logistic-5 (hbMEP)", (0, (2, 2)), "2", "baseline", 2),
     "separable_product": ("Separable product", (0, (5, 1, 1, 1, 1, 1)), "P", "baseline", 2),
+    # The same rectified-logistic + Gamma, fitted the paper's way: hierarchical Bayesian, NUTS, pooled over the tasks.
+    "hbmep_bayes_rectified_logistic": ("Rect.-logistic HB (hbMEP)", (0, (4, 1, 1, 1, 1, 1)), "3", "baseline", 2),
 }
 
 _FAMILY_ANCHOR: dict[str, str] = {"pfn": ANCHOR_PFN, "gp": ANCHOR_GP}

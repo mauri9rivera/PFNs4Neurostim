@@ -97,6 +97,7 @@ __all__ = [
     "run_active_design",
     "run_fixed_design",
     "reconstruct",
+    "score_prefix",
     "normalised_auc",
 ]
 
@@ -900,6 +901,36 @@ def predict_prefix(task: ReconTask, seq: QuerySequence, t: int, surrogate: Any, 
     return predict_raw(task, surrogate, scaler, X_eval, t)
 
 
+def score_prefix(targets: np.ndarray, eval_sites: np.ndarray, parts: Mapping[str, slice], mean: np.ndarray,
+                 std: np.ndarray, t: int, readouts: Sequence[str], min_sites: int) -> dict[str, Any]:
+    """The readouts of one prefix's prediction on every site set (the scoring step of :func:`reconstruct`).
+
+    Shared with the joint-unit reconstructors (:mod:`~pfns4neurostim.evaluation.joint_reconstruction`), so a jointly
+    fitted row is scored exactly like a per-task one.
+
+    Args:
+        targets: The task's per-site ground truth, shape [S_task].
+        eval_sites: Site indices in prediction order (:func:`eval_batch`), shape [S].
+        parts: Site-set slices into ``eval_sites`` (:func:`eval_batch`).
+        mean: Predictive mean at ``eval_sites`` in raw units, shape [S].
+        std: Predictive SD at ``eval_sites`` in raw units, shape [S].
+        t: Prefix length.
+        readouts: Names in :data:`READOUTS`.
+        min_sites: Minimum sites of ``sigma_spearman``.
+
+    Returns:
+        ``n_queries``, ``n_unqueried`` and ``<readout>_<set>`` for every readout and set.
+    """
+    scale = float(np.ptp(targets))
+    n_unq = parts["unqueried"].stop - parts["unqueried"].start
+    row: dict[str, Any] = {"n_queries": int(t), "n_unqueried": int(n_unq)}
+    for set_name, sl in parts.items():
+        y_true = targets[eval_sites[sl]]
+        for name in readouts:
+            row[f"{name}_{set_name}"] = READOUTS[name](y_true, mean[sl], std[sl], scale, int(min_sites))
+    return row
+
+
 def reconstruct(
     task: ReconTask,
     split: TaskSplit,
@@ -948,12 +979,7 @@ def reconstruct(
         t0 = time.perf_counter()
         eval_sites, parts = eval_batch(split, sites[:t])               # [S]
         mean, std = predict_prefix(task, seq, t, surrogate, online_y, X_unit[eval_sites])   # [S], [S]
-        n_unq = parts["unqueried"].stop - parts["unqueried"].start
-        row: dict[str, Any] = {"n_queries": int(t), "n_unqueried": int(n_unq)}
-        for set_name, sl in parts.items():
-            y_true = targets[eval_sites[sl]]
-            for name in readouts:
-                row[f"{name}_{set_name}"] = READOUTS[name](y_true, mean[sl], std[sl], scale, int(min_sites))
+        row = score_prefix(targets, eval_sites, parts, mean, std, t, readouts, min_sites)
         row["fit_time_s"] = time.perf_counter() - t0
         diagnostics = getattr(surrogate, "fit_diagnostics", None)
         if callable(diagnostics):                                     # e.g. the Boltzmann fallback flag, GP hyperparameters

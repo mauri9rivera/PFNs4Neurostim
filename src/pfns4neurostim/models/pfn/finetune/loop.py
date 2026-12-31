@@ -23,6 +23,11 @@ Design notes.
   pretrained weights (:func:`measure_loss_scale`), declared in the config before training, so ``crps_alpha`` trades the
   terms without changing the step size. ``crps_alpha = 0`` is the Step 7 objective exactly. Both terms are logged
   separately in the train and validation logs; the best checkpoint is chosen on the run's own objective.
+* **Low-rank adaptation (plan Step 11).** :func:`finetune` takes an optional ``lora`` config: the pretrained weights are
+  frozen and only the adapters of :mod:`~pfns4neurostim.models.pfn.finetune.lora` are trained, with L2-SP evaluated on
+  the effective weights. ``lora=None`` is the full finetuning of Steps 5-9, step for step.
+* **Resume.** The training state is written to ``resume.state`` after every interval validation, so an interrupted
+  run continues where it stopped (:func:`finetune`, ``resume=True``) and ends with the same weights.
 """
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ import dataclasses
 import itertools
 import math
 import os
+import random
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
@@ -50,7 +56,11 @@ from torch.nn.utils import clip_grad_norm_
 
 from pfns4neurostim.data.recruitment_prior.generator import CurveTask
 from pfns4neurostim.data.recruitment_prior.shards import read_shards
-from pfns4neurostim.models.pfn.finetune.checkpoint import save_checkpoint
+from pfns4neurostim.models.pfn.finetune.checkpoint import save_checkpoint, save_lora_checkpoint, weights_hash
+from pfns4neurostim.models.pfn.finetune.lora import (
+    LoRAConfig, LoRADeltaPenalty, adapter_state_dict, attach_lora, config_record, count_parameters, describe_targets,
+    load_adapter_state_dict, validate_lora_config,
+)
 from pfns4neurostim.models.pfn.finetune.regularisers import L2SP
 from pfns4neurostim.seeding import seed_for, set_seed
 
@@ -63,6 +73,8 @@ TRAIN_LOG_NAME = "train_log.csv"
 VALIDATION_LOG_NAME = "validation_log.csv"
 BEST_CHECKPOINT_NAME = "best.ckpt"
 FINAL_CHECKPOINT_NAME = "final.ckpt"
+#: Training state of an unfinished run (written after every interval validation, removed at the end).
+RESUME_STATE_NAME = "resume.state"
 TRAIN_LOG_COLUMNS = ("step", "tasks_seen", "loss", "ce", "crps", "penalty", "total", "grad_norm", "lr", "skipped_flat", "clipped_targets", "step_skipped")
 VALIDATION_LOG_COLUMNS = ("step", "tasks_seen", "validation_loss", "validation_ce", "validation_crps", "n_tasks", "skipped_flat", "clipped_targets", "is_best")
 
@@ -382,72 +394,201 @@ def _validate(regressor: Any, model: torch.nn.Module, shard_dir: str, config: Fi
 
 
 # ----------------------------------------------------------------------------------------------------------------------
+# resume state
+# ----------------------------------------------------------------------------------------------------------------------
+def _rng_state() -> dict[str, Any]:
+    """Every global random state the loop could touch (python, numpy, torch CPU and CUDA)."""
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+
+def _set_rng_state(state: dict[str, Any]) -> None:
+    """Restore :func:`_rng_state`."""
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if state["cuda"] is not None:
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def _write_atomic(payload: dict[str, Any], path: str) -> None:
+    """``torch.save`` under a temporary name, then rename (an interrupted write never leaves a truncated file)."""
+    partial = path + ".partial"
+    torch.save(payload, partial)
+    os.replace(partial, path)
+
+
+def _truncate_log(path: str, columns: tuple[str, ...], last_step: int) -> None:
+    """Keep the header and the rows with ``step <= last_step`` of a CSV log (rows of a step the resume state predates).
+
+    Raises:
+        ValueError: The log's header is not ``columns``.
+    """
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    if not rows or tuple(rows[0]) != columns:
+        raise ValueError(f"{path}: header {rows[0] if rows else None} is not {list(columns)}; cannot resume.")
+    kept = [rows[0]] + [row for row in rows[1:] if int(row[0]) <= last_step]
+    partial = path + ".partial"
+    with open(partial, "w", encoding="utf-8", newline="") as fh:
+        csv.writer(fh, lineterminator="\n").writerows(kept)
+    os.replace(partial, path)
+
+
+def _append_log(path: str) -> tuple[Any, Any]:
+    """Open an existing CSV log for appending (``\\n`` line endings)."""
+    fh = open(path, "a", encoding="utf-8", newline="")
+    return fh, csv.writer(fh, lineterminator="\n")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
 # the loop
 # ----------------------------------------------------------------------------------------------------------------------
-def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfig) -> FinetuneResult:
+def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfig, *,
+             lora: Optional[LoRAConfig] = None, resume: bool = False) -> FinetuneResult:
     """Finetune ``regressor`` (a ``TabPFNRegressor``) over ``read_shards(shard_dir, 'train')``, validating on
     ``read_shards(shard_dir, 'validation')``; writes ``train_log.csv``, ``validation_log.csv`` and two checkpoints
     under ``out_dir``.
 
     Each optimizer step accumulates gradients over ``config.tasks_per_step`` non-flat tasks (mean of the per-task
-    losses) plus the L2-SP penalty. The loss in ``train_log.csv`` is the pre-update loss. Validation runs at step 0
-    (the pretrained weights), every ``validation_interval_steps`` steps and at the end; the lowest validation loss is
-    kept as ``best.ckpt``. No real task is used anywhere.
+    losses) plus the penalty toward the pretrained weights. The loss in ``train_log.csv`` is the pre-update loss.
+    Validation runs at step 0 (the pretrained weights), every ``validation_interval_steps`` steps and at the end; the
+    lowest validation loss is kept as ``best.ckpt``. No real task is used anywhere.
+
+    **Methods (plan Step 11).** ``lora=None`` is full finetuning with :class:`L2SP` (unchanged since Step 5). With a
+    :class:`~pfns4neurostim.models.pfn.finetune.lora.LoRAConfig`, every pretrained weight is frozen, adapters are
+    attached (B = 0, so step 0 is the pretrained model), only the adapters are optimised, the penalty is
+    :class:`~pfns4neurostim.models.pfn.finetune.lora.LoRADeltaPenalty` with the same ``l2sp_weight`` (L2-SP on the
+    effective weights), and checkpoints are written by
+    :func:`~pfns4neurostim.models.pfn.finetune.checkpoint.save_lora_checkpoint` (merged weights + adapters).
+
+    **Resume.** After every interval validation the full training state is written to ``resume.state`` (model weights,
+    or only the adapters under LoRA; optimizer and gradient-scaler state; step, counts, best-so-far; python, numpy,
+    torch and CUDA random states). ``resume=True`` reloads it into a fresh base regressor, truncates both logs to the
+    saved step, replays the deterministic task stream up to that step without computing, and continues: the result
+    equals an uninterrupted run. The file is removed when the run finishes.
 
     Args:
-        regressor: ``TabPFNRegressor`` (modified in place; its models are initialised once).
+        regressor: ``TabPFNRegressor`` with the pretrained weights (modified in place; its models are initialised once).
         shard_dir: ``<root>/<generator_id>/`` holding the ``train`` and ``validation`` splits.
         out_dir: Output directory (created).
         config: Run settings.
+        lora: Low-rank adaptation settings, or ``None`` for full finetuning.
+        resume: Continue from ``<out_dir>/resume.state`` instead of starting at step 0.
 
     Returns:
         Paths, model versions (weight hashes) and counts.
 
     Raises:
-        ValueError: Invalid config or regressor setup.
+        ValueError: Invalid config or regressor setup, or (resume) a saved state written under other settings, another
+            generator or another base model.
+        FileNotFoundError: ``resume`` without a ``resume.state`` in ``out_dir``.
         RuntimeError: Non-finite loss or gradient norm (naming the step and task indices), or no trainable task.
     """
     validate_config(config)
+    if lora is not None:
+        validate_lora_config(lora)
     set_seed(config.seed)
     os.makedirs(out_dir, exist_ok=True)
     model = _prepare_regressor(regressor, config)
     device = regressor.devices_[0]
+    base_version = weights_hash(model)
+    if lora is not None:
+        targets = attach_lora(model, lora)
+        n_trainable, n_total = count_parameters(model)
+        print(describe_targets(targets, lora), flush=True)
+        print(f"[lora] trainable parameters {n_trainable:,} of {n_total:,} ({100.0 * n_trainable / n_total:.2f} %)",
+              flush=True)
     params = [p for p in model.parameters() if p.requires_grad]
-    penalty_fn = L2SP(model, config.l2sp_weight)
+    penalty_fn = L2SP(model, config.l2sp_weight) if lora is None else LoRADeltaPenalty(model, config.l2sp_weight)
     optimizer = torch.optim.AdamW(params, lr=config.learning_rate, weight_decay=config.weight_decay)
     use_amp = device.type == "cuda"
     scaler = GradScaler() if use_amp else None
     generator_id = os.path.basename(os.path.normpath(shard_dir))
+    identity = {"config": dataclasses.asdict(config), "lora": None if lora is None else config_record(lora),
+                "generator_id": generator_id, "base_model_version": base_version}
 
     train_path = os.path.join(out_dir, TRAIN_LOG_NAME)
     validation_path = os.path.join(out_dir, VALIDATION_LOG_NAME)
     best_path = os.path.join(out_dir, BEST_CHECKPOINT_NAME)
     final_path = os.path.join(out_dir, FINAL_CHECKPOINT_NAME)
-    train_fh, train_writer = _open_log(train_path, TRAIN_LOG_COLUMNS)
-    val_fh, val_writer = _open_log(validation_path, VALIDATION_LOG_COLUMNS)
+    resume_path = os.path.join(out_dir, RESUME_STATE_NAME)
 
     state: dict[str, Any] = {"best": math.inf, "best_version": "", "last_validated_step": -1}
+    counts = {"seen": 0, "skipped": 0}
+    step = n_clipped_total = logged_skipped = n_steps_skipped = 0
+    last_val_loss = math.nan
+    saved: Optional[dict[str, Any]] = None
+    if resume:
+        if not os.path.exists(resume_path):
+            raise FileNotFoundError(f"no {RESUME_STATE_NAME} under {out_dir}: nothing to resume (start a fresh run).")
+        saved = torch.load(resume_path, map_location="cpu", weights_only=False)
+        if saved["identity"] != identity:
+            differing = sorted(k for k in identity if saved["identity"].get(k) != identity[k])
+            raise ValueError(f"{resume_path} was written under other settings ({differing} differ); cannot resume.")
+        if lora is None:
+            model.load_state_dict(saved["model"])
+        else:
+            load_adapter_state_dict(model, saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        if scaler is not None:
+            scaler.load_state_dict(saved["scaler"])
+        state.update(saved["best_state"])
+        step, n_clipped_total, n_steps_skipped = saved["step"], saved["n_clipped_total"], saved["n_steps_skipped"]
+        last_val_loss = saved["last_val_loss"]
+        _truncate_log(train_path, TRAIN_LOG_COLUMNS, step)
+        _truncate_log(validation_path, VALIDATION_LOG_COLUMNS, step)
+        train_fh, train_writer = _append_log(train_path)
+        val_fh, val_writer = _append_log(validation_path)
+        print(f"[finetune] resuming {out_dir} at step {step}", flush=True)
+    else:
+        train_fh, train_writer = _open_log(train_path, TRAIN_LOG_COLUMNS)
+        val_fh, val_writer = _open_log(validation_path, VALIDATION_LOG_COLUMNS)
 
     def metadata(step: int, tasks_seen: int, val_loss: float) -> dict[str, Any]:
-        return {"config": dataclasses.asdict(config), "step": step, "tasks_seen": tasks_seen,
-                "validation_loss": val_loss, "shard_dir": shard_dir, "generator_id": generator_id}
+        record = {"config": dataclasses.asdict(config), "step": step, "tasks_seen": tasks_seen,
+                  "validation_loss": val_loss, "shard_dir": shard_dir, "generator_id": generator_id}
+        if lora is not None:
+            record.update(finetune_method="lora", lora=config_record(lora), base_model_version=base_version)
+        return record
+
+    def save(path: str, step: int, tasks_seen: int, val_loss: float) -> str:
+        if lora is None:
+            return save_checkpoint(regressor, path, metadata(step, tasks_seen, val_loss))
+        return save_lora_checkpoint(regressor, path, metadata(step, tasks_seen, val_loss), lora, base_version)
 
     def run_validation(step: int, tasks_seen: int) -> float:
         loss, ce, crps, n_used, n_skipped, n_clipped = _validate(regressor, model, shard_dir, config)
         is_best = loss < state["best"]
         if is_best:
             state["best"] = loss
-            state["best_version"] = save_checkpoint(regressor, best_path, metadata(step, tasks_seen, loss))
+            state["best_version"] = save(best_path, step, tasks_seen, loss)
         _write_row(val_fh, val_writer, (step, tasks_seen, loss, ce, crps, n_used, n_skipped, n_clipped, int(is_best)))
         state["last_validated_step"] = step
         return loss
 
-    counts = {"seen": 0, "skipped": 0}
-    step = n_clipped_total = logged_skipped = n_steps_skipped = 0
+    def write_resume_state() -> None:
+        model_state = model.state_dict() if lora is None else adapter_state_dict(model)
+        _write_atomic({
+            "identity": identity, "step": step, "counts": dict(counts), "n_clipped_total": n_clipped_total,
+            "n_steps_skipped": n_steps_skipped, "last_val_loss": last_val_loss, "best_state": dict(state),
+            "model": model_state, "optimizer": optimizer.state_dict(),
+            "scaler": None if scaler is None else scaler.state_dict(), "rng": _rng_state()}, resume_path)
+
+    groups = _step_groups(shard_dir, config, counts)
     try:
         model.train()
-        last_val_loss = run_validation(0, 0)
-        for group in _step_groups(shard_dir, config, counts):
+        if saved is None:
+            last_val_loss = run_validation(0, 0)
+        else:
+            for k in range(step):  # replay the task stream (deterministic order) up to the saved step, no compute
+                if next(groups, None) is None:
+                    raise RuntimeError(f"{resume_path}: the train split ends after {k} steps, the state is at {step}.")
+            if counts != saved["counts"]:
+                raise RuntimeError(f"{resume_path}: replayed task counts {counts} differ from the saved {saved['counts']}.")
+            logged_skipped = counts["skipped"]
+            _set_rng_state(saved["rng"])
+        for group in groups:
             optimizer.zero_grad(set_to_none=True)
             task_losses: list[float] = []
             task_ces: list[float] = []
@@ -498,14 +639,17 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
             step += 1
             if step % config.validation_interval_steps == 0:
                 last_val_loss = run_validation(step, tasks_seen)
+                write_resume_state()
         if step == 0:
             raise RuntimeError(f"no trainable task under {shard_dir} (every task of the train split is flagged flat)")
         if state["last_validated_step"] != step:
             last_val_loss = run_validation(step, counts["seen"])
-        final_version = save_checkpoint(regressor, final_path, metadata(step, counts["seen"], last_val_loss))
+        final_version = save(final_path, step, counts["seen"], last_val_loss)
     finally:
         train_fh.close()
         val_fh.close()
+    if os.path.exists(resume_path):
+        os.remove(resume_path)  # the run is complete: final.ckpt is its record
 
     return FinetuneResult(
         best_checkpoint=best_path, final_checkpoint=final_path, best_model_version=state["best_version"],
@@ -513,7 +657,6 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
         n_steps=step, n_tasks_seen=counts["seen"], n_skipped_flat=counts["skipped"], n_clipped_targets=n_clipped_total,
         n_steps_skipped=n_steps_skipped,
     )
-
 
 # ----------------------------------------------------------------------------------------------------------------------
 # loss scale (plan Step 9)

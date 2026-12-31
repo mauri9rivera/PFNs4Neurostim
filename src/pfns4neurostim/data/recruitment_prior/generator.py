@@ -9,7 +9,8 @@ Public contract (what :mod:`.shards` codes against): :class:`CurveTask`, :data:`
 **Knob record.** ``CurveTask.knobs`` is one flat dict, the manifest row of the task. It is the union of
 
 * the shape-side record ``CurveParams.knobs()`` (``family``, ``moment_case``, ``s50``, ``threshold``, ``rise_width``,
-  ``offset``, ``rise``, ``magnitude_mode``, ``outlier_*`` and the family extras ``inflection`` / ``asymmetry``);
+  ``offset``, ``rise``, ``magnitude_mode``, ``outlier_*`` and the family extras ``inflection`` / ``asymmetry`` /
+  ``gp_lengthscale`` and ``warp_seed``);
 * the solved noise record ``NoiseParams.record()`` (``sigma_floor``, ``floor_mean``, ``floor_cv``, ``snr_db_target``,
   ``floor_share``, ``c1_over_c2``, ``c1``, ``c2``; or ``beyond_floor_sd`` for beyond-range curves);
 * the placement record (``placement``, ``n_levels``, ``n_repeats``) and the query record (``query_mode``). The spec's

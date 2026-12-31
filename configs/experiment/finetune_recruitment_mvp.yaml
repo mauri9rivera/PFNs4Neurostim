@@ -54,6 +54,7 @@ test_generator_config: configs/generator/recruitment_prior_mvp_test.yaml   # the
 shard_root: data/synthetic-recruitment                           # shards: <shard_root>/<generator_id>/{train,validation}
 output_root: output/bed/finetuning/recruitment-prior              # run dir: <output_root>/<generator_id>/<tag> (output/bed/ layout, user 2026-12-09)
 base_model: tabpfn_v2_5             # registry row whose default checkpoint is finetuned; its model_version is recorded
+lora: null                          # null = full finetuning (Steps 5-9); a low-rank adaptation block (plan Step 11) lives in configs/experiment/finetuning/finetune_recruitment_lora.yaml
 
 shards:
   n_train: 100000                   # one pass over about 100,000 tasks (user, 2026-12-07)

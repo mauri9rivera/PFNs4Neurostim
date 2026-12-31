@@ -1,3 +1,11 @@
+# Amended 2026-12-13 (finetuning plan Step 13): + hbmep_bayes_rectified_logistic, the paper's own estimator (StandardHB
+#   rectified-logistic + Gamma, hierarchical Bayesian, NUTS; configs/model/hbmep_bayes_rectified_logistic.yaml). A JOINT
+#   row: one fit per (rep, ELPD snapshot t = 10/15/20; t = 5 not fitted, min_queries) over every task's first t queries
+#   of the random design (15 fits per condition), no per-task cells; its rows go to tables/joint_{steps,lpd,fits}.csv and into tables/elpd.csv
+#   (group 'same'), never steps.csv / cells.csv (no AUC, no E2). Phase (CPU, pfns4neurostim-hbmep env, after the random
+#   design cells exist): reconstructors=[hbmep_bayes_rectified_logistic] run_designs=[random] figures.curves_exclude=[], --shard i/n lanes split
+#   the joint units (each lane pools all tasks); XLA_FLAGS=--xla_force_host_platform_device_count=4 (parallel chains).
+#   Assembly (--only-cached) then needs the hbmep env, as for the ML comparators. Declared before any result of the row.
 # Amended 2026-12-05 (user): ELPD figure on (figures.elpd), zero-density rule = a CONSTANT FLOOR of -20 nats per trial
 #   on the task's range-normalised scale (log density + log ptp(targets)), applied to EVERY model: a truncated log score.
 #   Declared AFTER a diagnostic ELPD on this run had been read (scratch copies, 2026-12-05). Why: TabPFN-2.5 gives a
@@ -195,7 +203,7 @@ online_y_scaler: minmax                  # 2026-11-30 (user): GP-MLL fails on ra
 budget: 20                               # total amplitudes queried including n_init
 n_init: 5                                 # = Boltzmann min_points, so its first scored prefix is a real fit (user, 2026-11-26)
 model_params: {tabpfn_v2_5: {device: cuda}}   # fantasy designs on the GPU (2026-11-30)
-reconstructors: [tabpfn_v2_5, gp_mll, observed_mean, hbmep_rectified_logistic, hbmep_logistic5]   # full set; each phase overrides it (header)
+reconstructors: [tabpfn_v2_5, gp_mll, observed_mean, hbmep_rectified_logistic, hbmep_logistic5, hbmep_bayes_rectified_logistic]   # full set; each phase overrides it (header)
 designs:                                 # model-split entries (2026-11-30): a design's params (K) enter its cell key
   - {name: random, kind: active, acquisition: random, params: {}, models: null}
   - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}

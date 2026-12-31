@@ -55,3 +55,23 @@ def test_condition_must_be_one_folder_name(tmp_path: Path) -> None:
     src = REPO / "configs" / "experiment" / "bed_reconstruction_ninds_apb.yaml"
     with pytest.raises(ValueError, match="condition"):
         br.load_bed_reconstruction_config(str(src), ["condition=a/b"])
+
+
+WARP_ROWS = ("tabpfn_v2_5_rcft_warp025", "tabpfn_v2_5_rcft_warp050")
+
+
+@pytest.mark.parametrize("ds", SPLIT)
+def test_warp_replay_overlay_adds_only_the_step10_rows_on_the_random_design(ds: str) -> None:
+    tuned = br.load_bed_reconstruction_config(
+        str(REPO / "configs" / "experiment" / "finetuning" / f"bed_reconstruction_{ds}.yaml"))
+    warp = br.load_bed_reconstruction_config(
+        str(REPO / "configs" / "experiment" / "finetuning" / f"bed_reconstruction_{ds}_warp.yaml"))
+    assert warp.raw["output_root"] == "output/bed/finetuning/bed-reconstruction"
+    assert warp.run_dir.replace(os.sep, "/").endswith("/warp-replay")          # never the finetuning run's folder
+    assert warp.raw["cross"] is False
+    assert not any(set(d["models"] or ()) & set(WARP_ROWS) for d in warp.raw["designs"])   # no warp row drives a design
+    expected = [r for r in tuned.raw["reconstructors"] if not r.startswith("hbmep_bayes")] + list(WARP_ROWS)
+    assert warp.raw["reconstructors"] == expected
+    for row, gen in zip(WARP_ROWS, ("62d5a3ce5b07/warp025", "a47c349514c4/warp050")):
+        assert warp.raw["model_params"][row]["checkpoint"] == f"output/bed/finetuning/recruitment-prior/{gen}/best.ckpt"
+    assert warp.raw["designs"] == tuned.raw["designs"]                          # same sequences: RC cells are cache hits

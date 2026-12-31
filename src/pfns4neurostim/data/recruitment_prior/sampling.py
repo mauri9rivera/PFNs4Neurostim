@@ -12,7 +12,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
-__all__ = ["require_finite", "require_positive", "draw_option", "draw_uniform", "draw_log_uniform"]
+__all__ = ["require_finite", "require_positive", "draw_option", "draw_uniform", "draw_log_uniform", "draw_integer"]
 
 
 def require_finite(**values: object) -> None:
@@ -87,3 +87,20 @@ def draw_log_uniform(bounds: Sequence[float], rng: np.random.Generator, name: st
     if not low > 0:
         raise ValueError(f"{name}: log-uniform range must be positive, got {bounds!r}")
     return low if low == high else float(math.exp(rng.uniform(math.log(low), math.log(high))))
+
+
+def draw_integer(bounds: Sequence[float], rng: np.random.Generator, name: str = "range") -> int:
+    """Uniform integer draw on the inclusive range ``[low, high]`` (both integral); a degenerate range returns it.
+
+    Args:
+        bounds: ``[low, high]``, integral values.
+        rng: Random generator.
+        name: Name used in error messages.
+
+    Returns:
+        The draw.
+    """
+    low, high = _bounds(bounds, name)
+    if low != int(low) or high != int(high):
+        raise ValueError(f"{name}: integer range must have integral ends, got {bounds!r}")
+    return int(low) if low == high else int(rng.integers(int(low), int(high) + 1))

@@ -19,6 +19,14 @@ reconstructor. A fixed design does not depend on the rep, so it has one cell per
 design with every reconstructor; ``false`` keeps each surrogate-driven design with its own model only (model-free and
 fixed designs still go to every reconstructor).
 
+**Joint units** (2026-12-13, finetuning plan Step 13). A reconstructor flagged ``joint_unit`` in the registry (the hbMEP
+hierarchical Bayesian fit) pools every task, so it has no per-task cell: one *joint cell* per (reconstructor,
+model-free design, rep, ELPD snapshot t) is fitted on every task's first t queries
+(:mod:`~pfns4neurostim.evaluation.joint_reconstruction`) and cached under ``.../bed_joint_reconstruction/``, keyed by
+the member tasks' design cell keys. ``--shard i/n`` splits these units (never the tasks of a unit). Its rows go to
+``tables/joint_steps.csv``, ``joint_lpd.csv`` and ``joint_fits.csv`` (not ``steps.csv`` / ``cells.csv``: four
+snapshots carry no AUC endpoint), and its ELPD rows are added to ``tables/elpd.csv`` from ``joint_lpd.csv``.
+
 A config may be a thin overlay on another (``extends`` / ``append``, :func:`pfns4neurostim.config.load_extended_yaml`):
 the finetuning runs (``configs/experiment/finetuning/``) extend the plain ones with the TabPFN-2.5-RC row.
 
@@ -59,7 +67,9 @@ from ..models.registry import MODEL_REGISTRY, build_surrogate, identity_params, 
 from ..seeding import rng_for, set_seed
 
 __all__ = ["TASK_BUILDERS", "run_path", "BedReconstructionConfig", "DesignCell", "load_bed_reconstruction_config", "build_tasks",
-           "select_tasks", "enumerate_cells", "run", "replot", "main"]
+           "select_tasks", "enumerate_cells", "run", "replot", "main", "JointUnit", "JOINT_TABLES",
+           "is_joint_reconstructor", "joint_reconstructors", "joint_min_queries", "joint_snapshot_steps", "enumerate_joint_units",
+           "shard_joint_units", "run_joint_units", "joint_tables"]
 
 #: Dataset -> lazily imported task builder ``"module:function"``; the builder signature is
 #: ``builder(data_root: str, **args) -> list[ReconTask]`` with ``args`` = the config's ``tasks.args``.
@@ -182,6 +192,16 @@ def _is_known_reconstructor(key: str) -> bool:
     return key in MODEL_REGISTRY or key in rc.BASELINE_RECONSTRUCTORS
 
 
+def is_joint_reconstructor(key: str) -> bool:
+    """Whether a reconstructor is fitted as joint units over every task (``ModelSpec.joint_unit``), not per task."""
+    return key in MODEL_REGISTRY and bool(MODEL_REGISTRY[key].joint_unit)
+
+
+def joint_reconstructors(raw: Mapping[str, Any]) -> list[str]:
+    """The joint-unit reconstructors of a resolved config, in config order."""
+    return [r for r in raw["reconstructors"] if is_joint_reconstructor(r)]
+
+
 def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = None) -> BedReconstructionConfig:
     """Load, override and validate a reconstruction config.
 
@@ -255,6 +275,12 @@ def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = 
         if unknown:
             raise ValueError(f"{path}: design {d['name']!r}: unknown model(s) {unknown}.")
         used_models |= set(models)
+    joint_design_models = sorted({m for d in raw["designs"] for m in (d.get("models") or []) if is_joint_reconstructor(m)})
+    if joint_design_models:
+        raise ValueError(f"{path}: joint-unit reconstructor(s) {joint_design_models} cannot drive a design.")
+    if joint_reconstructors(raw) and raw["figures"]["elpd"] is None:
+        raise ValueError(f"{path}: joint-unit reconstructor(s) {joint_reconstructors(raw)} are fitted at the ELPD "
+                         "snapshots (figures.elpd.snapshots); set figures.elpd.")
     if raw["run_designs"] is not None and not set(raw["run_designs"]) <= set(names):
         raise ValueError(f"{path}: run_designs {raw['run_designs']} not a subset of the designs {names}.")
     extra = set(raw["model_params"] or {}) - used_models
@@ -384,8 +410,11 @@ class DesignCell:
 
 
 def enumerate_cells(cfg: BedReconstructionConfig) -> list[tuple[DesignCell, list[str]]]:
-    """Design cells of one task and, for each, the reconstructors that replay it (``cross`` rule)."""
-    recons = list(cfg.raw["reconstructors"])
+    """Design cells of one task and, for each, the reconstructors that replay it (``cross`` rule).
+
+    Joint-unit reconstructors are left out: they have no per-task cell (:func:`enumerate_joint_units`).
+    """
+    recons = [r for r in cfg.raw["reconstructors"] if not is_joint_reconstructor(r)]
     out: list[tuple[DesignCell, list[str]]] = []
     for d in cfg.designs():
         if d["kind"] == "fixed":
@@ -529,6 +558,230 @@ def shard_tasks(tasks: Sequence[ReconTask], shard: tuple[int, int] | None) -> li
     return ordered if shard is None else ordered[shard[0]::shard[1]]
 
 
+# ---------------------------------------------------------------------------
+# Joint units (hbMEP hierarchical Bayesian row, finetuning plan Step 13; 2026-12-13)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class JointUnit:
+    """One joint fit: a joint-unit reconstructor on every task's first ``t`` queries of one design and rep."""
+
+    recon: str
+    design: dict[str, Any]
+    rep: int
+    t: int
+
+    @property
+    def label(self) -> str:
+        return f"{self.recon} on {self.design['name']} rep={self.rep} t={self.t}"
+
+
+def joint_snapshot_steps(cfg: BedReconstructionConfig) -> list[int]:
+    """Prefix lengths of the joint units: ``figures.elpd.snapshots`` resolved on an active sequence of the run.
+
+    Every active design of the run has ``n_init`` initial queries and ``budget`` queries in all, so the resolution
+    (:func:`~pfns4neurostim.experiments.bed_reconstruction_figures.resolve_snapshots`, which reads only the kind, the
+    length and ``n_init``) is the same for every task, rep and design; :func:`_load_joint_sequences` checks it.
+
+    Args:
+        cfg: Resolved config (``figures.elpd`` set).
+
+    Returns:
+        Prefix lengths, ascending.
+    """
+    from .bed_reconstruction_figures import resolve_snapshots  # noqa: PLC0415 - on demand
+
+    budget, n_init = int(cfg.raw["budget"]), int(cfg.raw["n_init"])
+    probe = rc.QuerySequence(kind="active", n_init=n_init, site_indices=[0] * budget)
+    return resolve_snapshots(probe, [float(f) for f in cfg.raw["figures"]["elpd"]["snapshots"]])
+
+
+def joint_min_queries(raw: Mapping[str, Any], recon: str) -> int:
+    """Smallest prefix length a joint-unit reconstructor is fitted at (its ``min_queries`` model param; 1 when unset).
+
+    Args:
+        raw: Resolved config.
+        recon: A joint-unit reconstructor.
+
+    Returns:
+        The minimum prefix length.
+    """
+    return int(_raw_model_params(raw, recon).get("min_queries", 1))
+
+
+def enumerate_joint_units(cfg: BedReconstructionConfig) -> list[JointUnit]:
+    """Every joint unit of the run, in a fixed order (reconstructor, design, rep, t).
+
+    A joint-unit reconstructor replays the **model-free active designs** of the run (``random``): it never drives a
+    design, and the surrogate-driven designs belong to their own model (each one replayed would add reps x snapshots
+    fits per condition). Fixed designs are not replayed. Snapshots below a reconstructor's :func:`joint_min_queries` are
+    not fitted.
+
+    Args:
+        cfg: Resolved config.
+
+    Returns:
+        The units (empty when no joint-unit reconstructor is configured).
+    """
+    recons = joint_reconstructors(cfg.raw)
+    if not recons:
+        return []
+    steps = joint_snapshot_steps(cfg)
+    designs = [d for d in cfg.designs() if d["kind"] == "active" and not d["models"]]
+    return [JointUnit(r, d, rep, t) for r in recons for d in designs for rep in range(int(cfg.raw["n_reps"]))
+            for t in steps if t >= joint_min_queries(cfg.raw, r)]
+
+
+def shard_joint_units(units: Sequence[JointUnit], shard: tuple[int, int] | None) -> list[JointUnit]:
+    """The joint units a ``--shard i/n`` lane owns: every n-th unit from ``i`` (all when ``None``)."""
+    return list(units) if shard is None else list(units)[shard[0]::shard[1]]
+
+
+def _joint_identity(cfg: BedReconstructionConfig, unit: JointUnit, member_keys: Sequence[tuple[str, str]]
+                    ) -> dict[str, Any]:
+    """Everything that can change a joint unit's result.
+
+    The member list (every task id with its design cell's key) carries the data, design, budget, seed, rep and held-out
+    split of every pooled task; ``output_root`` never enters, so the plain and finetuning runs share these cells.
+    """
+    from ..evaluation.joint_reconstruction import JOINT_EXPERIMENT  # noqa: PLC0415
+
+    params = _model_params(cfg, unit.recon)
+    return {"cache_version": rc.RECONSTRUCTION_CACHE_VERSION, "experiment": JOINT_EXPERIMENT, "dataset": cfg.dataset,
+            "reconstructor": unit.recon, "reconstructor_version": _version(cfg.raw, unit.recon),
+            "reconstructor_params": _identity_params(unit.recon, params), "design_name": unit.design["name"],
+            "rep": int(unit.rep), "t": int(unit.t), "seed": cfg.seed,
+            "members": [[tid, key] for tid, key in sorted(member_keys)],
+            "readouts": list(cfg.raw["readouts"]["names"]), "min_sites": int(cfg.raw["readouts"]["min_sites"])}
+
+
+def _load_joint_sequences(cfg: BedReconstructionConfig, store: CellStore, unit: JointUnit, tasks: Sequence[ReconTask],
+                          splits: Mapping[str, rc.TaskSplit], d_ids: Mapping[str, dict[str, Any]]
+                          ) -> list[rc.QuerySequence]:
+    """Every task's design sequence of the unit (served by the cache, or computed: a model-free design is cheap).
+
+    Raises:
+        RuntimeError: If a design cell cannot be served, or a sequence's length or ``n_init`` differs from the run's.
+    """
+    seqs = []
+    cell = DesignCell(unit.design, None, unit.rep)
+    for task in tasks:
+        split = splits[task.task_id]
+        hit = store.run(task.dataset, _DESIGN_EXPERIMENT, d_ids[task.task_id],
+                        f"{task.task_id} {cell.label} rep={cell.rep} (joint unit)",
+                        lambda task=task, split=split: _run_design(cfg, task, split, cell))
+        if hit is None:
+            raise RuntimeError(f"{task.task_id}: design cell {cell.label} rep={cell.rep} unavailable for {unit.label}.")
+        seq = rc.QuerySequence.from_dict(hit[1]["sequence"])
+        if len(seq) != int(cfg.raw["budget"]) or seq.n_init != int(cfg.raw["n_init"]):
+            raise RuntimeError(f"{task.task_id}: sequence of {len(seq)} queries (n_init {seq.n_init}); the joint "
+                               f"snapshots assume budget {cfg.raw['budget']}, n_init {cfg.raw['n_init']}.")
+        seqs.append(seq)
+    return seqs
+
+
+def _run_joint_unit(cfg: BedReconstructionConfig, store: CellStore, unit: JointUnit, tasks: Sequence[ReconTask],
+                    splits: Mapping[str, rc.TaskSplit], d_ids: Mapping[str, dict[str, Any]]
+                    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute one joint unit: ``(payload, trajectory)``; per-task rows in the payload, per-trial densities in the
+    trajectory."""
+    from ..evaluation.joint_reconstruction import fit_and_score_joint  # noqa: PLC0415
+    from ..seeding import seed_for  # noqa: PLC0415
+
+    seqs = _load_joint_sequences(cfg, store, unit, tasks, splits, d_ids)
+    params = _model_params(cfg, unit.recon)
+    params.pop("device", None)
+    engine = MODEL_REGISTRY[unit.recon].factory(device="cpu", **params)
+    seed = seed_for(cfg.dataset, unit.recon, unit.design["name"], unit.rep, unit.t, base_seed=cfg.seed)
+    print(f"[bed_reconstruction] joint unit {unit.label}: {len(tasks)} task(s), seed {seed}", flush=True)
+    rows, trials, diag = fit_and_score_joint(engine, tasks, [splits[t.task_id] for t in tasks], seqs, unit.t, seed,
+                                             list(cfg.raw["readouts"]["names"]),
+                                             int(cfg.raw["readouts"]["min_sites"]))
+    print(f"[bed_reconstruction] joint unit {unit.label} done: {diag}", flush=True)
+    return ({"rows": rows, "diagnostics": diag},
+            {"trials": {task.task_id: tr for task, tr in zip(tasks, trials)}})
+
+
+def run_joint_units(cfg: BedReconstructionConfig, store: CellStore, tasks: Sequence[ReconTask],
+                    shard: tuple[int, int] | None) -> list[tuple[JointUnit, dict[str, Any], dict[str, Any]]]:
+    """Serve (or compute) the joint units this lane owns.
+
+    Every unit pools **all** the run's tasks, whatever the shard: ``--shard i/n`` splits the units, never the tasks of
+    a unit.
+
+    Args:
+        cfg: Resolved config.
+        store: Cell cache.
+        tasks: Every selected task of the run (not sharded).
+        shard: ``(i, n)`` or None.
+
+    Returns:
+        ``(unit, payload, trajectory)`` of every unit served (a failed or not-cached unit is left out).
+    """
+    from ..evaluation.joint_reconstruction import JOINT_EXPERIMENT  # noqa: PLC0415
+
+    units = shard_joint_units(enumerate_joint_units(cfg), shard)
+    if not units:
+        return []
+    ordered = sorted(tasks, key=lambda t: t.task_id)
+    splits = {}
+    for task in ordered:
+        protected = sorted({int(s) for r in cfg.fixed_rules() for s in rc.fixed_rule_sites(task, r)})
+        splits[task.task_id] = rc.split_task(task, float(cfg.raw["held_out"]["fraction"]), cfg.seed, protected)
+    print(f"[bed_reconstruction] {len(units)} joint unit(s) over {len(ordered)} task(s)", flush=True)
+    out = []
+    for unit in units:
+        cell = DesignCell(unit.design, None, unit.rep)
+        d_ids = {t.task_id: _design_identity(cfg, t, splits[t.task_id], cell) for t in ordered}
+        identity = _joint_identity(cfg, unit, [(tid, cell_key(d)) for tid, d in d_ids.items()])
+        hit = store.run(cfg.dataset, JOINT_EXPERIMENT, identity, unit.label,
+                        lambda unit=unit, d_ids=d_ids: _run_joint_unit(cfg, store, unit, ordered, splits, d_ids))
+        if hit is not None:
+            out.append((unit, hit[0], hit[1]))
+    return out
+
+
+#: Tables of the joint-unit rows (``tables/``): per (task, rep, t) readouts, per out-of-sample trial log densities
+#: (unfloored, raw units; the ELPD table floors them), per unit fit diagnostics.
+JOINT_TABLES: tuple[str, ...] = ("joint_steps", "joint_lpd", "joint_fits")
+
+
+def joint_tables(cfg: BedReconstructionConfig, tasks: Sequence[ReconTask],
+                 served: Sequence[tuple[JointUnit, dict[str, Any], dict[str, Any]]]) -> dict[str, pd.DataFrame]:
+    """The joint-unit tables of a run from its served units.
+
+    Args:
+        cfg: Resolved config.
+        tasks: The run's tasks.
+        served: :func:`run_joint_units` output.
+
+    Returns:
+        ``{name: frame}`` for every name of :data:`JOINT_TABLES`.
+    """
+    by_id = {t.task_id: t for t in tasks}
+    steps, lpd, fits = [], [], []
+    for unit, payload, traj in served:
+        cell = DesignCell(unit.design, None, unit.rep)
+        for row in payload["rows"]:
+            task = by_id[row["task_id"]]
+            protected = sorted({int(s) for r in cfg.fixed_rules() for s in rc.fixed_rule_sites(task, r)})
+            split = rc.split_task(task, float(cfg.raw["held_out"]["fraction"]), cfg.seed, protected)
+            steps.append({**_cell_columns(task, split, cell, unit.recon, cfg), **row})
+        for tid, tr in traj["trials"].items():
+            for s, q, v, lp in zip(tr["site"], tr["trial"], tr["value"], tr["lpd"]):
+                lpd.append({"task_id": tid, "rep": int(unit.rep), "design_label": cell.label,
+                            "reconstructor": unit.recon, "n_queries": int(unit.t), "site": int(s), "trial": int(q),
+                            "value": float(v), "lpd_raw": float(lp)})
+        fits.append({"reconstructor": unit.recon, "design_label": cell.label, "rep": int(unit.rep),
+                     "n_queries": int(unit.t), "reconstructor_version": _version(cfg.raw, unit.recon),
+                     **payload["diagnostics"]})
+    cols = {"joint_steps": ["task_id", "rep", "design_label", "reconstructor", "n_queries"],
+            "joint_lpd": ["task_id", "rep", "design_label", "reconstructor", "n_queries", "site", "trial", "value",
+                          "lpd_raw"],
+            "joint_fits": ["reconstructor", "design_label", "rep", "n_queries"]}
+    return {name: (pd.DataFrame(rows) if rows else pd.DataFrame(columns=cols[name]))
+            for name, rows in zip(JOINT_TABLES, (steps, lpd, fits))}
+
+
 def _cell_requests(cfg: BedReconstructionConfig, tasks: Sequence[ReconTask],
                    plan: Sequence[tuple[Any, Sequence[str]]]) -> list[tuple[str, str, dict[str, Any]]]:
     """``(dataset, experiment, identity)`` of every design and reconstruction cell of the run (for the prefetch).
@@ -569,7 +822,8 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
     set_seed(cfg.seed)
     store = store or CellStore(str(cfg.raw["cells_root"]))
     compute_only = compute_only or shard is not None
-    tasks = shard_tasks(build_tasks(cfg), shard)
+    all_tasks = build_tasks(cfg)
+    tasks = shard_tasks(all_tasks, shard)
     readout_cols = [f"{n}_{s}" for n in cfg.raw["readouts"]["names"] for s in rc.SITE_SETS]
     steps_rows: list[dict[str, Any]] = []
     cell_rows: list[dict[str, Any]] = []
@@ -613,6 +867,7 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
                 steps_rows.extend({**cols, **r} for r in rows)
                 cell_rows.append({**cols, **_summary(rows, cell.design["kind"], readout_cols),
                                   "design_step_time_s": d_payload["design_step_time_s"]})
+    joint_served = run_joint_units(cfg, store, all_tasks, shard)        # pools every task; the shard splits the units
     if compute_only:
         record = _shards.write_shard_record(
             cfg.run_dir, shard=shard, host=store.host, models=list(cfg.raw["reconstructors"]),
@@ -630,6 +885,14 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
     for name, rows in zip(_TABLES, (steps_rows, cell_rows, seq_rows, held_rows)):
         frame = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["task_id", "site"])   # held_out.fraction 0: header only
         frame.to_csv(os.path.join(tdir, f"{name}.csv"), index=False)
+    if joint_reconstructors(cfg.raw):
+        for name, frame in joint_tables(cfg, all_tasks, joint_served).items():
+            frame.to_csv(os.path.join(tdir, f"{name}.csv"), index=False)
+    else:                                                 # no joint row configured: no stale joint table survives
+        for name in JOINT_TABLES:
+            stale = os.path.join(tdir, f"{name}.csv")
+            if os.path.isfile(stale):
+                os.remove(stale)
     resolved = copy.deepcopy(cfg.raw)
     resolved["resolved"] = {
         "n_tasks": len(tasks), "task_ids": [t.task_id for t in tasks],
@@ -638,6 +901,7 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
                                                              for m in (d["models"] or []))})},
         "acquisitions": {d["name"]: _acquisition_block(d) for d in cfg.designs() if d["kind"] == "active"},
         "cells": {"hits": store.hits, "computed": store.computed, "failed": len(store.failures)},
+        "joint_units": {"served": len(joint_served), "expected": len(enumerate_joint_units(cfg))},
     }
     with open(os.path.join(cfg.run_dir, "config.yaml"), "w", encoding="utf-8") as handle:
         yaml.safe_dump(resolved, handle, sort_keys=False, allow_unicode=True)

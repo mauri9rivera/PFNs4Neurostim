@@ -1,0 +1,66 @@
+# Low-rank adaptation (LoRA) of TabPFN-2.5 on the synthetic recruitment-curve prior: the second finetuning arm (plan
+# Step 11, written 2026-12-13). Thin overlay on ../finetune_recruitment_mvp.yaml (`extends`). Everything not set here is
+# the full arm's setting: the same shards (generator id 759e57389c38), one pass over 100,000 tasks, 16 tasks per step,
+# 2 estimators, clipping at norm 1.0, validation every 500 steps on the 1,000-task validation split (seed 43), the
+# cross-entropy objective (crps_alpha 0, plan Step 9's choice), and the evaluate and figures blocks. The two arms differ
+# only in the parametrisation and the learning rate.
+#
+# Commands (one line each; the learning rate is required on the command line, see below):
+#   python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetuning/finetune_recruitment_lora.yaml --set finetune.learning_rate=3.0e-4 tag=lora_r8_lr_3.0e-4
+#   python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetuning/finetune_recruitment_lora.yaml --set finetune.learning_rate=3.0e-4 tag=lora_r8_lr_3.0e-4 --resume
+#   python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetuning/finetune_recruitment_lora.yaml --set finetune.learning_rate=3.0e-4 tag=lora_r8_lr_3.0e-4
+#   python -m pfns4neurostim finetune_recruitment figures --config configs/experiment/finetuning/finetune_recruitment_lora.yaml --set finetune.learning_rate=3.0e-4
+# --resume continues an interrupted run from <run_dir>/resume.state (written after every validation, i.e. every 500 steps).
+#
+# LEARNING RATE: USER DECISION, NOT SETTLED. learning_rate is null here, so a run without --set finetune.learning_rate=...
+#   is refused at load. It is to be chosen on synthetic validation only, like Step 7 (lowest validation loss on the
+#   seed-43 split; no real task is ever used to choose it or to stop a run). Proposed sweep: 1.0e-4 / 3.0e-4 / 1.0e-3.
+#   Reasoning: with B = 0 at the start and Adam, one step moves each entry of B by about lr, so the effective weight
+#   moves by about lr * scaling * sqrt(rank) * rms(A) = lr * 1 * 2.83 * (1/sqrt(3 * in)) = 0.12 lr (in = 192) to
+#   0.08 lr (in = 384) per entry, against about lr per entry in the full arm. 1.0e-4 therefore matches the full arm's
+#   chosen 1.0e-5 per-entry rate at the start (that sweep chose its top value, so a faster rate is plausible); 1.0e-3 is
+#   the top of the usual LoRA range (Hu et al. 2021 used 2e-4 to 5e-4). Clipping at norm 1.0 is kept; it binds far less
+#   often than in the full arm (adapter gradient norms 0.2-1.6 in the 2026-12-13 smoke at 3.0e-4, against 12-31 for the
+#   full model's CE gradient in Step 9), and Adam's per-entry step does not depend on the gradient scale either way.
+#
+# ADAPTERS (declared here from first principles, not from data; the targets and the rank range 4-8 are plan Step 11's):
+#   * targets: in each adapted layer the item-attention q/k/v and output projection (raw tensors _w_qkv [3, 3, 64, 192]
+#     and _w_out [3, 64, 192]) and mlp.linear1 / linear2, plus both decoder linears (decoder_dict.standard.0 / .2):
+#     6 x 4 + 2 = 26 adapters. Item attention is where the model attends across the context points of a curve; feature
+#     attention, the input encoders (encoder.5.mlp included) and the embeddings stay frozen. The matched set is checked
+#     against the expected one and printed at the start of every run.
+#   * n_layers 6: the last 6 of 18 layers (12-17), the plan's "about the last 6".
+#   * rank 8: the top of the plan's range. The full arm moved validation loss a long way (0.658 -> 0.422), so adapter
+#     capacity should not be what limits the comparison; the cost is negligible at either end (158,272 trainable
+#     parameters = 1.55 % of 10,186,760 at rank 8, about half at rank 4).
+#   * alpha 8: scaling alpha / rank = 1 (PEFT's default pairing at rank 8). Under Adam the scaling and the learning rate
+#     act on the same quantity (the size of the change of the effective weight), so the scaling is fixed and the
+#     learning rate is the one swept knob.
+#   * initialisation as Hugging Face PEFT: A kaiming-uniform(a = sqrt(5)) on [rank, in] (bound 1/sqrt(in)), B zeros, so
+#     the adapted model equals TabPFN-2.5 at step 0 (the legacy code's A was 5-7x too large; models/pfn/finetune/lora.py).
+#   * no adapter dropout: a weight parametrisation cannot drop the layer input as PEFT does, and every task is seen once.
+#
+# PENALTY AND WEIGHT DECAY: l2sp_weight 0.003 and weight_decay 0 are kept from the full arm (user, 2026-12-07). Under
+#   LoRA the penalty is L2-SP on the effective weights, sum ||scaling B A||_F^2 over the adapters: the untargeted weights
+#   are frozen at their pretrained values, so this is exactly the full arm's sum ||theta - theta0||^2 and the weight means
+#   the same thing in both arms. AdamW's decay stays 0: on A and B it would penalise ||A||^2 + ||B||^2, which is not a
+#   distance from the pretrained weights and would shrink A while B is still 0.
+#
+# CHECKPOINTS: best.ckpt / final.ckpt are TabPFN files of the MERGED weights (base + adapters) plus the adapter tensors,
+#   the LoRA config and the base weights hash. The tabpfn_v2_5_rcft registry row serves them unchanged (its version
+#   string adds the adapter settings), so `evaluate` needs no other change.
+
+extends: ../finetune_recruitment_mvp.yaml
+tag: lora_r8                        # run dir <output_root>/<generator_id>/<tag>; the sweep uses tag=lora_r8_lr_<learning rate>
+
+lora:                               # LoRAConfig (models/pfn/finetune/lora.py); null in the base = full finetuning
+  rank: 8                           # (first principles, above; plan range 4-8)
+  alpha: 8.0                        # scaling alpha / rank = 1 (first principles, above)
+  n_layers: 6                       # last 6 of 18 layers (plan Step 11)
+  targets: [item_attention_qkv, item_attention_out, mlp_linear1, mlp_linear2, decoder]   # plan Step 11
+
+finetune:
+  learning_rate: null               # REQUIRED on the command line (--set finetune.learning_rate=...): user decision, sweep above
+
+figures:
+  runs: {"lora_r8_lr_1.0e-4": "LoRA 1.0e-4", "lora_r8_lr_3.0e-4": "LoRA 3.0e-4", "lora_r8_lr_1.0e-3": "LoRA 1.0e-3"}   # the proposed sweep's run folders

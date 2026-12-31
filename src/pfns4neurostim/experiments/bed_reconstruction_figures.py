@@ -98,6 +98,7 @@ __all__ = [
     "own_design_groups",
     "write_illustrations",
     "write_elpd",
+    "joint_elpd_rows",
     "validate_waveform",
     "write_waveform_curves",
 ]
@@ -796,6 +797,71 @@ def _elpd_task(job: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def joint_elpd_rows(run_dir: str, sequences: pd.DataFrame, fracs: Sequence[float], floor_nats: float,
+                    density_rule: str, min_queries: Mapping[str, int] | None = None) -> pd.DataFrame:
+    """ELPD rows of the joint-unit reconstructors, from ``tables/joint_lpd.csv`` (no refit; 2026-12-13).
+
+    A joint-unit row (the hbMEP hierarchical Bayesian fit) pools every task, so it cannot be refitted per task like the
+    other rows: its unfloored per-trial log densities were stored when the joint units ran
+    (:func:`~pfns4neurostim.experiments.bed_reconstruction.joint_tables`). Each snapshot fraction is resolved on the
+    cell's stored sequence (:func:`resolve_snapshots`, as for every row), the declared floor is applied on the task's
+    range-normalised scale (``target_range`` of ``joint_steps.csv``), and the row joins the ``same`` group (the
+    joint rows replay model-free designs only).
+
+    Args:
+        run_dir: Run directory.
+        sequences: ``tables/sequences.csv``.
+        fracs: The block's snapshot fractions.
+        floor_nats: The declared floor.
+        density_rule: The scoring rule recorded with every ELPD row.
+        min_queries: Per reconstructor, the smallest prefix length it is fitted at; snapshots below it are not
+            planned, so they are neither rows nor counted as missing (absent reconstructor: 1).
+
+    Returns:
+        Rows with the columns of ``elpd.csv`` (empty when the run has no joint tables). A snapshot whose joint unit is
+        not in the tables (a partial ``--only-cached`` assembly) is skipped and counted in a printed warning.
+    """
+    from ..evaluation.predictive_density import floor_log_density_span  # noqa: PLC0415
+
+    tdir = os.path.join(run_dir, "tables")
+    lpd_path, steps_path = os.path.join(tdir, "joint_lpd.csv"), os.path.join(tdir, "joint_steps.csv")
+    if not (os.path.isfile(lpd_path) and os.path.isfile(steps_path)):
+        return pd.DataFrame()
+    lpd, steps = pd.read_csv(lpd_path), pd.read_csv(steps_path)
+    if lpd.empty or steps.empty:
+        return pd.DataFrame()
+    keys = ["task_id", "rep", "design_label", "reconstructor"]
+    out: list[dict[str, Any]] = []
+    missing = 0
+    for (task_id, rep, label, recon), cell in steps.groupby(keys, sort=True):
+        rows = sequences[(sequences["task_id"] == task_id) & (sequences["rep"] == rep)
+                         & (sequences["design_label"] == label)]
+        seq = rc.QuerySequence(kind="active", n_init=int(rows["is_init"].sum()),
+                               site_indices=[int(s) for s in rows.sort_values("query")["site"]])
+        trials = lpd[(lpd["task_id"] == task_id) & (lpd["rep"] == rep) & (lpd["design_label"] == label)
+                     & (lpd["reconstructor"] == recon)]
+        for frac in fracs:
+            t = resolve_snapshots(seq, [float(frac)])[0]
+            if t < int((min_queries or {}).get(recon, 1)):  # below the row's declared minimum: never fitted
+                continue
+            here = cell[cell["n_queries"] == t]
+            if here.empty:                                # that unit is not cached yet (partial assembly)
+                missing += 1
+                continue
+            values = trials.loc[trials["n_queries"] == t, "lpd_raw"].to_numpy(dtype=float)   # [N]
+            scored = floor_log_density_span(values, float(here["target_range"].iloc[0]), floor_nats, str(task_id))
+            out.append({"group": "same", "frac": float(frac), "t": int(t), "task_id": task_id, "rep": int(rep),
+                        "design_label": label, "reconstructor": recon, "lpd_mean": float(scored.lpd.mean()),
+                        "lpd_sum": float(scored.lpd.sum()), "n_trials": int(scored.lpd.size),
+                        "n_floored": scored.n_floored, "n_neginf": scored.n_neginf, "floor_nats": float(floor_nats),
+                        "density_rule": density_rule, "model_version": str(here["reconstructor_version"].iloc[0]),
+                        "seq_hash": _sequence_fingerprint(rows)})
+    if missing:
+        print(f"[bed_reconstruction] WARNING: {missing} joint-unit ELPD row(s) missing (their units are not cached); "
+              "the joint rows are partial.", flush=True)
+    return pd.DataFrame(out)
+
+
 def write_elpd(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, Any] | None, formats: Sequence[str],
                exclude: Sequence[str] = ()) -> list[str]:
     """Compute (or reuse) ``tables/elpd.csv`` and draw ``figures/elpd`` (no-op when ``block`` is None).
@@ -804,7 +870,8 @@ def write_elpd(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, An
     the block's snapshot fractions and floor, the current density rule
     (:data:`~pfns4neurostim.evaluation.predictive_density.DENSITY_RULE`) and the current model version of every
     reconstructor; otherwise every selected cell is refitted (on ``block['device']``). Each row counts the trials the
-    floor touched (``n_floored``, ``n_neginf``).
+    floor touched (``n_floored``, ``n_neginf``). Joint-unit reconstructors are never refitted: their rows are rebuilt
+    from ``tables/joint_lpd.csv`` on every call (:func:`joint_elpd_rows`) and kept out of the freshness check.
 
     Args:
         run_dir: Run directory.
@@ -819,7 +886,7 @@ def write_elpd(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, An
     if block is None:
         return []
     from ..evaluation.predictive_density import DENSITY_RULE  # noqa: PLC0415
-    from .bed_reconstruction import _version  # noqa: PLC0415
+    from .bed_reconstruction import _version, is_joint_reconstructor  # noqa: PLC0415
 
     raw = copy.deepcopy(dict(resolved))
     run_meta = raw.pop("resolved", {}) or {}
@@ -831,6 +898,11 @@ def write_elpd(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, An
     fracs = sorted(float(f) for f in block["snapshots"])
     path = os.path.join(run_dir, "tables", ELPD_TABLE)
     table = pd.read_csv(path) if os.path.isfile(path) else None
+    had_joint = False
+    if table is not None:                                 # joint-unit rows are rebuilt below, never refitted here
+        is_joint = table["reconstructor"].astype(str).map(is_joint_reconstructor)
+        had_joint = bool(is_joint.any())
+        table = table[~is_joint].reset_index(drop=True)
     seqs = tables["sequences"]
     want = {(str(c.task_id), int(c.rep), str(c.design_label), str(c.reconstructor),
              _sequence_fingerprint(seqs[(seqs["task_id"] == c.task_id) & (seqs["rep"] == c.rep)
@@ -854,6 +926,13 @@ def write_elpd(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, An
         results = _map(_elpd_task, jobs, _on_device(raw, str(block["device"])), [j["task_id"] for j in jobs],
                        tables, int(block["workers"]))
         table = pd.DataFrame([r for rows in results for r in rows])
+    from .bed_reconstruction import joint_min_queries, joint_reconstructors  # noqa: PLC0415 - avoids an import cycle
+
+    minima = {r: joint_min_queries(raw, r) for r in joint_reconstructors(raw)}
+    joint = joint_elpd_rows(run_dir, tables["sequences"], fracs, floor, DENSITY_RULE, minima)
+    if not joint.empty:
+        table = pd.concat([table, joint], ignore_index=True)
+    if not fresh or had_joint or not joint.empty:         # a fresh table without joint rows is left untouched
         table.to_csv(path, index=False)
     fig = viz.plot_elpd(table, exclude)
     return [path] + style.save_figure(fig, os.path.join(run_dir, "figures"), "elpd", formats=tuple(formats))

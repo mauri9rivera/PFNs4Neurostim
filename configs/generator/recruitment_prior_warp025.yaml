@@ -1,0 +1,156 @@
+# Synthetic recruitment-curve prior, GENERATOR VERSION 2, warp weight 0.25: training prior of one plan Step 10 arm
+# (written 2026-12-13).
+#
+# A copy of recruitment_prior_mvp.yaml (the Step 7 training prior, generator id 759e57389c38) that changes exactly the
+# lines marked "GEN V2" below: the name, the family weights, and the Gaussian-process warp's implementation keys.
+# Everything else is the training file, line for line. Its generator_id differs, so its shards and runs live in their
+# own <generator_id> folders. The test set is unchanged (recruitment_prior_mvp_test.yaml, rectified-logistic only), so
+# every Step 10 arm is scored on the same 10,002 test tasks.
+#
+# Plan Step 10 (docs/recruitment_curve_finetuning/plan.md): arms at warp weight 0 (the Step 7 checkpoint lr_1.0e-5, not
+#   re-run), small (0.2-0.3; this family of files uses 0.25) and large (about 0.5). "Warp weight" w is the gp_warp
+#   family weight; the remaining mass is split equally between the two logistic families: (1 - w) / 2 each, so the
+#   rectified-logistic / logistic-5 ratio of the Step 7 prior (0.5 / 0.5) is kept.
+#
+# Who chose what:
+#   * user, 2026-12-07 (spec Axis 1, decisions_2026-12-07.md): the family, a logistic backbone on a warped intensity
+#     axis u(x) = cumulative integral of softplus(GP sample), squared-exponential kernel, lengthscale log-uniform
+#     [0.05, 0.5], u(s) = s held fixed; n_grid 256 (first principles, declared then).
+#   * user, 2026-12-10 (plan Step 10): a warp of the logistic, not free GP draws; arm weights 0 / 0.2-0.3 / about 0.5.
+#   * lead, 2026-12-13: w = 0.25 and 0.5, remainder split equally between the logistic families.
+#   * declared here from first principles (not from data), marked "first principles (Step 10)": the warp's domain
+#     (the tested range), GP signal standard deviation and mean, Cholesky jitter, and the range of the per-curve seed of
+#     the warp draw (amplitude: user, 2026-12-13, see the key). Implementation choices are documented in families.GPWarpCurve; the rise width is kept EXACTLY
+#     (the growth is solved for the sampled 10-90 % distance, not only the slope at s rescaled).
+#
+# --- Header of the training file (kept verbatim for traceability) ---
+# Synthetic recruitment-curve prior: minimal first version (plan Step 1, declared 2026-12-07).
+#
+# Spec: docs/recruitment_curve_finetuning/generator_spec.md (one section per axis below).
+# Research log: .research_assistant/research_logs/2026-12-07_finetuning-reinstated-as-exploratory-hyp-d-arm.md
+#
+# BLIND RULE (user, 2026-12-07). These ranges were fixed from first principles and from the user's answers in the
+#   question sessions of 2026-12-07 (docs/recruitment_curve_finetuning/decisions_2026-12-07.md). They were NOT set or
+#   tuned from the curve statistics of hbMEP rat or NINDS. The authors had seen both datasets during earlier screening
+#   (Sprint #6, Step 12). This file is committed BEFORE the prior-predictive check of plan Step 4. Any range change
+#   after that check is a logged revision (research log + this header) and makes the dataset it was compared to
+#   in-sample for every later claim.
+#
+# Who chose what:
+#   * user, question sessions 2026-12-07: families; in-range share 0.8; log-uniform rise width, saturation optional;
+#     normalised magnitudes (raw mode kept at weight 0); Gamma + additive floor noise; SNR -3..20 dB; no outliers;
+#     context regimes and weights; grid + random placement.
+#   * user, Step 1 confirmations 2026-12-07: off-range split late / beyond / early = 0.10 / 0.05 / 0.05; query trials
+#     uniform random only (dense-around-the-rise kept at weight 0); floor share of the noise variance drawn per curve in
+#     [0.1, 0.9]; family weights 0.4 / 0.3 / 0.3 and warp lengthscale [0.05, 0.5].
+#   * user, 2026-12-07, before any generator code or real-data comparison: the minimal first version uses the two
+#     logistic families only, rectified-logistic / logistic-5 = 0.5 / 0.5. The Gaussian-process warp is kept here at
+#     weight 0 and added in a later generator version, to test whether it adds value for recruitment-curve modelling.
+#   * declared here from first principles (not from data), marked "first principles" below: rectified-logistic
+#     inflection range, logistic-5 asymmetry range, Gamma c1/c2 ratio range, floor coefficient of variation, beyond-range
+#     floor scale, grid level set and repeat cap, query count, grid resolution, flat-context threshold, seeds.
+#
+# --- end of the training header ---
+
+# Units: intensity x is the task's MinMax, [0, 1] = the tested range. Responses are in units of the rise h (h = 1 in
+#   the normalised mode), so every response-scale value below is a fraction of the rise.
+# Every axis takes its weights from this file; an axis with one option of weight 1 (or a weight-0 option) is "off".
+# Each Stage 3 ablation arm is a sibling file that changes exactly one axis; the file diff names the arm.
+
+name: recruitment_prior_warp025      # GEN V2 (training: recruitment_prior_mvp)
+seed: 42                      # base seed; task i is drawn with seeding.rng_for(generator_id, split, i, base_seed=seed)
+validation_seed: 43           # held-out synthetic validation tasks use a disjoint seed stream (first principles)
+
+# Axis 1: shape family ------------------------------------------------------------------------------------------------
+family:
+  weights: {rectified_logistic: 0.375, logistic5: 0.375, gp_warp: 0.25}   # GEN V2: warp weight 0.25, (1 - w) / 2 per logistic family
+  rectified_logistic:
+    eps: 1.0e-3                         # hbMEP StandardHB rectifier smoothing (hbmep.model.standard.EPS), as a fraction
+                                        # of the rise h (the curve passes eps * h; equal to hbMEP at h = 1)
+    inflection_over_rise: [0.05, 5.0]   # v / h, log-uniform (first principles: from a sharp corner to a slow onset)
+  logistic5:
+    asymmetry: [0.2, 5.0]               # v, log-uniform; v = 1 is the logistic with 4 parameters (first principles)
+  gp_warp:
+    kernel: squared_exponential
+    lengthscale: [0.05, 0.5]            # fraction of the range, log-uniform
+    positive_transform: softplus
+    n_grid: 256                         # resolution of the warp's cumulative integral (first principles)
+    domain: [0.0, 1.0]                  # GEN V2: knots of the GP draw = the tested range; C extends linearly beyond
+                                        # (first principles (Step 10): only [0, 1] is ever observed)
+    amplitude: 2.0                      # GEN V2: GP signal SD of f (user, 2026-12-13, from synthetic shapes only: at
+                                        # 1.0 only 12 % of in-range warp curves differ from the matched logistic-4 by
+                                        # > 0.10 h, at 2.0 31 %; median max gap 0.045 h)
+    mean: 0.0                           # GEN V2: constant mean of f (first principles (Step 10); softplus(0) = ln 2)
+    jitter: 1.0e-6                      # GEN V2: Cholesky jitter, relative to amplitude^2 (first principles (Step
+                                        # 10): the SE matrix is numerically singular at lengthscale 0.5 on 256 knots)
+    warp_seed: [0, 4294967295]          # GEN V2: per-curve seed of the GP draw, uniform integer (first principles
+                                        # (Step 10)); drawn from the task's stream, recorded in the manifest
+
+# Axis 2: recruitment moment (half-maximal intensity s, or threshold for "beyond") -------------------------------------
+recruitment_moment:
+  weights: {in_range: 0.80, late: 0.10, beyond: 0.05, early: 0.05}
+  in_range: {s50: [0.1, 0.9]}           # uniform; full rise visible
+  late:     {s50: [0.9, 1.3]}           # uniform; rise starts in range, saturation never reached
+  beyond:   {threshold: [1.0, 1.5]}     # uniform; never recruited in range: flat, noise-only curve
+  early:    {s50: [-0.3, 0.1]}          # uniform; already on the rise or the plateau at the lowest intensity
+
+# Axis 3: steepness ----------------------------------------------------------------------------------------------------
+steepness:
+  rise_width: [0.02, 1.0]               # intensity distance from 10 % to 90 % of the rise, log-uniform
+  rise_fractions: [0.1, 0.9]            # definition of the rise width; growth b is solved from it per family
+
+# Axis 4: magnitude ----------------------------------------------------------------------------------------------------
+magnitude:
+  weights: {normalised: 1.0, raw: 0.0}
+  normalised: {offset: [0.0, 0.2], rise: 1.0}               # offset g uniform, as a fraction of the rise
+  raw: {peak: [1.0e-3, 10.0], offset_fraction: [0.0, 0.2]}  # peak log-uniform over 4 decades (arbitrary units); off
+
+# Axis 5: noise --------------------------------------------------------------------------------------------------------
+# y = g + r + e. r ~ Gamma on the rise above the offset (hbMEP form, rate 1/c1 + 1/(c2 (mu - g))), zero where the rise
+# is below rise_eps. e = additive positive floor, Gamma with coefficient of variation floor_cv. Total noise variance N =
+# Var_grid(mu) / 10^(snr_db / 10); the floor carries floor_share * N, the Gamma part (1 - floor_share) * N on average
+# over the grid, solved through a common scale on (c1, c2) at the drawn ratio.
+noise:
+  snr_db: [-3.0, 20.0]                  # uniform in decibels (= log-uniform in power ratio); data/snr.py definition
+  floor_share: [0.1, 0.9]               # uniform, per curve
+  c1_over_c2: [0.1, 10.0]               # log-uniform (first principles: Poisson-like to coefficient-of-variation-like)
+  floor_cv: 1.0                         # first principles
+  rise_eps: 1.0e-6                      # below this rise, r = 0 (no Gamma draw)
+  beyond_floor_sd: [0.01, 0.3]          # beyond-range curves (SNR undefined): floor SD, log-uniform, in rise units
+
+# Axis 6: outliers (off in the minimal first version) ------------------------------------------------------------------
+outliers:
+  weights: {none: 1.0, some: 0.0}
+  none: {}
+  some: {share: [0.0, 0.05], scale_over_rise: [1.0, 3.0]}
+
+# Axis 7: context size -------------------------------------------------------------------------------------------------
+context_size:
+  weights: {scarce: 0.5, budget: 0.3, dense: 0.2}
+  scarce: [3, 12]                       # uniform integer, inclusive
+  budget: [13, 30]
+  dense:  [31, 120]
+
+# Axis 8: placement of the context intensities -------------------------------------------------------------------------
+placement:
+  weights: {grid: 0.5, uniform: 0.5, clustered: 0.0}
+  grid:
+    master_levels: 64                   # equispaced on [0, 1], as hbMEP's simulations (nested subsets of 64)
+    levels: [4, 6, 8, 12, 16, 24, 32, 48, 64]   # K uniform over the values with ceil(n / K) <= max_repeats; the K
+                                        # levels are a nested subset of the master grid (round(linspace(0, 63, K)));
+                                        # if K > n, n of those K levels are taken the same way (one trial each),
+                                        # else the K levels are cycled in random order until n trials
+    max_repeats: 8                      # hbMEP's simulations use 1-8 repetitions
+  uniform: {}
+  clustered: {uniform_share: 0.5, width_over_rise: 1.0}   # off (Stage 3)
+
+# Axis 9: query intensities (training targets) -------------------------------------------------------------------------
+query:
+  weights: {uniform: 1.0, around_rise: 0.0}
+  n_query: 128                          # per task, fixed so batches stack (first principles)
+  around_rise: {width_over_rise: 1.0}   # off (Stage 3)
+
+# Stored with every task -----------------------------------------------------------------------------------------------
+store:
+  mean_grid_points: 100                 # noise-free mean on an equispaced grid over [0, 1]
+  flat_context_sd: 1.0e-3               # context SD below this (rise units) sets flat_context_flag; the task is kept
