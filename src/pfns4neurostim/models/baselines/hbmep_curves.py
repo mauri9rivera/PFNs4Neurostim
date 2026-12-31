@@ -319,6 +319,28 @@ class HbmepCurveSurrogate:
             raise RuntimeError("HbmepCurveSurrogate.predict produced a non-finite mean or std.")
         return mean, std
 
+    def quantiles(self, X: np.ndarray, probs: np.ndarray) -> np.ndarray:
+        """Quantiles of the density :meth:`log_density` scores (Gamma; Gaussian for the constant-mean fallback).
+
+        Args:
+            X: Intensities, shape [N, 1].
+            probs: Probabilities in (0, 1), shape [Q].
+
+        Returns:
+            Quantiles in raw response units, shape [Q, N].
+
+        Raises:
+            RuntimeError: If called before ``fit``.
+        """
+        if not self._fitted:
+            raise RuntimeError("HbmepCurveSurrogate.quantiles called before fit.")
+        p = np.asarray(probs, dtype=np.float64)[:, None]                            # [Q, 1]
+        if self._theta is None:
+            mean, std = self.predict(X)                                             # [N], [N]
+            return stats.norm.ppf(p, loc=mean, scale=std)                           # [Q, N]
+        mu, beta = _curve_values(self._params["curve"], self._params["eps"], self._check_x(X), self._theta)   # [N], [N]
+        return stats.gamma.ppf(p, a=beta * mu, scale=1.0 / beta)                    # [Q, N]
+
     def log_density(self, X: np.ndarray, y: np.ndarray) -> np.ndarray:
         """Log predictive density of raw responses under the fitted model's **own** likelihood (ELPD scoring).
 

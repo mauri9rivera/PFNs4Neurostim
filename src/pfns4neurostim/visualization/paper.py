@@ -211,14 +211,14 @@ def r2_convergence(steps: pd.DataFrame, design: str, reconstructor: str, value: 
 
 
 def _band(ax: Any, summary: pd.DataFrame, *, color: str, linestyle: Any, label: str, zorder: float,
-          reference: bool = False, band: bool = True, band_alpha: float = S.BAND_ALPHA) -> None:
+          reference: bool = False, band: bool = True) -> None:
     """Median line and IQR band; a ``reference`` system is lighter and thinner (:data:`style.BED_E2_REFERENCE_ALPHA`)."""
     x = summary["n_queries"].to_numpy(float)                                           # [Q]
     ax.plot(x, summary["centre"], color=color, ls=linestyle, label=label, zorder=zorder,
             lw=S.BED_E2_REFERENCE_WIDTH if reference else S.LINE_WIDTH,
             alpha=S.BED_E2_REFERENCE_ALPHA if reference else 1.0)
     if band:
-        ax.fill_between(x, summary["lower"], summary["upper"], color=color, alpha=band_alpha, lw=0)
+        ax.fill_between(x, summary["lower"], summary["upper"], color=color, alpha=S.BAND_ALPHA, lw=0)
 
 
 def draw_interaction_curves(ax: Any, pairs: pd.DataFrame, x_axis: str, series_axis: str, *, linestyle: Any = "-",
@@ -254,8 +254,8 @@ def draw_interaction_curves(ax: Any, pairs: pd.DataFrame, x_axis: str, series_ax
 
 
 def draw_convergence(ax: Any, steps: pd.DataFrame, series: Sequence[Mapping[str, Any]], *, value: str, ylabel: str,
-                     ylim: Sequence[float | None] | None = None, band_alpha: float = S.BAND_ALPHA) -> None:
-    """A step readout vs queries: median line and IQR band over tasks (reps averaged per task), one per series.
+                     ylim: Sequence[float | None] | None = None, band: bool = True) -> None:
+    """A step readout vs queries: median line and (optionally) IQR band over tasks (reps averaged per task), one per series.
 
     Args:
         ax: Target axes.
@@ -265,31 +265,34 @@ def draw_convergence(ax: Any, steps: pd.DataFrame, series: Sequence[Mapping[str,
         value: Step readout column (e.g. ``rmse_norm_all``).
         ylabel: Y axis label.
         ylim: ``(bottom, top)``; ``None`` entries leave that end automatic.
-        band_alpha: Opacity of the IQR bands.
+        band: Draw the IQR bands (spread between tasks, not an error of the median).
     """
     for s in series:
         st = S.model_style(str(s["reconstructor"]))
         ref = bool(s.get("reference", False))
         _band(ax, r2_convergence(steps, str(s["design"]), str(s["reconstructor"]), value),
               color=str(s.get("color", st.color)), linestyle=s["linestyle"], label=str(s["legend"]), zorder=st.zorder,
-              reference=ref, band=not ref, band_alpha=band_alpha)
+              reference=ref, band=band and not ref)
     if ylim is not None:
         ax.set_ylim(bottom=ylim[0], top=ylim[1])
     ax.set_xlabel(S.axis_label("n_queries_wrapped"))
     ax.set_ylabel(ylabel)
 
 
-def draw_loo_elpd(ax: Any, table: pd.DataFrame, *, order: Sequence[str], title: str) -> None:
+def draw_loo_elpd(ax: Any, table: pd.DataFrame, *, order: Sequence[str], title: str,
+                  model_labels: bool = True) -> None:
     """Leave-one-out ELPD of each model on one dataset, drawn as Fig. 3e-g of Tyagi et al. 2025.
 
     Models keep one order in every panel (the paper ranks them by score). Circle: ELPD summed over the pulses, with its SE. Triangle: the
     difference from the best model with the SE of that paired difference, placed at the model's own ELPD. Dashed line: the best.
+    Points have their model's colour, as in the example fits.
 
     Args:
         ax: Target axes.
         table: :func:`~pfns4neurostim.evaluation.loo_elpd.summarise_loo` rows.
         order: Models from top to bottom; exactly those of ``table``.
         title: Dataset name; the pulse and curve counts are added.
+        model_labels: Write the model names on the y axis (off for the panels right of the first, which share its order).
 
     Raises:
         ValueError: If ``order`` and ``table`` do not hold the same models.
@@ -300,15 +303,18 @@ def draw_loo_elpd(ax: Any, table: pd.DataFrame, *, order: Sequence[str], title: 
     y = np.arange(len(ranked), dtype=float)                                                 # [M]
     best = float(ranked["elpd"].max())
     ax.axvline(best, color=S.OUTLINE_COLOR, linestyle="--", linewidth=S.REFERENCE_LINE_WIDTH, zorder=1)
-    ax.errorbar(ranked["elpd"], y, xerr=ranked["se"], color=S.BED_HBMEP_MEAN_COLOR, marker=S.BED_HBMEP_MEAN_MARKER,
-                markerfacecolor="white", markersize=S.MARKER_SIZE + 1, linestyle="none", linewidth=S.LINE_WIDTH, capsize=0,
-                zorder=3, label=S.PAPER_LOO_LEGEND["elpd"])
-    others = ranked["elpd"] < best
-    ax.errorbar(best + ranked.loc[others, "delta"], y[others] + S.PAPER_LOO_DELTA_OFFSET, xerr=ranked.loc[others, "delta_se"],
-                color=S.BED_HBMEP_DELTA_COLOR, marker=S.BED_HBMEP_DELTA_MARKER, markersize=S.MARKER_SIZE + 1,
-                linestyle="none", linewidth=S.LINE_WIDTH, capsize=0, zorder=2, label=S.PAPER_LOO_LEGEND["delta"])
+    common = dict(markersize=S.MARKER_SIZE + 1, linestyle="none", linewidth=S.LINE_WIDTH, capsize=0)
+    circle = dict(marker=S.BED_HBMEP_MEAN_MARKER, markerfacecolor="white", zorder=3, **common)
+    triangle = dict(marker=S.BED_HBMEP_DELTA_MARKER, zorder=2, **common)
+    for yi, row in zip(y, ranked.itertuples()):
+        color = S.PAPER_RECRUITMENT_COLORS.get(row.model, S.model_color(row.model))
+        ax.errorbar([row.elpd], [yi], xerr=[row.se], color=color, **circle)
+        if row.elpd < best:
+            ax.errorbar([best + row.delta], [yi + S.PAPER_LOO_DELTA_OFFSET], xerr=[row.delta_se], color=color, **triangle)
+    for style_kw, key in ((circle, "elpd"), (triangle, "delta")):                            # model-neutral legend entries
+        ax.errorbar([], [], xerr=[], color=S.OUTLINE_COLOR, label=S.PAPER_LOO_LEGEND[key], **style_kw)
     ax.set_yticks(y)
-    ax.set_yticklabels([S.PAPER_LOO_LABELS.get(m, S.model_label(m)) for m in ranked["model"]])
+    ax.set_yticklabels([S.PAPER_LOO_LABELS.get(m, S.model_label(m)) if model_labels else "" for m in ranked["model"]])
     ax.set_ylim(-S.PAPER_LOO_YLIM_PAD[0], len(ranked) - 1 + S.PAPER_LOO_YLIM_PAD[1])
     ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(S.PAPER_LOO_X_TICKS))
     ax.set_title(S.PAPER_LOO_TITLE.format(title=title, pulses=int(ranked["n_pulses"].iloc[0]),
@@ -318,8 +324,8 @@ def draw_loo_elpd(ax: Any, table: pd.DataFrame, *, order: Sequence[str], title: 
 def draw_recruitment_examples(axes: Sequence[Any], ill: Any, r2: Mapping[str, float]) -> None:
     """One recruitment curve fitted by each model on the same pulses: one panel per model, in its colour.
 
-    Dark dots: the pulses the fits used. Pale dots: the other recorded pulses. Solid line and band: predictive mean and
-    interval.
+    Dark dots: the pulses the fits used. Pale dots: the other recorded pulses. Line: predictive mean. Shading: the model's own
+    nested central predictive intervals (``ill`` snapshots' ``intervals``), or mean +- z SD when it has none.
 
     Args:
         axes: One axes per model of ``ill`` (shared x and y).

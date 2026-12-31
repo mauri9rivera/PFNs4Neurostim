@@ -359,7 +359,8 @@ def _draw_examples(container: Any, axes: Sequence[Any], cfg: Mapping[str, Any], 
     seq = bf._sequence(task, split, seqs, "active")
     ill = bf.build_illustration(bed, task, split, {m: (design, seq, stored) for m in cfg["models"]}, design=design, rep=rep,
                                 snapshots=[t], coverage=float(blk["interval"]), dense_points=int(blk["dense_points"]),
-                                check_atol=float(blk["check_atol"]))
+                                check_atol=float(blk["check_atol"]),
+                                interval_coverages=np.linspace(0.0, float(blk["interval"]), int(blk["shades"]) + 1)[1:])
     here = steps[(steps["task_id"] == task_id) & (steps["rep"] == rep) & (steps["n_queries"] == t)]
     scores = here.set_index("reconstructor")[readout].to_dict()
     print(f"[paper_figures] example {task_id}, rep {rep}, t = {t} of {len(seq)}; median gap per query count: "
@@ -401,14 +402,14 @@ def render_recruitment_surrogates(cfg: dict[str, Any], out_dir: str) -> list[str
             _draw_examples(rows[0], top, cfg, steps, d)
         table = summarise_loo(read_loo(cfg["elpd"], str(d["key"]), models), models)
         print(f"[paper_figures] {d['key']} leave-one-out ELPD\n{table.round(1).to_string(index=False)}", flush=True)
-        P.draw_loo_elpd(mid[j], table, order=cfg["elpd"]["order"], title=str(d["title"]))
+        P.draw_loo_elpd(mid[j], table, order=cfg["elpd"]["order"], title=str(d["title"]), model_labels=j == 0)
         shown = steps[steps["n_queries"] >= steps["reconstructor"].map(first).fillna(0)]
         series = [{"reconstructor": m, "design": design, "linestyle": S.model_style(m).linestyle,
                    "legend": S.PAPER_RECRUITMENT_LEGEND.get(m, S.model_label(m)),
                    "color": S.PAPER_RECRUITMENT_COLORS.get(m, S.model_color(m))} for m in models]
         P.draw_convergence(low[j], shown, series, value=str(r2["readout"]),
                            ylabel=S.axis_label("r2_all_median") if j == 0 else "", ylim=r2["ylim"],
-                           band_alpha=S.PAPER_RECRUITMENT_BAND_ALPHA)
+                           band=bool(r2["band"]))
         low[j].set_title(str(d["title"]), fontsize=S.FONT_SIZES["title"])
     handles, labels = mid[0].get_legend_handles_labels()
     rows[1].legend(handles, labels, loc="outside lower center", ncols=len(labels), frameon=False,

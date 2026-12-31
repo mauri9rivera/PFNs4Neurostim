@@ -11,7 +11,9 @@ from pfns4neurostim.evaluation.predictive_density import (
     _bar_log_density,
     floor_log_density,
     log_density_heldout,
+    raw_log_density,
     raw_log_density_heldout,
+    raw_quantiles,
 )
 from pfns4neurostim.models.registry import build_surrogate
 
@@ -106,3 +108,24 @@ def test_own_log_density_is_dispatched_and_floored() -> None:
     scored = log_density_heldout(task, seq, 1, _OwnDensity(), "minmax", floor_nats=-20.0)
     assert scored.n_floored == 2 and scored.n_neginf == 2
     assert np.allclose(scored.lpd[1:], -20.0 - np.log(2.0))
+
+
+@pytest.mark.parametrize("model", [pytest.param("tabpfn_v2_5", marks=pytest.mark.slow), "gp_mll", "hbmep_rectified_logistic"])
+def test_raw_quantiles_hold_their_probability_under_the_scored_density(model: str) -> None:
+    """The mass that ``raw_log_density`` puts below the q-quantile is q: bands and ELPD describe one predictive."""
+    pytest.importorskip("tabpfn" if model == "tabpfn_v2_5" else "numpyro" if model.startswith("hbmep") else "gpytorch")
+    rng = np.random.default_rng(0)
+    X = np.linspace(0.0, 1.0, 14)[:, None]                                          # [14, 1]
+    mu = 20.0 + 80.0 / (1.0 + np.exp(-12 * (X[:, 0] - 0.5)))                        # [14]
+    y_raw = mu + rng.normal(0.0, 4.0, 14)                                           # [14]
+    m = build_surrogate(model, device="cpu")
+    scaler = make_recon_y_scaler("none" if m.raw_y else "minmax")
+    m.fit(X, scaler.fit(y_raw).transform(y_raw) if scaler.active else y_raw)
+    x0, probs = np.array([[0.6]]), [0.025, 0.25, 0.5, 0.75, 0.975]
+    q = raw_quantiles(m, scaler, x0, probs, "toy")[:, 0]                            # [5]
+    assert (np.diff(q) > 0).all()
+    grid = np.linspace(-600.0, 900.0, 60001)                                        # [G] raw y
+    mass = np.exp(raw_log_density(m, scaler, np.repeat(x0, grid.size, axis=0), grid, "toy")) * (grid[1] - grid[0])   # [G]
+    np.testing.assert_allclose(np.interp(q, grid, np.cumsum(mass)), probs, atol=0.02)
+    with pytest.raises(ValueError, match="lie in"):
+        raw_quantiles(m, scaler, x0, [0.0], "toy")

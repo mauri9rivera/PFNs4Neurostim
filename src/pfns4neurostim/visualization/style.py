@@ -833,7 +833,7 @@ AXIS_LABELS: dict[str, str] = {
     "auc_rmse_norm_all": "AUC of all-site nRMSE\n(norm. task target range)",
     "r2_all": "$R^2$, all sites",
     # Archival-paper drafts (2026-12-03): *Active reconstruction (BED)* and the stress-regime schematics.
-    "r2_all_median": "$R^2$, all sites\n(median, IQR over tasks)",
+    "r2_all_median": "$R^2$, all sites\n(median over curves)",
     "rmse_norm_all_median": "nRMSE, all sites\n(median, IQR over tasks)",
     "n_queries_wrapped": "Queries\n(incl. $n_\\mathrm{init}$)",   # two lines: six dataset columns at double width
     "r2_reach_share": "Tasks at $R^2 \\geq \\tau$ (%)\n(tasks x reps, first crossing)",
@@ -1586,14 +1586,14 @@ PAPER_RECRUITMENT_COLORS: dict[str, str] = {"hbmep_rectified_logistic": BED_HBME
 PAPER_RECRUITMENT_TITLES: dict[str, str] = {"hbmep_rectified_logistic": "Rectified-logistic"}
 PAPER_LOO_LABELS: dict[str, str] = {"hbmep_rectified_logistic": "Rect.-logistic\n(hierarchical)"}
 PAPER_LOO_XLABEL: str = "Leave-one-out ELPD, summed over MEPs (nats, higher is better)"
-PAPER_LOO_TITLE: str = "{title}\n{pulses:,} MEPs,\n{curves:,} curves"
+PAPER_LOO_TITLE: str = "{title}\n{pulses:,} MEPs, {curves:,} curves"
 PAPER_LOO_LEGEND: dict[str, str] = {"elpd": "ELPD $\\pm$ SE", "delta": "Difference from the best model $\\pm$ SE"}
 #: Vertical offset of the difference triangle above its model's circle (rows are 1 apart), and the row margins.
 PAPER_LOO_DELTA_OFFSET: float = 0.26
 PAPER_LOO_YLIM_PAD: tuple[float, float] = (0.45, 0.6)
-PAPER_LOO_X_TICKS: int = 2
-#: R^2 bands of four models overlap: lighter than BAND_ALPHA.
-PAPER_RECRUITMENT_BAND_ALPHA: float = 0.08
+PAPER_LOO_X_TICKS: int = 3
+#: Opacity at the centre of the shaded predictive of the example fits (all nested intervals stacked).
+PAPER_DENSITY_MAX_ALPHA: float = 0.6
 PAPER_RECRUITMENT_SCORE: str = "$R^2$ {r2:.2f}"
 PAPER_RECRUITMENT_NOTE: str = "{title}, one curve after {t} of {total} random pulses ({percent:.0f} % of the budget)"
 

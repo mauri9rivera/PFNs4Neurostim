@@ -14,7 +14,7 @@ whiskers). The aggregation is per site set first (each cell's readout), then acr
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
 import matplotlib as mpl
@@ -292,6 +292,8 @@ class ReconSnapshot:
         std: Per reconstructor, predictive SD on the dense grid (raw units), shape [G].
         rmse: Per reconstructor, RMSE over every site / task target range at this prefix (the primary readout).
         fallback: Per reconstructor, whether the fit fell back to a constant-mean model (comparators only).
+        intervals: Per reconstructor, its own central predictive intervals (raw units), shape [L, 2, G]: ``L`` coverages,
+            narrowest first, lower and upper limit. Empty unless asked for.
     """
 
     t: int
@@ -299,6 +301,7 @@ class ReconSnapshot:
     std: Mapping[str, np.ndarray]
     rmse: Mapping[str, float]
     fallback: Mapping[str, bool]
+    intervals: Mapping[str, np.ndarray] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -435,7 +438,8 @@ def as_percent_of_max(ill: ReconIllustration) -> ReconIllustration:
     :func:`response_reference` (view only; the nRMSE scores are unit-free and unchanged)."""
     k = style.BED_ILLUSTRATION_PERCENT / response_reference(ill)
     snaps = tuple(replace(s, mean={m: np.asarray(v, dtype=float) * k for m, v in s.mean.items()},
-                          std={m: np.asarray(v, dtype=float) * k for m, v in s.std.items()}) for s in ill.snapshots)
+                          std={m: np.asarray(v, dtype=float) * k for m, v in s.std.items()},
+                          intervals={m: np.asarray(v, dtype=float) * k for m, v in s.intervals.items()}) for s in ill.snapshots)
     return replace(ill, trials=tuple(np.asarray(t, dtype=float) * k for t in ill.trials), targets=ill.targets * k,
                    query_values={m: np.asarray(v, dtype=float) * k for m, v in ill.query_values.items()},
                    snapshots=snaps,
@@ -940,7 +944,8 @@ def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot,
 
     ``colored`` False is the hbMEP-paper style (black mean, grey band, no target). ``colored`` True draws the mean and
     band in the model's own colour and adds the target (site mean of the recorded trials) as a dashed line; ``color`` replaces the model colour and
-    ``target`` False leaves that line out. ``note`` replaces the nRMSE in the corner.
+    ``target`` False leaves that line out. ``note`` replaces the nRMSE in the corner. A snapshot with ``intervals`` draws those
+    nested intervals instead of mean +- z SD: each layer adds the same opacity, so darker means nearer the centre of the predictive.
     """
     model_color = color or style.model_color(model)
     x_sites, xd = ill.X_sites[:, 0], ill.X_dense[:, 0]                                  # [S], [G]
@@ -958,7 +963,12 @@ def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot,
     mean, std = np.asarray(snap.mean[model]), np.asarray(snap.std[model])               # [G], [G]
     band_color = model_color if colored else style.BED_HBMEP_BAND_COLOR
     band_alpha = style.BAND_ALPHA if colored else style.BED_HBMEP_BAND_ALPHA
-    if not (colored and model in style.BED_ILLUSTRATION_NO_BAND):
+    if model in snap.intervals:
+        layers = snap.intervals[model]                                                 # [L, 2, G]
+        layer_alpha = 1.0 - (1.0 - style.PAPER_DENSITY_MAX_ALPHA) ** (1.0 / len(layers))   # all layers stacked = max alpha
+        for lower, upper in layers:
+            ax.fill_between(xd, lower, upper, color=band_color, alpha=layer_alpha, lw=0, zorder=2)
+    elif not (colored and model in style.BED_ILLUSTRATION_NO_BAND):
         ax.fill_between(xd, mean - z * std, mean + z * std, color=band_color, alpha=band_alpha, lw=0, zorder=2)
     ax.plot(x_sites[q_sites[:t]], q_vals[:t], linestyle="", marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
             ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE, mew=0, zorder=3)

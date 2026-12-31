@@ -30,7 +30,7 @@ reconstructors on the same task are (the unit cancels). The figure therefore rea
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Sequence
 
 import numpy as np
 from scipy import stats
@@ -134,6 +134,48 @@ def raw_log_density(surrogate: Any, scaler: Any, X: np.ndarray, y: np.ndarray, l
         raise RuntimeError(f"{label} t={t}: {int((np.isnan(lpd) | np.isposinf(lpd)).sum())} NaN / +inf "
                            "log density value(s).")
     return lpd
+
+
+def raw_quantiles(surrogate: Any, scaler: Any, X: np.ndarray, probs: Sequence[float], label: str, t: int = 0
+                  ) -> np.ndarray:
+    """Raw-scale quantiles of the predictive that :func:`raw_log_density` scores (same dispatch: bars, own, Gaussian).
+
+    Args:
+        surrogate: A fitted reconstructor.
+        scaler: The y scaler it was fitted under.
+        X: Coordinates in the fit's unit space, shape [N, D].
+        probs: Probabilities in (0, 1), length Q.
+        label: Name of the task, for error messages.
+        t: Number of fitted observations, for error messages.
+
+    Returns:
+        Quantiles in raw response units, shape [Q, N].
+
+    Raises:
+        RuntimeError: On a non-finite quantile.
+        ValueError: On a probability outside (0, 1) or a scaler the model's predictive cannot be mapped back from.
+    """
+    p = np.asarray(probs, dtype=np.float64)                                          # [Q]
+    if not ((p > 0.0) & (p < 1.0)).all():
+        raise ValueError(f"{label}: quantile probabilities must lie in (0, 1), got {p.tolist()}.")
+    inner = getattr(surrogate, "_model", surrogate)                                  # the adapter's wrapped model
+    if callable(getattr(inner, "predict_bars", None)):                               # TabPFN: its own bars
+        if scaler.active and not isinstance(scaler, OnlineYScaler):
+            raise ValueError("quantiles of a bar predictive under a log y scaler are not defined here (affine only).")
+        criterion, logits = inner.predict_bars(np.asarray(X, dtype=np.float64))      # logits [N, bars]
+        q = np.stack([criterion.icdf(logits, float(v)).double().cpu().numpy().reshape(-1) for v in p])   # [Q, N]
+        if scaler.active:
+            q = q * float(scaler.scale) + float(scaler.offset)
+    elif callable(getattr(inner, "quantiles", None)):                                # its own likelihood, raw y
+        if scaler.active:
+            raise ValueError(f"{label}: quantiles are accepted only from a raw-y model (no y scaler).")
+        q = np.asarray(inner.quantiles(X, p), dtype=np.float64)                      # [Q, N]
+    else:                                                                            # Gaussian marginal, raw units
+        mean, std = rc.predict_raw(SimpleNamespace(task_id=label), surrogate, scaler, X, t)   # [N], [N]
+        q = stats.norm.ppf(p[:, None], loc=mean, scale=std)                          # [Q, N]
+    if not np.isfinite(q).all():
+        raise RuntimeError(f"{label} t={t}: non-finite predictive quantile(s).")
+    return q
 
 
 def raw_log_density_heldout(task: ReconTask, seq: rc.QuerySequence, t: int, surrogate: Any, online_y: str

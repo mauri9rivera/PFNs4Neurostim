@@ -126,6 +126,12 @@ def test_draw_convergence_lines_bands_and_limits(ax, convergence_steps: pd.DataF
     assert ax.get_ylim() == (0.4, 1.0) and ax.get_ylabel() == "y"
 
 
+def test_draw_convergence_without_bands(ax, convergence_steps: pd.DataFrame) -> None:
+    series = [dict(reconstructor=PFN, design="eig", linestyle="-", legend="own")]
+    P.draw_convergence(ax, convergence_steps, series, value="r2_all", ylabel="y", band=False)
+    assert len(ax.lines) == 1 and not ax.collections
+
+
 def test_draw_convergence_raises_on_unknown_series(ax, convergence_steps: pd.DataFrame) -> None:
     with pytest.raises(ValueError):
         P.draw_convergence(ax, convergence_steps, [dict(reconstructor=PFN, design="nope", linestyle="-", legend="x")],
@@ -138,14 +144,18 @@ def test_draw_loo_elpd_draws_absolute_sums_in_the_given_order(ax) -> None:
     table = pd.DataFrame({"model": [PFN, GP], "n_pulses": 1262, "n_curves": 19, "elpd": [26700.0, 26500.0],
                           "se": [300.0, 310.0], "delta": [0.0, -200.0], "delta_se": [0.0, 40.0]})
     P.draw_loo_elpd(ax, table, order=[GP, PFN], title="Set")
-    circles, triangles = ax.containers
-    np.testing.assert_allclose(circles[0].get_xdata(orig=False), [26700.0, 26500.0])
-    np.testing.assert_allclose(circles[0].get_ydata(orig=False), [0.0, 1.0])
-    np.testing.assert_allclose(triangles[0].get_xdata(orig=False), [26500.0])            # the best model has no triangle
+    best, other, delta = [c[0] for c in ax.containers[:3]]                                # the best model has no triangle
+    assert [float(c.get_xdata(orig=False)[0]) for c in (best, other, delta)] == [26700.0, 26500.0, 26500.0]
+    assert [float(c.get_ydata(orig=False)[0]) for c in (best, other)] == [0.0, 1.0]
+    assert [c.get_color() for c in (best, other, delta)] == [style.model_color(PFN), style.model_color(GP), style.model_color(GP)]
+    handles, labels = ax.get_legend_handles_labels()
+    assert labels == list(style.PAPER_LOO_LEGEND.values()) and all(h[0].get_color() == style.OUTLINE_COLOR for h in handles)
     assert [t.get_text() for t in ax.get_yticklabels()] == ["TabPFN-2.5", "GP-MLL"]        # bottom to top
-    assert ax.get_title() == "Set\n1,262 MEPs,\n19 curves"
+    assert ax.get_title() == "Set\n1,262 MEPs, 19 curves"
     with pytest.raises(ValueError, match="does not match"):
         P.draw_loo_elpd(ax, table, order=[GP], title="Set")
+    P.draw_loo_elpd(ax, table, order=[GP, PFN], title="Set", model_labels=False)
+    assert [t.get_text() for t in ax.get_yticklabels()] == ["", ""] and len(ax.get_yticks()) == 2
 
 
 # ── draw_interaction_curves ───────────────────────────────────────────────────

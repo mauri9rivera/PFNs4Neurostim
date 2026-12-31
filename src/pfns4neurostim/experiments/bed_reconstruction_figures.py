@@ -401,6 +401,7 @@ def build_illustration(
     dense_points: int,
     check_atol: float,
     layout_2d: str = "curves",
+    interval_coverages: Sequence[float] = (),
 ) -> viz.ReconIllustration:
     """Refit every reconstructor on its own design sequence at every snapshot and collect what one illustration draws.
 
@@ -419,6 +420,8 @@ def build_illustration(
         check_atol: Tolerance of the refit-vs-stored check.
         layout_2d: 2-D layout (:data:`style.BED_ILLUSTRATION_LAYOUTS`); ``surfaces`` predicts at the sites instead of
             on the dense grid.
+        interval_coverages: Coverages of the models' own central predictive intervals to collect, ascending (none by
+            default).
 
     Returns:
         The illustration data.
@@ -426,6 +429,7 @@ def build_illustration(
     Raises:
         RuntimeError: If a refitted all-site nRMSE differs from the stored one by more than ``check_atol``.
     """
+    from ..evaluation.predictive_density import raw_quantiles  # noqa: PLC0415
     from .bed_reconstruction import _build  # noqa: PLC0415 - avoids an import cycle with the runner
 
     online_y = str(cfg.raw["online_y_scaler"])
@@ -440,7 +444,7 @@ def build_illustration(
     sites = {r: np.asarray(members[r][1].site_indices, dtype=int) for r in reconstructors}   # [T] each
     snaps: list[viz.ReconSnapshot] = []
     for t in snapshots:
-        mean, std, rmse, fell_back = {}, {}, {}, {}
+        mean, std, rmse, fell_back, intervals = {}, {}, {}, {}, {}
         for recon in reconstructors:
             design_label, seq, stored = members[recon]
             eval_sites, parts = rc.eval_batch(split, sites[recon][:t])   # [S], the batch reconstruct predicts
@@ -458,8 +462,12 @@ def build_illustration(
                 raise RuntimeError(f"{task.task_id} {design_label} rep={rep} {recon} t={t}: refitted nRMSE "
                                    f"{rmse[recon]!r} differs from the stored {want!r} (atol {check_atol}).")
             mean[recon], std[recon] = rc.predict_raw(task, surrogate, scaler, X_dense_unit, t)   # [G], [G]
+            if len(interval_coverages):
+                tail = 0.5 * (1.0 - np.asarray(interval_coverages, dtype=np.float64))      # [L]
+                q = raw_quantiles(surrogate, scaler, X_dense_unit, [*tail, *(1.0 - tail)], task.task_id, t)   # [2L, G]
+                intervals[recon] = np.stack([q[:len(tail)], q[len(tail):]], axis=1)        # [L, 2, G]
             fell_back[recon] = _fallback(surrogate)
-        snaps.append(viz.ReconSnapshot(int(t), mean, std, rmse, fell_back))
+        snaps.append(viz.ReconSnapshot(int(t), mean, std, rmse, fell_back, intervals))
     labels = [task.labels.get(a, style.axis_label(a)) for a in task.axes]
     return viz.ReconIllustration(
         task_id=task.task_id, meta=dict(task.meta), design=design, rep=int(rep), axes=tuple(task.axes),
