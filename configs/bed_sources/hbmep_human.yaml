@@ -6,7 +6,7 @@ record: "15875078"
 landing_url: https://zenodo.org/records/15875078
 licence: CC BY 4.0
 human_data: true
-permission_note: ""
+permission_note: "Public CC BY 4.0 Zenodo release (record 15875078) of de-identified data accompanying Tyagi et al. 2025 Brain Stimul; user approved the fetch 2026-12-09. Screening stays closed (2026-12-05): fetched for completeness, not yet a Hyp D dataset."
 stages:
   primary:
     paths: [human_tms.csv, human_scs.csv]
