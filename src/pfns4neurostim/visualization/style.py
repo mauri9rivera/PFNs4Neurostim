@@ -2067,6 +2067,12 @@ DRIFT_SESSIONS_TRUTH_ROW: str = "Truth"
 DRIFT_SESSIONS_FORECAST_LABEL: str = "{model}, forecast at each refit"
 DRIFT_SESSIONS_ILLUSTRATION_TITLE: str = ("{condition}, patient {patient}: electrode maps predicted from every earlier "
                                           "stimulation")
+#: Last-change illustration (user, 2026-12-31): column titles before / from the onset, and its wording.
+DRIFT_SESSIONS_CHANGE_MAP_TITLES: tuple[str, str] = ("{n} stimulations before the change", "{n} after the change began")
+DRIFT_SESSIONS_CHANGE_TITLE: str = ("{condition}, patient {patient}: following the last change ({duration} stimulations "
+                                    "long; refit every {step})")
+DRIFT_SESSIONS_SHARE_TITLE: str = "Share of the change followed, whole map"
+DRIFT_SESSIONS_SHARE_LABEL: str = "0 = old, 1 = new map"
 #: Trace titles: the best electrodes of the true map averaged over the drawn time, and the random ones.
 DRIFT_SESSIONS_TOP_TITLES: tuple[str, ...] = ("Best electrode over time (#{electrode})", "2nd best (#{electrode})",
                                               "3rd best (#{electrode})")

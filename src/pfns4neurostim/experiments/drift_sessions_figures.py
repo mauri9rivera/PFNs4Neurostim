@@ -22,7 +22,12 @@ from ..data.synthetic_drift_tracking import TARGET_SESSION, SpeedSeries, build_s
 from ..visualization import drift_sessions as viz
 from ..visualization import style
 from .drift_forecast_sessions import SessionChannel, SessionsConfig, load_channels, load_series
-from .drift_sessions_illustration import illustrated_channels, trace_electrodes
+from .drift_sessions_illustration import (
+    change_steps,
+    illustrated_channels,
+    last_change_channels,
+    trace_electrodes,
+)
 from .drift_sessions_read import write_read_tables
 from .drift_tracking_speed import implant_of
 
@@ -183,8 +188,71 @@ def _series_forecast(channel: SessionChannel, block: Mapping[str, Any], seed: in
         [int(k) - 1 for k in block["map_refits"]], maps, regret, error)
 
 
+def _change_electrodes(before: np.ndarray, change: np.ndarray) -> list[tuple[int, str]]:
+    """``(electrode, title)`` of the largest rise, the largest drop and the best electrode that barely changes.
+
+    Args:
+        before: True map before the change, shape [E].
+        change: True map after the change minus ``before``, shape [E].
+    """
+    drop, rise = int(np.argmin(change)), int(np.argmax(change))
+    stable = np.where(np.abs(change) <= np.quantile(np.abs(change), 0.25), before, -np.inf)    # [E]
+    return [(rise, f"Largest rise (#{rise})"), (drop, f"Largest drop (#{drop})"),
+            (int(np.argmax(stable)), f"Barely changes (#{int(np.argmax(stable))})")]
+
+
+def _last_change(cfg: SessionsConfig, channel: SessionChannel, block: Mapping[str, Any], refits: pd.DataFrame,
+                 grid: pd.DataFrame) -> viz.LastChange:
+    """The refits around one patient's last change, checked against the true maps stored with its forecasts.
+
+    Args:
+        cfg: Config of ``drift_sessions_illustration.load_illustration_config``.
+        channel: Its Stage 1 channel.
+        block: Illustration block.
+        refits: The patient's rows of ``illustration_change_refits``.
+        grid: The patient's rows of ``illustration_change_grid``.
+
+    Returns:
+        The data of :func:`.drift_sessions.plot_last_change`.
+
+    Raises:
+        ValueError: If a refit or a model is missing, or the rebuilt series is not the one that was forecast.
+    """
+    where, n_e = f"{channel.implant}/{channel.muscle}", channel.truth.shape[2]
+    change_block = block["last_change"]
+    steps = change_steps(channel, change_block, cfg.horizon)
+    origin = channel.target_session * channel.session_length + channel.origin
+    tau = origin + int(change_block["step"]) * np.array(steps)                                 # [K]
+    series = channel.truth.reshape(-1, n_e)                                                    # [S * J, E]
+    before = series[int(np.ceil(channel.onset)) - 1]                                           # [E]
+    change = series[tau[-1]] - before                                                          # [E]
+    size = float(change @ change)
+    truth = series[tau[0]:tau[-1] + 1]                                                         # [W, E]
+    maps, regret, error, followed = {}, {}, {}, {}
+    for row in cfg.rows:
+        r = refits[refits["row"] == row].sort_values("step")
+        g = grid[grid["row"] == row].sort_values(["step", "electrode"])
+        if r["step"].tolist() != steps or len(g) != len(steps) * n_e:
+            raise ValueError(f"{where}: {row} has the steps {r['step'].tolist()}, not {steps}; run the experiment first")
+        if not np.allclose(g["truth"].to_numpy(float).reshape(-1, n_e), series[tau]):
+            raise ValueError(f"{where}: the rebuilt series is not the one that was forecast")
+        model = str(r["model"].iloc[0])
+        maps[model] = g["grid_mean"].to_numpy(float).reshape(-1, n_e)                          # [K, E]
+        regret[model], error[model] = r["regret_true"].to_numpy(float), r["map_rmse_rel"].to_numpy(float)
+        followed[model] = (maps[model] - before) @ change / size                               # [K]
+    trials = channel.trials
+    shown = [steps.index(int(k)) for k in change_block["map_steps"]] + [len(steps) - 1]
+    return viz.LastChange(
+        channel.condition, channel.muscle, channel.onset, channel.duration, truth,
+        trials.loc[trials["t"].between(tau[0], tau[-1], inclusive="left"), ["t", "electrode", "y"]],
+        _change_electrodes(before, change), tau, shown, maps, regret, error, (truth - before) @ change / size, followed)
+
+
 def illustration_figures(cfg: SessionsConfig, block: Mapping[str, Any]) -> list[str]:
-    """Draw one forecast illustration per patient into ``<run_dir>/figures/forecast_illustration``.
+    """Draw the forecast illustrations of a finished run.
+
+    One figure per patient over its whole series into ``<run_dir>/figures/forecast_illustration``, and one per patient of
+    the ``last_change`` block around its last change into ``<run_dir>/figures/last_change_illustration``.
 
     Args:
         cfg: Config of ``drift_sessions_illustration.load_illustration_config``.
@@ -193,12 +261,22 @@ def illustration_figures(cfg: SessionsConfig, block: Mapping[str, Any]) -> list[
     Returns:
         Written paths.
     """
-    tables = load_tables(cfg.run_dir, ("illustration_refits", "illustration_grid"))
+    def own_rows(tables: Mapping[str, pd.DataFrame], channel: SessionChannel) -> list[pd.DataFrame]:
+        return [t[(t["implant"] == channel.implant) & (t["muscle"] == channel.muscle)] for t in tables.values()]
+
+    tables, series = load_tables(cfg.run_dir, ("illustration_refits", "illustration_grid")), load_series(cfg)
     paths: list[str] = []
-    for channel in illustrated_channels(cfg, block, load_series(cfg)):
-        own = [t[(t["implant"] == channel.implant) & (t["muscle"] == channel.muscle)] for t in tables.values()]
+    for channel in illustrated_channels(cfg, block, series):
+        own = own_rows(tables, channel)
         fig = viz.plot_forecast_illustration(_series_forecast(channel, block, cfg.seed, cfg.rows, *own))
         paths += style.save_figure(fig, os.path.join(cfg.run_dir, "figures", "forecast_illustration"),
+                                   f"{channel.condition}__{channel.muscle}")
+    changed = last_change_channels(cfg, block, series)
+    if changed:
+        tables = load_tables(cfg.run_dir, ("illustration_change_refits", "illustration_change_grid"))
+    for channel in changed:
+        fig = viz.plot_last_change(_last_change(cfg, channel, block, *own_rows(tables, channel)))
+        paths += style.save_figure(fig, os.path.join(cfg.run_dir, "figures", "last_change_illustration"),
                                    f"{channel.condition}__{channel.muscle}")
     return paths
 
@@ -207,9 +285,6 @@ def _tracking_example(pair: Sequence[SpeedSeries], grid: pd.DataFrame) -> viz.Tr
     """The illustration data of one patient x operation."""
     first = pair[0]
     change = first.after - first.before                                                        # [E]
-    drop, rise = int(np.argmin(change)), int(np.argmax(change))
-    stable = np.where(np.abs(change) <= np.quantile(np.abs(change), 0.25), first.before, -np.inf)   # [E]
-    keep = int(np.argmax(stable))
     parts = []
     for s in pair:
         g = grid[(grid["implant"] == implant_of(s.operation, s.speed)) & (grid["muscle"] == s.muscle)]
@@ -217,7 +292,7 @@ def _tracking_example(pair: Sequence[SpeedSeries], grid: pd.DataFrame) -> viz.Tr
     n_stim = first.truth.shape[1]
     return viz.TrackingExample(
         first.operation, first.muscle,
-        [(rise, f"Largest rise (#{rise})"), (drop, f"Largest drop (#{drop})"), (keep, f"Barely changes (#{keep})")],
+        _change_electrodes(first.before, change),
         {s.speed: s.truth[TARGET_SESSION] for s in pair},
         {s.speed: s.trials[s.trials["session"] == TARGET_SESSION] for s in pair},
         {s.speed: (s.onset - TARGET_SESSION * n_stim, s.onset - TARGET_SESSION * n_stim + s.duration) for s in pair},

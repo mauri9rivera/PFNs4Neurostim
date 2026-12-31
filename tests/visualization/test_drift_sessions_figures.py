@@ -133,6 +133,40 @@ def test_forecast_illustration_refuses_a_non_finite_map() -> None:
         viz.plot_forecast_illustration(sf)
 
 
+def _last_change() -> viz.LastChange:
+    """Five refits (t = 20, 24, .. 36) around a change from 22.5 to 26.5; the model lags the truth by one refit."""
+    tau, t = np.arange(20, 37, 4), np.arange(20, 37)                            # [K], [W]
+    share = np.clip((t - 22.5) / 4.0, 0.0, 1.0)                                 # [W]
+    truth = 2.0 + share[:, None] * (np.arange(N_E) - 1.5)[None, :]              # [W, E]
+    lag = np.array([0.0, 0.0, 0.375, 1.0, 1.0])                                 # [K]
+    maps = {"tabpfn_v2_5_t": 2.0 + lag[:, None] * (np.arange(N_E) - 1.5)[None, :]}
+    hits = pd.DataFrame({"t": t[:-1], "electrode": t[:-1] % N_E, "y": 1.0})
+    return viz.LastChange("migration", "draw02", 22.5, 4.0, truth, hits, [(3, "a"), (0, "b"), (1, "c")], tau, [0, 1, 4],
+                          maps, {m: np.zeros(5) for m in maps}, {m: np.full(5, 0.5) for m in maps}, share,
+                          {m: lag for m in maps})
+
+
+def test_last_change_layout() -> None:
+    lc = _last_change()
+    fig = viz.plot_last_change(lc)
+    maps = [ax for ax in fig.axes if ax.images]
+    assert len(maps) == 2 * 3 and len({ax.images[0].norm for ax in maps}) == 1
+    assert [ax.get_title() for ax in maps[:3]] == ["2 stimulations before the change", "2 after the change began",
+                                                   "14 after the change began"]
+    assert np.allclose(np.asarray(maps[1].images[0].get_array()).ravel(), lc.truth[4])
+    traces = [ax for ax in fig.axes if ax.get_title() in ("a", "b", "c", style.DRIFT_SESSIONS_SHARE_TITLE)]
+    assert len(traces) == 4 and all(len(ax.patches) == 1 for ax in traces)                      # the change is shaded
+    label = style.model_label("tabpfn_v2_5_t")
+    model = [line for line in traces[3].lines if label in str(line.get_label())]
+    assert len(model) == 1 and np.allclose(model[0].get_ydata(), lc.followed["tabpfn_v2_5_t"])
+    assert np.allclose(model[0].get_xdata(), lc.tau - lc.onset)
+    marks = [line for line in traces[0].lines if line.get_marker() == "v"]
+    assert len(marks) == 1 and np.allclose(marks[0].get_xdata(), [-2.5, 1.5, 13.5])
+    lc.maps["tabpfn_v2_5_t"][4, 0] = np.nan
+    with pytest.raises(RuntimeError, match="not finite"):
+        viz.plot_last_change(lc)
+
+
 def test_history_gain_refuses_to_clip_a_mean(tables: dict[str, pd.DataFrame]) -> None:
     m = figs._one_rule(figs.cell_metrics(tables), "latest").assign(exp_crps_vs_h0=5.0)
     with pytest.raises(ValueError, match="outside"):

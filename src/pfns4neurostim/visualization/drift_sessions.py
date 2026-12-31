@@ -1,6 +1,6 @@
 """Figures of the synthetic drift benchmark v2 (Hyp E, task-plan Step 18): Stage 1 and the fast / slow tracking run.
 
-Every function takes plain tables or :class:`SeriesForecast` / :class:`TrackingExample` objects and returns a figure; the
+Every function takes plain tables or :class:`SeriesForecast` / :class:`LastChange` / :class:`TrackingExample` objects and returns a figure; the
 I/O is in ``experiments/drift_sessions_figures.py`` and everything visual comes from :mod:`.style`, which also says whether a
 metric is minimised, maximised or has a target (:func:`.style.metric_label`). Descriptive only: no verdict. Intervals are
 patient bootstraps without a multiplicity correction. The summaries read regret for the local conditions only (the
@@ -22,7 +22,8 @@ from .drift_forecast import _ordered_models
 from .drift_tracking import _rank_panel, rank_table
 
 __all__ = [
-    "SeriesForecast", "TrackingExample", "bootstrap_ci", "plot_forecast_illustration", "plot_rank_matrix",
+    "SeriesForecast", "LastChange", "TrackingExample", "bootstrap_ci", "plot_forecast_illustration", "plot_last_change",
+    "plot_rank_matrix",
     "plot_scores_by_condition", "plot_history_sweep", "plot_history_gain", "plot_pit", "plot_compute_time",
     "plot_tracking_illustration", "plot_tracking_curves", "plot_tracking_delay",
 ]
@@ -64,6 +65,43 @@ class SeriesForecast:
     maps: Mapping[str, np.ndarray]
     regret: Mapping[str, np.ndarray]
     map_error: Mapping[str, np.ndarray]
+
+
+@dataclass(frozen=True, eq=False)
+class LastChange:
+    """One patient refitted at a short fixed step around its last change, for :func:`plot_last_change`.
+
+    Attributes:
+        condition: Condition name.
+        muscle: Patient (``draw..``).
+        onset: Time at which the change begins (stimulations from the start of the series).
+        duration: Stimulations it takes.
+        truth: Expected response from the first to the last refit, shape [W, E].
+        hits: Stimulations delivered between them: ``t``, ``electrode``, ``y``.
+        electrodes: ``(electrode, title)`` of the trace panels.
+        tau: Refit times, shape [K].
+        shown: Indices of the refits drawn as maps.
+        maps: Model -> predicted map at every refit, shape [K, E]; the map rows follow this order.
+        regret: Model -> regret of its pick at every refit, shape [K].
+        map_error: Model -> relative map error at every refit, shape [K].
+        truth_followed: Share of the change completed by the true map, shape [W].
+        followed: Model -> share of the change its map has followed at every refit, shape [K].
+    """
+
+    condition: str
+    muscle: str
+    onset: float
+    duration: float
+    truth: np.ndarray
+    hits: pd.DataFrame
+    electrodes: Sequence[tuple[int, str]]
+    tau: np.ndarray
+    shown: Sequence[int]
+    maps: Mapping[str, np.ndarray]
+    regret: Mapping[str, np.ndarray]
+    map_error: Mapping[str, np.ndarray]
+    truth_followed: np.ndarray
+    followed: Mapping[str, np.ndarray]
 
 
 @dataclass(frozen=True, eq=False)
@@ -176,12 +214,124 @@ def _trace(ax: mpl.axes.Axes, sf: SeriesForecast, electrode: int, title: str) ->
             lw=style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR, zorder=3)
     for m, maps in sf.maps.items():
         ax.plot(sf.tau, maps[:, electrode], **style.plot_kwargs(m, markersize=style.MARKER_SIZE, zorder=5))
-    ax.plot(sf.tau[list(sf.shown)], np.ones(len(sf.shown)), ls="", transform=ax.get_xaxis_transform(), clip_on=False,
-            zorder=6, **style.DRIFT_SESSIONS_MAP_TIME_MARKER)
+    _map_times(ax, sf.tau[list(sf.shown)])
     ax.set_xlim(0, last * (1.0 + style.DRIFT_SESSIONS_TRACE_MARGIN))              # a change at the very end stays visible
     ax.set_ylim(bottom=min(0.0, ax.get_ylim()[0]))
     ax.xaxis.set_major_formatter(mpl.ticker.StrMethodFormatter("{x:,.0f}"))
     ax.set_title(title, pad=style.DRIFT_SESSIONS_TRACE_TITLE_PAD)
+
+
+def _map_rows(top: mpl.figure.SubFigure, truth: np.ndarray, titles: Sequence[str], ill: SeriesForecast | LastChange) -> None:
+    """The true map at the shown refits (first row) and each model's map there, on one colour scale.
+
+    Args:
+        top: Sub-figure to fill.
+        truth: True maps at the shown refits, shape [M, E].
+        titles: Title of each column.
+        ill: The illustration (its maps, scores and shown refits).
+
+    Raises:
+        RuntimeError: If a drawn value is not finite.
+    """
+    shown = list(ill.shown)
+    drawn = np.concatenate([truth, *(maps[shown] for maps in ill.maps.values())])              # [(1 + models) * M, E]
+    if not np.isfinite(drawn).all():
+        raise RuntimeError(f"{ill.condition}/{ill.muscle}: a map is not finite")
+    norm = mpl.colors.Normalize(vmin=0.0, vmax=float(drawn.max()))
+    axes = top.subplots(1 + len(ill.maps), len(shown), squeeze=False)
+    image = None
+    for c, k in enumerate(shown):
+        best = int(np.argmax(truth[c]))
+        image = _map(axes[0, c], truth[c], norm, titles[c], best=best, pick=None)
+        for ax, (m, maps) in zip(axes[1:, c], ill.maps.items()):
+            title = (f"{style.metric_label('regret_true', 'Regret')} {ill.regret[m][k]:.2f}, "
+                     f"{style.metric_label('map_rmse_rel', 'map error')} {ill.map_error[m][k]:.2f}")
+            _map(ax, maps[k], norm, title, best=best, pick=int(np.argmax(maps[k])))
+    for ax, name in zip(axes[:, 0], [style.DRIFT_SESSIONS_TRUTH_ROW, *(style.model_label(m) for m in ill.maps)]):
+        ax.set_ylabel(name, fontsize=style.FONT_SIZES["title"])
+    top.colorbar(image, ax=list(axes.ravel()), label=style.axis_label("response_au"), shrink=0.6,
+                 extend="min" if drawn.min() < 0.0 else "neither")
+
+
+def _illustration_figure(n_models: int, n_traces: int) -> tuple[mpl.figure.Figure, mpl.figure.SubFigure, mpl.figure.SubFigure]:
+    """``(figure, map sub-figure, trace sub-figure)`` for one truth row, ``n_models`` map rows and ``n_traces`` trace rows."""
+    style.apply_style()
+    heights = [style.DRIFT_SESSIONS_MAP_ROW_HEIGHT * (1 + n_models), style.DRIFT_SESSIONS_TRACE_ROW_HEIGHT * n_traces]
+    fig = plt.figure(figsize=(style.FIG_WIDTHS["wide"], sum(heights) + 2 * style.DECORATION_HEIGHT),
+                     layout=style.LAYOUT_ENGINE)
+    top, low = fig.subfigures(2, 1, height_ratios=heights)
+    return fig, top, low
+
+
+def _illustration_handles(models: Sequence[str], extra: Sequence[mpl.artist.Artist]) -> list[mpl.artist.Artist]:
+    """Legend of an illustration; ``extra`` goes between the model lines and the map symbols."""
+    return _event_handles()[:2] + [
+        mpl.lines.Line2D([], [], **style.plot_kwargs(m, label=style.DRIFT_SESSIONS_FORECAST_LABEL.format(
+            model=style.model_label(m)))) for m in models] + list(extra) + [
+        mpl.lines.Line2D([], [], ls="", label="Time of the maps above", **style.DRIFT_SESSIONS_MAP_TIME_MARKER),
+        mpl.lines.Line2D([], [], ls="", marker="*", ms=8, mfc="white", mec=style.OUTLINE_COLOR, label="True best electrode"),
+        mpl.lines.Line2D([], [], ls="", marker="o", ms=7, mfc="none", mec=style.REFERENCE_FLOOR_COLOR, label="Model's pick")]
+
+
+def _map_times(ax: mpl.axes.Axes, x: np.ndarray) -> None:
+    """Triangles on the top edge at the times of the maps."""
+    ax.plot(x, np.ones(len(x)), ls="", transform=ax.get_xaxis_transform(), clip_on=False, zorder=6,
+            **style.DRIFT_SESSIONS_MAP_TIME_MARKER)
+
+
+def plot_last_change(lc: LastChange) -> mpl.figure.Figure:
+    """How each model's forecast follows a patient's last change, refit by refit.
+
+    Rows 1 to 1 + models: the true map and each model's map before, during and after the change. Then, against the
+    stimulations since the change began: three electrodes (truth, delivered stimulations, forecasts) and the share of the
+    change followed by the whole map (0 = old map, 1 = new map).
+
+    Args:
+        lc: The patient.
+
+    Returns:
+        The figure.
+
+    Raises:
+        RuntimeError: If a drawn value is not finite.
+        ValueError: If there are not exactly three electrodes.
+    """
+    if len(lc.electrodes) != 3:
+        raise ValueError(f"three electrodes share the grid with the followed-share panel, got {len(lc.electrodes)}")
+    fig, top, low = _illustration_figure(len(lc.maps), 2)
+    since = lc.tau - lc.onset                                                                  # [K]
+    shown = list(lc.shown)
+    titles = [style.DRIFT_SESSIONS_CHANGE_MAP_TITLES[int(since[k] >= 0)].format(n=abs(round(since[k]))) for k in shown]
+    _map_rows(top, lc.truth[lc.tau[shown] - lc.tau[0]], titles, lc)
+    axes = low.subplots(2, 2, sharex=True, squeeze=False)
+    x = np.arange(lc.tau[0], lc.tau[-1] + 1) - lc.onset                                        # [W]
+    truth_style = {"color": style.DRIFT_TRUTH_COLOR, "lw": style.LINE_WIDTH * style.DRIFT_TRUTH_LINE_WIDTH_FACTOR}
+    for ax, (e, title) in zip(axes.ravel(), lc.electrodes):
+        h = lc.hits[lc.hits["electrode"] == e]
+        ax.plot(h["t"] - lc.onset, h["y"], "o", color=style.OUTLINE_COLOR, ms=style.MARKER_SIZE * 0.6, zorder=6)
+        ax.plot(x, lc.truth[:, e], zorder=3, **truth_style)
+        for m, maps in lc.maps.items():
+            ax.plot(since, maps[:, e], **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.7, zorder=5))
+        ax.set_ylim(bottom=min(0.0, ax.get_ylim()[0]))
+        ax.set_ylabel(style.axis_label("response_au"))
+        ax.set_title(title, pad=style.DRIFT_SESSIONS_TRACE_TITLE_PAD)
+    share = axes[1, 1]
+    share.plot(x, lc.truth_followed, zorder=3, **truth_style)
+    for m, v in lc.followed.items():
+        share.plot(since, v, **style.plot_kwargs(m, markersize=style.MARKER_SIZE * 0.7, zorder=5))
+    for level in (0.0, 1.0):
+        _nominal(share, level, "y")
+    share.set_ylabel(style.DRIFT_SESSIONS_SHARE_LABEL)
+    share.set_title(style.DRIFT_SESSIONS_SHARE_TITLE, pad=style.DRIFT_SESSIONS_TRACE_TITLE_PAD)
+    for ax in axes.ravel():
+        _span(ax, (0.0, lc.duration))
+        _map_times(ax, since[shown])
+    for ax in axes[-1]:
+        ax.set_xlabel(style.axis_label("since_onset"))
+    _legend(fig, _illustration_handles(list(lc.maps), _event_handles()[2:]))
+    fig.suptitle(style.DRIFT_SESSIONS_CHANGE_TITLE.format(
+        condition=_label(lc.condition), patient=lc.muscle[-2:], duration=round(lc.duration), step=int(lc.tau[1] - lc.tau[0])))
+    return fig
 
 
 def plot_forecast_illustration(sf: SeriesForecast) -> mpl.figure.Figure:
@@ -199,32 +349,11 @@ def plot_forecast_illustration(sf: SeriesForecast) -> mpl.figure.Figure:
     Raises:
         RuntimeError: If a drawn value is not finite.
     """
-    shown = list(sf.shown)
-    truth = sf.truth[sf.tau[shown]]                                                            # [M, E]
-    drawn = np.concatenate([truth, *(maps[shown] for maps in sf.maps.values())])               # [(1 + models) * M, E]
-    if not np.isfinite(drawn).all():
-        raise RuntimeError(f"{sf.condition}/{sf.muscle}: a map is not finite")
-    norm = mpl.colors.Normalize(vmin=0.0, vmax=float(drawn.max()))
-    style.apply_style()
-    n_rows, n_traces = 1 + len(sf.maps), int(np.ceil(len(sf.electrodes) / 2))
-    heights = [style.DRIFT_SESSIONS_MAP_ROW_HEIGHT * n_rows, style.DRIFT_SESSIONS_TRACE_ROW_HEIGHT * n_traces]
-    fig = plt.figure(figsize=(style.FIG_WIDTHS["wide"], sum(heights) + 2 * style.DECORATION_HEIGHT),
-                     layout=style.LAYOUT_ENGINE)
-    top, low = fig.subfigures(2, 1, height_ratios=heights)
-    axes = top.subplots(n_rows, len(shown), squeeze=False)
-    image = None
-    for c, k in enumerate(shown):
-        t, best = int(sf.tau[k]), int(np.argmax(truth[c]))
-        image = _map(axes[0, c], truth[c], norm, style.DRIFT_SESSIONS_MAP_TITLE.format(
-            t=t, session=t // sf.session_length + 1, n=sf.n_sessions), best=best, pick=None)
-        for ax, (m, maps) in zip(axes[1:, c], sf.maps.items()):
-            title = (f"{style.metric_label('regret_true', 'Regret')} {sf.regret[m][k]:.2f}, "
-                     f"{style.metric_label('map_rmse_rel', 'map error')} {sf.map_error[m][k]:.2f}")
-            _map(ax, maps[k], norm, title, best=best, pick=int(np.argmax(maps[k])))
-    for ax, name in zip(axes[:, 0], [style.DRIFT_SESSIONS_TRUTH_ROW, *(style.model_label(m) for m in sf.maps)]):
-        ax.set_ylabel(name, fontsize=style.FONT_SIZES["title"])
-    top.colorbar(image, ax=list(axes.ravel()), label=style.axis_label("response_au"), shrink=0.6,
-                 extend="min" if drawn.min() < 0.0 else "neither")
+    n_traces = int(np.ceil(len(sf.electrodes) / 2))
+    fig, top, low = _illustration_figure(len(sf.maps), n_traces)
+    times = [int(sf.tau[k]) for k in sf.shown]
+    _map_rows(top, sf.truth[times], [style.DRIFT_SESSIONS_MAP_TITLE.format(
+        t=t, session=t // sf.session_length + 1, n=sf.n_sessions) for t in times], sf)
     traces = low.subplots(n_traces, 2, sharex=True, squeeze=False)
     for ax, (e, title) in zip(traces.ravel(), sf.electrodes):
         _trace(ax, sf, e, title)
@@ -234,15 +363,9 @@ def plot_forecast_illustration(sf: SeriesForecast) -> mpl.figure.Figure:
         ax.set_ylabel(style.axis_label("response_au"))
     for ax in traces[-1]:
         ax.set_xlabel(style.axis_label("series_stimulation"))
-    handles = _event_handles()[:2] + [
-        mpl.lines.Line2D([], [], **style.plot_kwargs(m, label=style.DRIFT_SESSIONS_FORECAST_LABEL.format(
-            model=style.model_label(m)))) for m in sf.maps] + [
-        mpl.lines.Line2D([], [], color=style.DRIFT_SESSIONS_BOUNDARY_COLOR, lw=style.DRIFT_SESSIONS_BOUNDARY_WIDTH,
-                         ls=style.DRIFT_SESSIONS_BOUNDARY_LINESTYLE, label="Start of a session"),
-        mpl.lines.Line2D([], [], ls="", label="Time of the maps above", **style.DRIFT_SESSIONS_MAP_TIME_MARKER),
-        mpl.lines.Line2D([], [], ls="", marker="*", ms=8, mfc="white", mec=style.OUTLINE_COLOR, label="True best electrode"),
-        mpl.lines.Line2D([], [], ls="", marker="o", ms=7, mfc="none", mec=style.REFERENCE_FLOOR_COLOR, label="Model's pick")]
-    _legend(fig, handles)
+    boundary = mpl.lines.Line2D([], [], color=style.DRIFT_SESSIONS_BOUNDARY_COLOR, lw=style.DRIFT_SESSIONS_BOUNDARY_WIDTH,
+                                ls=style.DRIFT_SESSIONS_BOUNDARY_LINESTYLE, label="Start of a session")
+    _legend(fig, _illustration_handles(list(sf.maps), [boundary]))
     fig.suptitle(style.DRIFT_SESSIONS_ILLUSTRATION_TITLE.format(condition=_label(sf.condition), patient=sf.muscle[-2:]))
     return fig
 
