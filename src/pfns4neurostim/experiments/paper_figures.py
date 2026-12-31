@@ -14,6 +14,8 @@ Figures are named by title, never by number (research_design section 0 figure pl
   best own design, resolved per dataset from the run's tables by one declared rule.
 * ``drift_context_sensitivity`` -- *Drift forecast with fewer stimulations per window*: the context-sampling run's own
   figures, under the paper name.
+* ``drift_context_latency`` -- *Forecast accuracy and latency against context size* (draft): that run's CRPS column
+  beside the time each forecast took (cell cache) against the context size.
 
 The built workshop items (*Multi-PFN benchmark table*, *How TabPFN updates*) are re-rendered by
 ``scripts/workshop_figures.py`` from ``configs/paper/workshop_items.yaml``; *Within-session drift tracking* by
@@ -528,11 +530,16 @@ def render_active_reconstruction(cfg: dict[str, Any], out_dir: str) -> list[str]
 # ---------------------------------------------------------------------------
 # Drift forecast with fewer stimulations per window
 # ---------------------------------------------------------------------------
+def _drift_models(cfg: Mapping[str, Any]) -> list[str] | None:
+    """The ``models`` key of a drift paper config: the models drawn, in that order (null = the run's own order)."""
+    return None if cfg["models"] is None else [str(m) for m in cfg["models"]]
+
+
 def render_drift_context_sensitivity(cfg: dict[str, Any], out_dir: str) -> list[str]:
     """*Drift forecast with fewer stimulations per window*: the context-sampling run's figures under the paper name.
 
     Args:
-        cfg: The config (``run``, ``data_root``).
+        cfg: The config (``run``, ``data_root``, ``models``).
         out_dir: Destination directory.
 
     Returns:
@@ -541,7 +548,24 @@ def render_drift_context_sensitivity(cfg: dict[str, Any], out_dir: str) -> list[
     from .drift_forecast_figures import build_context_sensitivity  # noqa: PLC0415
 
     return build_context_sensitivity(str(cfg["run"]), out_dir, str(cfg["name"]), tuple(cfg["formats"]),
-                                     data_root=cfg["data_root"])
+                                     data_root=cfg["data_root"], models=_drift_models(cfg))
+
+
+def render_drift_context_latency(cfg: dict[str, Any], out_dir: str) -> list[str]:
+    """*Forecast accuracy and latency against context size* (draft): the CRPS column beside the cached latency.
+
+    Args:
+        cfg: The config (``run``, ``data_root``, ``cells_root``, ``latency_bin_points``, ``models``).
+        out_dir: Destination directory.
+
+    Returns:
+        Written paths.
+    """
+    from .drift_forecast_figures import build_context_latency  # noqa: PLC0415
+
+    return build_context_latency(str(cfg["run"]), out_dir, str(cfg["name"]), tuple(cfg["formats"]),
+                                 data_root=cfg["data_root"], cells_root=cfg["cells_root"],
+                                 bin_points=int(cfg["latency_bin_points"]), models=_drift_models(cfg))
 
 
 #: kind -> (renderer, the keys its config carries besides :data:`_COMMON_KEYS`).
@@ -557,7 +581,9 @@ KINDS: dict[str, tuple[Callable[[dict[str, Any], str], list[str]], frozenset[str
     "active_reconstruction": (render_active_reconstruction, frozenset({
         "recruitment", "interactions", "datasets", "best_design", "convergence", "reach", "width",
         "height", "row_heights", "letter_xy", "legend_ncol"})),
-    "drift_context_sensitivity": (render_drift_context_sensitivity, frozenset({"run", "data_root"})),
+    "drift_context_sensitivity": (render_drift_context_sensitivity, frozenset({"run", "data_root", "models"})),
+    "drift_context_latency": (render_drift_context_latency, frozenset({
+        "run", "data_root", "cells_root", "latency_bin_points", "models"})),
 }
 
 

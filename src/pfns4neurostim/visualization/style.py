@@ -799,6 +799,8 @@ AXIS_LABELS: dict[str, str] = {
     "mean_rank": "Mean rank (1 = best)",
     "forecast_number": "Forecast number\n(while >= {pct:.0f} % of channels reach it)",
     "kept_per_window": "Stimulations kept per 64-stimulation window\n(mean over channels; 64 = every stimulation)",
+    "context_points": "Context size (stimulations conditioned on)",
+    "fit_predict_s": "Fit + predict time per forecast (s)\n(median, IQR over forecasts)",
     "cum_regret_rel": "Cumulative relative regret",
     "cum_regret_true": "Cumulative relative regret\n(against the true expected response)",
     # Synthetic drift benchmark (Hyp E, task-plan Step 16).
@@ -1881,6 +1883,24 @@ DRIFT_SENSITIVITY_PANELS: tuple[tuple[str, str, float | None], ...] = (
     ("mean_regret_rel", "mean_regret_rel", None),
     ("pit_coverage", "pit_coverage", None),
 )
+#: Context size: forecast accuracy and latency (draft, user 2026-12-10). The CRPS column of the context-sensitivity
+#: figure beside the time each forecast took (fit + predict, from the cell cache) against the context size. The cached
+#: timings were not measured for a comparison (no warm-up exclusion, one device per family), so the panel title names
+#: the hardware of every family it draws; the same-hardware rerun is a later plan item. Log y: GP cost grows ~n^3.
+DRIFT_LATENCY_WIDTH: str = "double"
+DRIFT_LATENCY_LOG_Y: bool = True
+#: Device whose cells the latency panel draws for a model that has cells on it (the spinal context-sampling run holds GP
+#: cells from both devices of one machine: accept_devices [cuda, cpu]). cuda = TabPFN's device and the faster GP device
+#: there (2026-12-10: GP-drift at 800-1,199 context points, median 21 s on cuda vs 38 s on cpu), i.e. conservative for
+#: TabPFN. A model with no cell on it keeps its own.
+DRIFT_LATENCY_DEVICE: str = "cuda"
+DRIFT_LATENCY_TITLES: tuple[str, str] = ("Forecast accuracy", "Forecast latency")
+DRIFT_LATENCY_SUPTITLE: str = ("Forecast accuracy and latency against context size ({n_channels} channels)\n"
+                               "Cached timings (no warm-up exclusion): {hardware}")
+#: Every n-th latency bin carries a marker (64-stimulation bins give ~40 points per line).
+DRIFT_LATENCY_MARK_EVERY: int = 4
+DRIFT_LATENCY_BAND_LABEL: str = "Band: +-1.96 SE over channels (accuracy), IQR over forecasts (latency)"
+DRIFT_LATENCY_CAP_LABEL: str = "GP context cap ({cap:,} points, subsampled above)"
 #: Panels of the score strip: ``(column, axis key, reference line value or None)``; the PIT panel's reference is the
 #: nominal coverage of the run. The CRPS-ratio panel was removed 2026-11-27 (user); CRPS is in the session view.
 DRIFT_SCORE_PANELS: tuple[tuple[str, str, float | None], ...] = (

@@ -25,6 +25,8 @@ user asks for another format.
 """
 from __future__ import annotations
 
+import glob
+import json
 import os
 from typing import Any, Mapping, Sequence
 
@@ -53,6 +55,8 @@ __all__ = [
     "check_consistency",
     "illustration_file",
     "context_kept_per_window",
+    "cell_timings",
+    "build_context_latency",
     "replot",
 ]
 
@@ -386,6 +390,7 @@ def _sensitivity_figures(
     fdir: str,
     formats: tuple[str, ...],
     name: str = SENSITIVITY_FIGURE,
+    models: Sequence[str] | None = None,
 ) -> list[str]:
     """Context-size sensitivity figures: every channel pooled, then one per animal when the run has several.
 
@@ -397,24 +402,25 @@ def _sensitivity_figures(
         fdir: ``figures/`` of the run.
         formats: Figure formats.
         name: Basename of the pooled figure; the per-animal figures append ``_<animal>``.
+        models: Models drawn; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
 
     Returns:
         Written paths: ``<name>`` (pooled) and ``<name>_<animal>`` per animal.
     """
     written = style.save_figure(viz.plot_context_sensitivity(channel_scores, ranges, kept,
-                                                             nominal_coverage=nominal_coverage),
+                                                             nominal_coverage=nominal_coverage, models=models),
                                 fdir, name, formats=formats)
     animals = channel_scores["implant"].map(rat_of)
     if animals.nunique() > 1:
         for animal in dict.fromkeys(animals):
             fig = viz.plot_context_sensitivity(channel_scores[animals == animal], ranges, kept,
-                                               nominal_coverage=nominal_coverage)
+                                               nominal_coverage=nominal_coverage, models=models)
             written += style.save_figure(fig, fdir, f"{name}_{animal}", formats=formats)
     return written
 
 
 def build_context_sensitivity(run_dir: str, out_dir: str, name: str, formats: Sequence[str] = ("svg",),
-                              *, data_root: str | None = None) -> list[str]:
+                              *, data_root: str | None = None, models: Sequence[str] | None = None) -> list[str]:
     """The context-size sensitivity figures of a context-sampling run, written under another name and folder.
 
     Same tables, same masks and same drawing as the run's own ``--replot`` (:func:`replot`); used by the archival
@@ -426,6 +432,7 @@ def build_context_sensitivity(run_dir: str, out_dir: str, name: str, formats: Se
         name: Basename of the pooled figure (per animal: ``<name>_<animal>``).
         formats: Figure formats.
         data_root: Overrides the run config's ``data_root``.
+        models: Models drawn; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
 
     Returns:
         Written paths.
@@ -441,7 +448,116 @@ def build_context_sensitivity(run_dir: str, out_dir: str, name: str, formats: Se
     trials, xy = load_trials(cfg, implants, data_root=data_root)
     kept = context_kept_per_window(trials, xy, block["n_per_window"], int(block["n_draws"]), int(cfg["seed"]))
     return _sensitivity_figures(t["channel_scores"], viz.response_ranges(trials), kept,
-                                float(cfg["scores"]["pit_coverage"]), out_dir, tuple(formats), name=name)
+                                float(cfg["scores"]["pit_coverage"]), out_dir, tuple(formats), name=name,
+                                models=models)
+
+
+#: Table written under ``<run_dir>/tables/`` by :func:`cell_timings`: the cached timing of every forecast of the run
+#: (scanning the cell cache is slow, so it is read once and the figure is rebuilt from the table).
+TIMING_TABLE: str = "cell_timing"
+_ORIGIN_KEYS: tuple[str, ...] = ("implant", "muscle", "model", "origin", "sampling", "n_per_window", "draw", "device")
+
+
+def cell_timings(run_dir: str, cfg: Mapping[str, Any], origins: pd.DataFrame, *, cells_root: str | None = None,
+                 refresh: bool = False) -> pd.DataFrame:
+    """The recorded time of every forecast of a run, read from the cell cache (``fit_s``, ``predict_s``, ``host``).
+
+    Each row of ``origins.csv`` is one cached cell; its payload holds the context size, the fit and predict time
+    (``compute_cell``) and the host it ran on. A cell matches a row on implant, muscle, model, origin, context
+    sampling (``n_per_window``, draw; the whole array has none) and device, among the cells of the run's data cohort,
+    seed and window. The result is written to ``tables/cell_timing.csv`` and read from there afterwards.
+
+    Args:
+        run_dir: The drift-forecast run.
+        cfg: Its resolved config.
+        origins: Its ``origins`` table.
+        cells_root: Overrides the run's ``cells_root``.
+        refresh: Rescan the cache even if the table exists.
+
+    Returns:
+        One row per origin row: the keys of ``origins`` plus ``n_context``, ``fit_s``, ``predict_s``, ``node``,
+        ``cuda_device``, ``cpu``.
+
+    Raises:
+        FileNotFoundError: If the cache folder is missing.
+        RuntimeError: If an origin row has no cell, or several.
+    """
+    path = os.path.join(run_dir, "tables", f"{TIMING_TABLE}.csv")
+    if os.path.isfile(path) and not refresh:
+        return pd.read_csv(path)
+    folder = os.path.join(cells_root or str(cfg["cells_root"]), str(cfg["dataset"]), str(cfg["experiment"]))
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(f"cell cache {folder} not found (run from the checkout that holds output/cells).")
+    cohort = cfg.get("resolved", {}).get("data_cohort") or data_cohort(cfg["dataset"], cfg.get("synthetic"))
+    implants, models = set(origins["implant"]), set(origins["model"])
+    rows = []
+    for f in glob.glob(os.path.join(folder, "*.json")):
+        with open(f, "r", encoding="utf-8") as handle:
+            cell = json.load(handle)
+        ident, pay = cell["identity"], cell["payload"]
+        if (str(ident.get("data_cohort")) != str(cohort) or str(ident.get("seed")) != str(cfg["seed"])
+                or str(ident.get("window")) != str(cfg["window"]) or ident.get("implant") not in implants
+                or ident.get("model") not in models):
+            continue
+        cs, host = pay.get("context_sampling"), pay.get("host") or {}
+        rows.append({
+            "implant": pay["implant"], "muscle": pay["muscle"], "model": pay["model"], "origin": int(pay["origin"]),
+            "sampling": "full" if cs is None else "sobol",
+            "n_per_window": np.nan if cs is None else int(cs["n_per_window"]),
+            "draw": 0 if cs is None else int(cs["draw"]), "device": ident["device"],
+            "n_context": int(pay["n_context"]), "fit_s": float(pay["fit_s"]), "predict_s": float(pay["predict_s"]),
+            "node": host.get("node"), "cuda_device": host.get("cuda_device"), "cpu": host.get("cpu"),
+        })
+    cells = pd.DataFrame(rows)
+    keys = origins[list(_ORIGIN_KEYS)].copy()
+    keys["n_per_window"] = keys["n_per_window"].where(keys["sampling"] != "full")       # whole array: no sampling key
+    keys["draw"] = keys["draw"].where(keys["sampling"] != "full", 0)
+    merged = keys.merge(cells, on=list(_ORIGIN_KEYS), how="left", indicator=True)
+    missing = int((merged["_merge"] != "both").sum())
+    if missing or len(merged) != len(keys):
+        raise RuntimeError(f"{run_dir}: {missing} origin rows without a cached cell, {len(merged) - len(keys)} "
+                           "matched by several cells.")
+    out = merged.drop(columns="_merge")
+    out.to_csv(path, index=False)
+    return out
+
+
+def build_context_latency(run_dir: str, out_dir: str, name: str, formats: Sequence[str] = ("svg",), *,
+                          data_root: str | None = None, cells_root: str | None = None,
+                          bin_points: int, models: Sequence[str] | None = None) -> list[str]:
+    """*Forecast accuracy and latency against context size* (draft): the CRPS column beside the cached latency.
+
+    Args:
+        run_dir: A drift-forecast run with a ``context_sampling`` block.
+        out_dir: Destination directory.
+        name: Basename of the figure.
+        formats: Figure formats.
+        data_root: Overrides the run config's ``data_root``.
+        cells_root: Overrides the run config's ``cells_root`` (only read when ``tables/cell_timing.csv`` is missing).
+        bin_points: Context-size bin width of the latency panel, in stimulations.
+        models: Models drawn; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
+
+    Returns:
+        Written paths.
+
+    Raises:
+        ValueError: If the run is not a context-sampling run.
+    """
+    cfg, t = load_run(run_dir)
+    block = cfg.get("context_sampling")
+    if block is None:
+        raise ValueError(f"{run_dir}: not a context-sampling run (no context_sampling block).")
+    implants = list(dict.fromkeys(t["obs"]["implant"]))
+    trials, xy = load_trials(cfg, implants, data_root=data_root)
+    kept = context_kept_per_window(trials, xy, block["n_per_window"], int(block["n_draws"]), int(cfg["seed"]))
+    timing = cell_timings(run_dir, cfg, t["origins"], cells_root=cells_root)
+    caps = {int(v["max_context"]) for k, v in cfg["models"].items() if k.startswith("gp_") and "max_context" in v}
+    if len(caps) > 1:
+        raise ValueError(f"{run_dir}: the GPs have different max_context {sorted(caps)}; one reference line expected.")
+    fig = viz.plot_context_latency(t["channel_scores"], viz.response_ranges(trials), kept, timing,
+                                   nominal_coverage=float(cfg["scores"]["pit_coverage"]), bin_points=bin_points,
+                                   gp_context_cap=caps.pop() if caps else None, models=models)
+    return style.save_figure(fig, out_dir, name, formats=tuple(formats))
 
 
 def replot(

@@ -42,9 +42,9 @@ def _valid(kind: str) -> dict[str, Any]:
 
 # ── KINDS ─────────────────────────────────────────────────────────────────────
 
-def test_kinds_registry_lists_the_five_figure_kinds() -> None:
+def test_kinds_registry_lists_the_six_figure_kinds() -> None:
     assert set(pf.KINDS) == {"bo_overview", "bo_grid", "stress_regimes", "active_reconstruction",
-                             "drift_context_sensitivity"}
+                             "drift_context_sensitivity", "drift_context_latency"}
 
 
 @pytest.mark.parametrize("kind", sorted(pf.KINDS))
@@ -368,15 +368,36 @@ def test_render_drift_context_sensitivity_forwards_run_and_formats(tmp_path: Pat
 
     calls: list[tuple[Any, ...]] = []
 
-    def fake(run_dir: str, out_dir: str, name: str, formats: Any, *, data_root: Any) -> list[str]:
-        calls.append((run_dir, out_dir, name, tuple(formats), data_root))
+    def fake(run_dir: str, out_dir: str, name: str, formats: Any, *, data_root: Any, models: Any) -> list[str]:
+        calls.append((run_dir, out_dir, name, tuple(formats), data_root, models))
         return ["a.svg", "b.svg"]
 
     monkeypatch.setattr(dff, "build_context_sensitivity", fake)
     cfg = {"kind": "drift_context_sensitivity", "name": "fig", "out_dir": "o", "formats": ["svg"], "run": "r",
-           "data_root": None}
+           "data_root": None, "models": None}
     assert pf.render_drift_context_sensitivity(cfg, str(tmp_path)) == ["a.svg", "b.svg"]
-    assert calls == [("r", str(tmp_path), "fig", ("svg",), None)]
+    cfg["models"] = ["tabpfn_v2_5_t", "gp_drift"]
+    pf.render_drift_context_sensitivity(cfg, str(tmp_path))
+    assert calls == [("r", str(tmp_path), "fig", ("svg",), None, None),
+                     ("r", str(tmp_path), "fig", ("svg",), None, ["tabpfn_v2_5_t", "gp_drift"])]
+
+
+def test_render_drift_context_latency_forwards_bin_width_and_models(tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from pfns4neurostim.experiments import drift_forecast_figures as dff  # noqa: PLC0415
+
+    calls: list[dict[str, Any]] = []
+
+    def fake(run_dir: str, out_dir: str, name: str, formats: Any, **kw: Any) -> list[str]:
+        calls.append(dict(kw, run_dir=run_dir, formats=tuple(formats)))
+        return ["a.svg"]
+
+    monkeypatch.setattr(dff, "build_context_latency", fake)
+    cfg = {"kind": "drift_context_latency", "name": "fig", "out_dir": "o", "formats": ["svg"], "run": "r",
+           "data_root": None, "cells_root": "c", "latency_bin_points": 64, "models": ["tabpfn_v2_5_t"]}
+    assert pf.render_drift_context_latency(cfg, str(tmp_path)) == ["a.svg"]
+    assert calls == [{"run_dir": "r", "formats": ("svg",), "data_root": None, "cells_root": "c", "bin_points": 64,
+                      "models": ["tabpfn_v2_5_t"]}]
 
 
 def test_render_bo_grid_raises_when_the_run_has_no_trajectories(tmp_path: Path) -> None:

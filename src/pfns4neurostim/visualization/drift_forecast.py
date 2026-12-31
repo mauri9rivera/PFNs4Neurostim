@@ -22,7 +22,7 @@ from __future__ import annotations
 import textwrap
 import warnings
 from dataclasses import dataclass, replace
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import matplotlib as mpl
 import matplotlib.patheffects as patheffects
@@ -48,6 +48,10 @@ __all__ = [
     "context_sensitivity_table",
     "sensitivity_x",
     "plot_context_sensitivity",
+    "plot_context_latency",
+    "latency_by_context",
+    "hardware_note",
+    "one_device_per_model",
 ]
 
 
@@ -1157,41 +1161,201 @@ def plot_context_sensitivity(
     panels = style.DRIFT_SENSITIVITY_PANELS
     fig, axes = style.figure(style.DRIFT_SENSITIVITY_WIDTH, nrows=1, ncols=len(panels),
                              panel_aspect=style.DRIFT_REGRET_PANEL_ASPECT, layout=style.LAYOUT_ENGINE, squeeze=False)
-    for ax, (col, key, ref_value) in zip(axes[0], panels):
-        for model in order:
-            d = table[table["model"] == model]
-            piv = d.assign(channel=d["implant"] + "|" + d["muscle"]).pivot(index="n_per_window", columns="channel",
-                                                                             values=col)
-            piv = piv.reindex(ns)                                                    # [n_sizes, channels]
-            if not np.isfinite(piv.to_numpy(dtype=float)).any():
-                continue
-            mu = piv.mean(axis=1)
-            ax.plot(xs, mu.to_numpy(), **style.plot_kwargs(model, label=style.model_label(model)))
-            n_ch = piv.notna().sum(axis=1)
-            if piv.shape[1] > 1:
-                se = style.DRIFT_SE_BAND_MULTIPLE * piv.std(axis=1, ddof=1) / np.sqrt(n_ch)
-                ax.fill_between(xs, (mu - se).to_numpy(), (mu + se).to_numpy(), color=style.model_color(model),
-                                alpha=style.BAND_ALPHA / 2, lw=0)
-        if ref_value is not None:
-            ax.axhline(ref_value, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
-        if col == "pit_coverage":
-            ax.axhline(nominal_coverage, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
-        label = style.axis_label(key)
-        ax.set_ylabel(label.format(coverage=nominal_coverage) if "{" in label else label)
-        ax.set_xlabel(style.axis_label("kept_per_window"))
-        ax.set_xlim(left=0)
+    for ax, panel in zip(axes[0], panels):
+        _draw_sensitivity_panel(ax, table, order, ns, xs, panel, nominal_coverage)
+    _sensitivity_legend(fig, axes[0])
+    implants = ", ".join(implant_label(i) for i in dict.fromkeys(table["implant"]))
+    n_draws = int(table.loc[table["sampling"] != "full", "n_draws"].max()) if (table["sampling"] != "full").any() else 0
+    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["sensitivity"].format(
+        implants=implants, n_channels=len(table[["implant", "muscle"]].drop_duplicates()), n_draws=n_draws))
+    return fig
+
+
+def _draw_sensitivity_panel(
+    ax: Any,
+    table: pd.DataFrame,
+    order: Sequence[str],
+    ns: np.ndarray,
+    xs: np.ndarray,
+    panel: tuple[str, str, float | None],
+    nominal_coverage: float,
+) -> None:
+    """One context-sensitivity panel: per model the mean over channels and a +-1.96 SE band over channels.
+
+    Args:
+        ax: Target axes.
+        table: :func:`context_sensitivity_table` rows.
+        order: Models, in drawing order.
+        ns: Context-size keys (``n_per_window``), sorted by x.
+        xs: Their x positions (stimulations kept per window), shape [n_sizes].
+        panel: ``(column, axis key, reference line or None)`` from :data:`style.DRIFT_SENSITIVITY_PANELS`.
+        nominal_coverage: Nominal central PIT coverage (reference line of the coverage panel).
+    """
+    col, key, ref_value = panel
+    for model in order:
+        d = table[table["model"] == model]
+        piv = d.assign(channel=d["implant"] + "|" + d["muscle"]).pivot(index="n_per_window", columns="channel",
+                                                                         values=col)
+        piv = piv.reindex(ns)                                                        # [n_sizes, channels]
+        if not np.isfinite(piv.to_numpy(dtype=float)).any():
+            continue
+        mu = piv.mean(axis=1)
+        ax.plot(xs, mu.to_numpy(), **style.plot_kwargs(model, label=style.model_label(model)))
+        n_ch = piv.notna().sum(axis=1)
+        if piv.shape[1] > 1:
+            se = style.DRIFT_SE_BAND_MULTIPLE * piv.std(axis=1, ddof=1) / np.sqrt(n_ch)
+            ax.fill_between(xs, (mu - se).to_numpy(), (mu + se).to_numpy(), color=style.model_color(model),
+                            alpha=style.BAND_ALPHA / 2, lw=0)
+    if ref_value is not None:
+        ax.axhline(ref_value, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
+    if col == "pit_coverage":
+        ax.axhline(nominal_coverage, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":")
+    label = style.axis_label(key)
+    ax.set_ylabel(label.format(coverage=nominal_coverage) if "{" in label else label)
+    ax.set_xlabel(style.axis_label("kept_per_window"))
+    ax.set_xlim(left=0)
+
+
+def _sensitivity_legend(fig: mpl.figure.Figure, axes: Sequence[Any], band_label: str | None = None) -> None:
+    """One shared legend below the panels: every model once, then the band's meaning."""
     handles, labels = [], []
-    for ax in axes[0]:
+    for ax in axes:
         for h, lab in zip(*ax.get_legend_handles_labels()):
             if lab not in labels:
                 handles.append(h)
                 labels.append(lab)
     handles.append(mpl.patches.Patch(color=style.NEUTRAL_GREY, alpha=style.BAND_ALPHA))
-    labels.append(style.DRIFT_SE_BAND_LABEL)
+    labels.append(band_label or style.DRIFT_SE_BAND_LABEL)
     fig.legend(handles, labels, loc="outside lower center", ncol=min(len(labels), style.DRIFT_LEGEND_MAX_COLUMNS),
                frameon=False, fontsize=style.FONT_SIZES["legend"])
-    implants = ", ".join(implant_label(i) for i in dict.fromkeys(table["implant"]))
-    n_draws = int(table.loc[table["sampling"] != "full", "n_draws"].max()) if (table["sampling"] != "full").any() else 0
-    fig.suptitle(style.DRIFT_FORECAST_VIEW_TITLES["sensitivity"].format(
-        implants=implants, n_channels=len(table[["implant", "muscle"]].drop_duplicates()), n_draws=n_draws))
+
+
+def latency_by_context(timing: pd.DataFrame, bin_points: int) -> pd.DataFrame:
+    """Median and interquartile range of the per-forecast time (fit + predict) per model and context-size bin.
+
+    Args:
+        timing: One row per cached forecast cell, columns ``model``, ``n_context``, ``fit_s``, ``predict_s``.
+        bin_points: Width of a context-size bin, in stimulations; a bin is drawn at its centre.
+
+    Returns:
+        One row per (model, bin): ``context_points`` (bin centre), ``median``, ``q25``, ``q75``, ``n_cells``.
+
+    Raises:
+        ValueError: On a non-positive bin width, or a non-finite or negative time.
+    """
+    if bin_points < 1:
+        raise ValueError(f"bin_points must be >= 1, got {bin_points}.")
+    t = (timing["fit_s"] + timing["predict_s"]).to_numpy(dtype=float)              # [cells]
+    if not np.isfinite(t).all() or (t < 0).any():
+        raise ValueError("timing holds non-finite or negative fit_s + predict_s.")
+    n = timing["n_context"].to_numpy(dtype=float)                                   # [cells]
+    centre = (np.floor(n / bin_points) + 0.5) * bin_points                          # [cells]
+    df = pd.DataFrame({"model": timing["model"].to_numpy(), "context_points": centre, "t": t})
+    out = df.groupby(["model", "context_points"]).agg(
+        median=("t", "median"), q25=("t", lambda v: v.quantile(0.25)), q75=("t", lambda v: v.quantile(0.75)),
+        n_cells=("t", "size"))
+    return out.reset_index()
+
+
+def one_device_per_model(timing: pd.DataFrame, device: str) -> pd.DataFrame:
+    """Keep, for each model with cells on ``device``, only those cells; a model without any keeps all of its own.
+
+    Args:
+        timing: Cell timings with ``model`` and ``device`` columns.
+        device: Preferred device (:data:`style.DRIFT_LATENCY_DEVICE`).
+
+    Returns:
+        The filtered rows.
+    """
+    on = timing.groupby("model")["device"].transform(lambda d: (d == device).any())   # [cells] bool
+    return timing[~on | (timing["device"] == device)]
+
+
+def hardware_note(timing: pd.DataFrame, order: Sequence[str]) -> str:
+    """The hardware each drawn model's cached timings came from, grouped by identical hardware.
+
+    Args:
+        timing: Cell timings with ``model``, ``device``, ``node``, ``cuda_device``, ``cpu`` columns.
+        order: Models drawn.
+
+    Returns:
+        e.g. ``"TabPFN-2.5 + t, GP drift on OMEN3 NVIDIA GeForce RTX 3060 | Persistence on OMEN3 CPU"``.
+    """
+    groups: dict[str, list[str]] = {}
+    for model in order:
+        d = timing[timing["model"] == model]
+        if d.empty:
+            continue
+        parts = []
+        for (node, device, gpu), _ in d.groupby(["node", "device", "cuda_device"], dropna=False):
+            parts.append(f"{node} {gpu}" if device == "cuda" else f"{node} CPU")
+        key = "; ".join(sorted(set(parts)))
+        groups.setdefault(key, []).append(style.model_label(model))
+    return " | ".join(f"{', '.join(models)} on {hw}" for hw, models in groups.items())
+
+
+def plot_context_latency(
+    channel_scores: pd.DataFrame,
+    ranges: pd.DataFrame,
+    kept: pd.DataFrame,
+    timing: pd.DataFrame,
+    *,
+    nominal_coverage: float,
+    bin_points: int,
+    gp_context_cap: int | None = None,
+    models: Sequence[str] | None = None,
+) -> mpl.figure.Figure:
+    """Forecast accuracy and latency against context size (draft, user 2026-12-10).
+
+    (a) The CRPS column of :func:`plot_context_sensitivity` (mean CRPS per forecast / response range against the
+    stimulations kept per window). (b) The time each forecast took, fit + predict as recorded in the cell cache, against
+    the context size it conditioned on: per model the median over the forecasts of a context-size bin and their
+    interquartile band, on a log axis. The cached timings were not measured for a comparison (one device per family, no
+    warm-up exclusion), so the panel names the hardware behind every model.
+
+    Args:
+        channel_scores: ``channel_scores`` of a context-sampling run.
+        ranges: :func:`response_ranges` of the run's channels.
+        kept: Stimulations kept per window per channel and size (see :func:`sensitivity_x`).
+        timing: One row per forecast cell of the run (``cell_timing`` table of the run).
+        nominal_coverage: Nominal central PIT coverage (unused by the CRPS panel; kept for the shared panel helper).
+        bin_points: Context-size bin width of panel (b), in stimulations.
+        gp_context_cap: The GPs' ``max_context`` (drawn as a reference line: above it they fit a subsample); None = none.
+        models: Models drawn; default :data:`style.DRIFT_MODEL_ORDER` filtered to those present.
+
+    Returns:
+        The figure.
+    """
+    table = context_sensitivity_table(channel_scores, ranges)
+    order = _ordered_models(list(dict.fromkeys(table["model"])), models)
+    ns, xs = sensitivity_x(table, kept)                                               # [n_sizes], [n_sizes]
+    fig, axes = style.figure(style.DRIFT_LATENCY_WIDTH, nrows=1, ncols=2,
+                             panel_aspect=style.DRIFT_REGRET_PANEL_ASPECT, layout=style.LAYOUT_ENGINE, squeeze=False)
+    ax_crps, ax_lat = axes[0]
+    _draw_sensitivity_panel(ax_crps, table, order, ns, xs, style.DRIFT_SENSITIVITY_PANELS[0], nominal_coverage)
+    ax_crps.set_title(style.DRIFT_LATENCY_TITLES[0])
+
+    timing = one_device_per_model(timing[timing["model"].isin(order)], style.DRIFT_LATENCY_DEVICE)
+    lat = latency_by_context(timing, bin_points)
+    for model in order:
+        d = lat[lat["model"] == model].sort_values("context_points")
+        if d.empty:
+            continue
+        x = d["context_points"].to_numpy(float)                                       # [bins]
+        ax_lat.plot(x, d["median"].to_numpy(float), **style.plot_kwargs(model, markevery=style.DRIFT_LATENCY_MARK_EVERY))
+        ax_lat.fill_between(x, d["q25"].to_numpy(float), d["q75"].to_numpy(float), color=style.model_color(model),
+                            alpha=style.BAND_ALPHA / 2, lw=0)
+    if gp_context_cap is not None:
+        ax_lat.axvline(gp_context_cap, color=style.NEUTRAL_GREY, lw=style.REFERENCE_LINE_WIDTH, ls=":",
+                       label=style.DRIFT_LATENCY_CAP_LABEL.format(cap=int(gp_context_cap)))
+    if style.DRIFT_LATENCY_LOG_Y:
+        ax_lat.set_yscale("log")
+    ax_lat.set_xlabel(style.axis_label("context_points"))
+    ax_lat.set_ylabel(style.axis_label("fit_predict_s"))
+    ax_lat.set_xlim(left=0)
+    ax_lat.set_title(style.DRIFT_LATENCY_TITLES[1])
+    _sensitivity_legend(fig, axes[0], band_label=style.DRIFT_LATENCY_BAND_LABEL)
+    fig.suptitle(style.DRIFT_LATENCY_SUPTITLE.format(
+        n_channels=len(table[["implant", "muscle"]].drop_duplicates()), hardware=hardware_note(timing, order)),
+        fontsize=style.FONT_SIZES["legend"])
     return fig

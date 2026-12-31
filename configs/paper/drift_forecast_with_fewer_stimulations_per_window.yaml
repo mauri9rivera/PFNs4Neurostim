@@ -10,3 +10,5 @@ out_dir: output/paper-draft
 formats: [svg]
 run: output/neural-drift/spinal-drift/context_sensitivity
 data_root: null              # null = the run's data_root
+# Models drawn, in this order (null = the run's own). Persistence is an internal baseline, not presented in the paper (user, 2026-12-10).
+models: [tabpfn_v2_5_t, tabpfn_v2_5, tabpfn_recency, gp_static, gp_drift, gp_forget]

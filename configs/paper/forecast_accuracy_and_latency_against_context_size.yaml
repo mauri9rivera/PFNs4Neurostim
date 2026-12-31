@@ -1,0 +1,18 @@
+# *Forecast accuracy and latency against context size* (archival paper draft, Hyp E; user 2026-12-10). Panel (a) is the
+# CRPS column of *Drift forecast with fewer stimulations per window* (same run, same masks); panel (b) is the time each
+# forecast took (fit + predict, as recorded in the cell cache) against the context size it conditioned on.
+# Draft from the CACHED timings: they were not measured for a comparison (no warm-up exclusion; the figure names each
+# family's hardware). The same-hardware latency rerun is a later plan item (research log 2026-12-10, bilevel synthetic
+# drift).
+#
+#   python scripts/paper_figures.py --config configs/paper/forecast_accuracy_and_latency_against_context_size.yaml
+kind: drift_context_latency
+name: forecast_accuracy_and_latency_against_context_size
+out_dir: output/paper-draft
+formats: [svg]
+run: output/neural-drift/spinal-drift/context_sensitivity
+data_root: null              # null = the run's data_root
+cells_root: null             # null = the run's cells_root (read once; then tables/cell_timing.csv)
+latency_bin_points: 64       # one 64-stimulation forecast window per bin (declared, not tuned)
+# Models drawn, in this order (null = the run's own). Persistence is an internal baseline, not presented in the paper (user, 2026-12-10).
+models: [tabpfn_v2_5_t, tabpfn_v2_5, tabpfn_recency, gp_static, gp_drift, gp_forget]
