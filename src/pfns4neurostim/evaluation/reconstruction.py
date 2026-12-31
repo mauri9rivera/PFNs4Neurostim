@@ -10,7 +10,10 @@ Dataset-agnostic: everything here consumes a :class:`~pfns4neurostim.data.bed_ta
      ``max_variance``, ``max_entropy``, ``eig``, ``imse``, or a BO type), scored with a *design surrogate* fitted on the
      observations so far. A surrogate-free acquisition (``random``) has no design model.
    * **fixed (P1):** a named rule of :data:`FIXED_RULES` that picks sites from the grid coordinates alone, never from a
-     response (``structured``: chosen levels of one axis x ``k_other`` evenly spaced levels of every other axis).
+     response (``structured``: chosen levels of one axis x ``k_other`` evenly spaced levels of every other axis;
+     ``sparse_axis``; ``one_factor``; ``watson_pairwise``).
+   * **ordered:** a named rule of :data:`ORDERED_RULES` (``halton``), also response-blind, but with a declared query
+     order and the size of the budget, so it is scored at every prefix from ``n_init`` on, like an active design.
 
 2. A *reconstructor* (any surrogate of the model registry, or a baseline of :data:`BASELINE_RECONSTRUCTORS`) is refitted
    on every prefix of the sequence and predicts the held-out set and the unqueried pool sites. A (design,
@@ -56,6 +59,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from scipy import stats
+from scipy.stats import qmc
 
 from ..acquisition.base import BOState, acquire
 from ..acquisition.registry import AcqParams, AcquisitionSpec
@@ -90,6 +94,12 @@ __all__ = [
     "plane_sites",
     "extremes_levels",
     "sparse_axis_sites",
+    "one_factor_sites",
+    "watson_pairwise_sites",
+    "halton_sites",
+    "ORDERED_RULES",
+    "validate_ordered_rule",
+    "run_ordered_design",
     "validate_level_greedy_rule",
     "run_level_greedy_design",
     "fixed_rule_sites",
@@ -102,8 +112,9 @@ __all__ = [
 
 #: Bump to invalidate every cached design and reconstruction cell.
 RECONSTRUCTION_CACHE_VERSION: int = 3   # 2: diag_<key> fit diagnostics; 3: the "all" site set (2026-11-26)
-#: ``active`` = sequential acquisition (P2); ``fixed`` = response-blind declared rule (P1).
-DESIGN_KINDS: tuple[str, ...] = ("active", "fixed")
+#: ``active`` = sequential acquisition (P2); ``fixed`` = response-blind declared rule (P1), scored at its full size;
+#: ``ordered`` = response-blind rule with a declared query order (Halton), scored at every prefix.
+DESIGN_KINDS: tuple[str, ...] = ("active", "fixed", "ordered")
 #: Site sets every readout is computed on. ``all`` = every site of the task, queried ones included (the full-curve
 #: reconstruction, the primary set since 2026-11-26, user); ``heldout`` = the sites no design may query (out-of-sample
 #: check); ``unqueried`` = the pool sites not yet queried.
@@ -287,7 +298,8 @@ class QuerySequence:
 
     Attributes:
         kind: One of :data:`DESIGN_KINDS`.
-        n_init: Initial (uniform) queries at the head of the sequence; 0 for a fixed design.
+        n_init: Initial (uniform) queries at the head of the sequence; 0 for a fixed design; for an ordered design the
+            first scored prefix (its first queries are the rule's own, not a uniform draw).
         pool_indices: Positions in ``TaskSplit.pool``.
         site_indices: Task site indices.
         trial_indices: Which recorded trial of the site each query returned.
@@ -318,7 +330,7 @@ class QuerySequence:
         return cls(**dict(data))
 
     def eval_steps(self) -> list[int]:
-        """Prefix lengths a reconstructor is scored at: ``n_init .. len`` (active), the full size only (fixed)."""
+        """Prefix lengths a reconstructor is scored at: ``n_init .. len`` (active, ordered), the full size only (fixed)."""
         if self.kind == "fixed":
             return [len(self)]
         return list(range(max(self.n_init, 1), len(self) + 1))
@@ -534,6 +546,168 @@ def sparse_axis_sites(
     return np.concatenate([plane_sites(task, axis, i, repeats) for i in chosen])
 
 
+# ---------------------------------------------------------------------------
+# Hand-designed and space-filling baselines (E1, E2)
+# ---------------------------------------------------------------------------
+def _level_values(task: ReconTask) -> list[np.ndarray]:
+    """Sorted distinct values of every axis, in axis order (``[n_j]`` each)."""
+    return [_axis_levels(task, a)[1] for a in task.axes]
+
+
+def _check_levels(task: ReconTask, axis: str, levels: Sequence[int], n_levels: int, what: str) -> list[int]:
+    """Validate level indices of one axis: non-empty, distinct, in range."""
+    idx = [int(i) for i in levels]
+    if not idx or len(set(idx)) != len(idx) or min(idx) < 0 or max(idx) >= n_levels:
+        raise ValueError(f"{task.task_id}: {what} {list(levels)} must be distinct indices into the {n_levels} "
+                         f"{axis} levels.")
+    return idx
+
+
+def _control_levels(task: ReconTask, control: Mapping[str, int], values: Sequence[np.ndarray]) -> list[int]:
+    """The control level index of every axis, in axis order; every axis must be named exactly once."""
+    if set(control) != set(task.axes):
+        raise ValueError(f"{task.task_id}: control must name every axis {task.axes}, got {sorted(control)}.")
+    return [_check_levels(task, a, [control[a]], u.size, "control level")[0] for a, u in zip(task.axes, values)]
+
+
+def _sites_at(task: ReconTask, level_rows: Sequence[Sequence[int]], values: Sequence[np.ndarray], repeats: int
+              ) -> np.ndarray:
+    """Sites at the listed level combinations, duplicates dropped (first kept), the whole list swept ``repeats`` times.
+
+    Raises:
+        ValueError: If a combination is not a site of the grid (a declared condition is never dropped silently), or a
+            site has fewer recorded trials than ``repeats``.
+    """
+    if isinstance(repeats, bool) or not isinstance(repeats, (int, np.integer)) or int(repeats) < 1:
+        raise ValueError(f"repeats must be an integer >= 1, got {repeats!r}.")
+    lookup = {tuple(row): i for i, row in enumerate(np.asarray(task.X_sites, dtype=np.float64))}
+    sites: list[int] = []
+    for row in dict.fromkeys(tuple(int(i) for i in r) for r in level_rows):
+        coords = tuple(float(u[i]) for u, i in zip(values, row))
+        if coords not in lookup:
+            raise ValueError(f"{task.task_id}: the declared condition {coords} is not a site of the grid.")
+        sites.append(lookup[coords])
+    short = [s for s in sites if len(task.trials[s]) < int(repeats)]
+    if short:
+        raise ValueError(f"{task.task_id}: repeats={repeats} exceeds the recorded trials of site(s) {short[:5]}.")
+    return np.tile(np.asarray(sites, dtype=int), int(repeats))        # [n_sites * repeats], one sweep after the other
+
+
+def one_factor_sites(task: ReconTask, control: Mapping[str, int], repeats: int) -> np.ndarray:
+    """One factor at a time: every level of each axis with the other axes at their control level.
+
+    On a grid of D axes with n_j levels: ``sum(n_j) - (D - 1)`` sites (7 x 7 x 7: 19), D lines crossing at the control
+    site, which is queried once per sweep.
+
+    Args:
+        task: The task.
+        control: Control level per axis, ``{axis: index into its sorted levels}``; declared, never read from responses.
+        repeats: Sweeps of the whole site list (each sweep takes every site's next recorded trial).
+
+    Returns:
+        Task site indices: axis by axis, levels ascending, shape [n].
+
+    Raises:
+        ValueError: On a bad control, a condition missing from the grid, or too many repeats.
+    """
+    values = _level_values(task)
+    ctrl = _control_levels(task, control, values)
+    rows = [[*ctrl[:j], i, *ctrl[j + 1:]] for j, u in enumerate(values) for i in range(u.size)]
+    return _sites_at(task, rows, values, repeats)
+
+
+def watson_pairwise_sites(task: ReconTask, control: Mapping[str, int], primary_levels: Sequence[int],
+                          paired_levels: Sequence[int], repeats: int) -> np.ndarray:
+    """Pairwise crossing after Watson, Sawan & Dancause 2016 (PLoS ONE 11:e0159441, Methods).
+
+    One block per axis: that *primary* axis at ``primary_levels`` (theirs: five evenly spread levels) x every other
+    axis in turn at ``paired_levels`` (theirs: low, mid, high), all remaining axes at their control level. With 3 axes:
+    6 blocks x 5 x 3 = 90 conditions, fewer distinct sites because blocks share conditions. The level lists apply to
+    every axis.
+
+    Args:
+        task: The task (at least two axes).
+        control: Control level per axis (as :func:`one_factor_sites`).
+        primary_levels: Level indices of the primary axis.
+        paired_levels: Level indices of the paired axis.
+        repeats: Sweeps of the whole site list.
+
+    Returns:
+        Task site indices in block order, duplicates dropped, shape [n].
+
+    Raises:
+        ValueError: On fewer than two axes, a bad level, a condition missing from the grid, or too many repeats.
+    """
+    values = _level_values(task)
+    if len(values) < 2:
+        raise ValueError(f"{task.task_id}: the pairwise design needs at least two axes.")
+    ctrl = _control_levels(task, control, values)
+    rows: list[list[int]] = []
+    for a, b in itertools.permutations(range(len(values)), 2):
+        prim = _check_levels(task, task.axes[a], primary_levels, values[a].size, "primary_levels")
+        pair = _check_levels(task, task.axes[b], paired_levels, values[b].size, "paired_levels")
+        for ib, ia in itertools.product(pair, prim):
+            row = list(ctrl)
+            row[a], row[b] = ia, ib
+            rows.append(row)
+    return _sites_at(task, rows, values, repeats)
+
+
+def halton_sites(task: ReconTask, n: int, rng: np.random.Generator, scramble: bool) -> np.ndarray:
+    """The first ``n`` sites of a Halton sequence, each point snapped to the nearest site not used yet.
+
+    Distance is measured on **level ranks** (level ``i`` of ``m`` sits at ``(i + 0.5) / m``), so the sequence spreads over
+    the grid's sites evenly although the levels are not evenly spaced in physical units. Ties go to the lowest site
+    index. No site is used twice.
+
+    Args:
+        task: The task.
+        n: Sites to choose, at most the grid size.
+        rng: Generator of the scrambling (unused when ``scramble`` is False).
+        scramble: Owen-scrambled sequence (one realisation per generator) or the plain deterministic one.
+
+    Returns:
+        Task site indices in sequence order, distinct, shape [n].
+
+    Raises:
+        ValueError: If ``n`` is not in ``1 .. S``.
+    """
+    if not 1 <= int(n) <= task.n_sites:
+        raise ValueError(f"{task.task_id}: halton needs 1 <= n <= {task.n_sites} sites, got {n}.")
+    X = np.asarray(task.X_sites, dtype=np.float64)                    # [S, D]
+    values = _level_values(task)
+    pos = np.column_stack([(np.searchsorted(u, X[:, j]) + 0.5) / u.size for j, u in enumerate(values)])   # [S, D]
+    points = qmc.Halton(d=X.shape[1], scramble=bool(scramble), seed=rng).random(int(n))                  # [n, D]
+    free = np.ones(task.n_sites, dtype=bool)                          # [S]
+    chosen: list[int] = []
+    for p in points:
+        d2 = np.where(free, np.sum((pos - p) ** 2, axis=1), np.inf)   # [S]
+        site = int(np.argmin(d2))                                     # first minimum: lowest site index
+        free[site] = False
+        chosen.append(site)
+    return np.asarray(chosen, dtype=int)
+
+
+#: Rules with a query order: ``name -> fn(task, n, rng, **rule_params) -> distinct site indices [n]``.
+ORDERED_RULES: dict[str, Callable[..., np.ndarray]] = {"halton": halton_sites}
+#: Keys of an ``ordered`` design's rule block.
+ORDERED_RULE_KEYS: frozenset[str] = frozenset({"name", "scramble"})
+
+
+def validate_ordered_rule(rule: Mapping[str, Any], where: str = "ordered rule") -> None:
+    """Check an ``ordered`` rule block ``{name, scramble}``.
+
+    Raises:
+        ValueError: On a missing / unknown key, an unknown rule or a non-boolean ``scramble``.
+    """
+    if set(rule) != ORDERED_RULE_KEYS:
+        raise ValueError(f"{where}: needs exactly the keys {sorted(ORDERED_RULE_KEYS)}, got {sorted(rule)}.")
+    if rule["name"] not in ORDERED_RULES:
+        raise ValueError(f"{where}: unknown ordered rule {rule['name']!r}; registered {sorted(ORDERED_RULES)}.")
+    if not isinstance(rule["scramble"], bool):
+        raise ValueError(f"{where}: scramble must be a boolean, got {rule['scramble']!r}.")
+
+
 #: Keys of a ``level_greedy`` design's rule block (the design-chosen levels of E4).
 LEVEL_GREEDY_KEYS: frozenset[str] = frozenset({"axis", "k", "seed_levels", "repeats"})
 
@@ -555,7 +729,9 @@ def validate_level_greedy_rule(rule: Mapping[str, Any], where: str = "level_gree
 
 #: Registered fixed-design rules: ``name -> fn(task, **rule_params) -> site indices``.
 FIXED_RULES: dict[str, Callable[..., np.ndarray]] = {"structured": structured_sites,
-                                                     "sparse_axis": sparse_axis_sites}
+                                                     "sparse_axis": sparse_axis_sites,
+                                                     "one_factor": one_factor_sites,
+                                                     "watson_pairwise": watson_pairwise_sites}
 
 
 def fixed_rule_sites(task: ReconTask, rule: Mapping[str, Any]) -> np.ndarray:
@@ -680,14 +856,57 @@ def run_active_design(
     return seq
 
 
+def _serve_sites(task: ReconTask, split: TaskSplit, sites: Sequence[int], requery: bool, seq: QuerySequence) -> None:
+    """Query ``sites`` in order (each query = the site's next trial under the requery rule) and append them to ``seq``."""
+    position = {int(s): i for i, s in enumerate(split.pool)}
+    server = TrialServer(task, requery)
+    for s in sites:
+        value, trial = server.draw(int(s))
+        seq.pool_indices.append(position[int(s)])
+        seq.site_indices.append(int(s))
+        seq.trial_indices.append(trial)
+        seq.values.append(value)
+
+
+def run_ordered_design(task: ReconTask, split: TaskSplit, rule: Mapping[str, Any], *, budget: int, n_init: int,
+                       requery: bool, rng: np.random.Generator) -> QuerySequence:
+    """Run one response-blind ordered design (:data:`ORDERED_RULES`): ``budget`` distinct sites, one query each.
+
+    Args:
+        task: The task.
+        split: Its split; must hold no held-out site (the sites depend on the generator, so they cannot be protected).
+        rule: ``{name, scramble}`` (:func:`validate_ordered_rule`).
+        budget: Queries.
+        n_init: First scored prefix, so the design is scored over the same query counts as an active one.
+        requery: Trial-serving rule (no site repeats, so every query is a site's first trial).
+        rng: Generator of the rule.
+
+    Returns:
+        The query sequence (``kind='ordered'``).
+
+    Raises:
+        ValueError: On a bad rule, a held-out set, or a budget outside ``n_init + 1 .. S``.
+    """
+    validate_ordered_rule(rule)
+    if split.held_out.size:
+        raise ValueError(f"{task.task_id}: ordered designs need held_out.fraction 0.")
+    if not 1 <= n_init < budget:
+        raise ValueError(f"need 1 <= n_init < budget, got n_init={n_init}, budget={budget}.")
+    params = {k: v for k, v in rule.items() if k != "name"}
+    sites = ORDERED_RULES[rule["name"]](task, int(budget), rng, **params)      # [budget]
+    seq = QuerySequence(kind="ordered", n_init=int(n_init))
+    _serve_sites(task, split, sites, requery, seq)
+    return seq
+
+
 def run_fixed_design(task: ReconTask, split: TaskSplit, rule: Mapping[str, Any], requery: bool) -> QuerySequence:
-    """Run one fixed (P1) design: query the rule's sites once each, in declared order.
+    """Run one fixed (P1) design: query the rule's sites in declared order.
 
     Args:
         task: The task.
         split: Its held-out split.
         rule: The rule block (:func:`fixed_rule_sites`).
-        requery: Trial-serving rule (each chosen site is queried once, so it returns the site's first trial).
+        requery: Trial-serving rule (a site the rule lists several times returns its next trial each time).
 
     Returns:
         The query sequence (``kind='fixed'``, ``n_init=0``).
@@ -696,19 +915,12 @@ def run_fixed_design(task: ReconTask, split: TaskSplit, rule: Mapping[str, Any],
         ValueError: If a rule site is held out (the split must protect every configured rule's sites).
     """
     sites = fixed_rule_sites(task, rule)
-    position = {int(s): i for i, s in enumerate(split.pool)}
-    held = [int(s) for s in sites if int(s) not in position]
+    held = sorted(set(int(s) for s in sites) & set(split.held_out.tolist()))
     if held:
         raise ValueError(f"{task.task_id}: fixed rule {dict(rule)} uses held-out sites {held}; build the split with "
                          "this rule's sites protected.")
-    server = TrialServer(task, requery)
     seq = QuerySequence(kind="fixed", n_init=0)
-    for s in sites:
-        value, trial = server.draw(int(s))
-        seq.pool_indices.append(position[int(s)])
-        seq.site_indices.append(int(s))
-        seq.trial_indices.append(trial)
-        seq.values.append(value)
+    _serve_sites(task, split, sites, requery, seq)
     return seq
 
 

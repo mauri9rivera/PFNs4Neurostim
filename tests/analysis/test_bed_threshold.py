@@ -62,3 +62,47 @@ def test_system_cells_best_then_references() -> None:
     assert list(s["role"]) == ["best", "reference"] and list(s["design_label"]) == ["eig:m", "random"]
     with pytest.raises(ValueError):
         bt.system_cells(cells, best, ["halton"])
+
+
+# ---------------------------------------------------------------------------
+# Relative threshold (user, 2026-12-16): threshold of task i = tau * ceiling_i
+# ---------------------------------------------------------------------------
+def test_relative_threshold_is_per_task_and_recorded() -> None:
+    steps = _steps({("hi", "m"): [0.2, 0.5, 0.8, 0.95], ("lo", "m"): [0.2, 0.5, 0.8, 0.95]})
+    q_abs = bt.queries_to_threshold(steps, "r2_all", 0.9).set_index("task_id")
+    assert q_abs["first"].to_dict() == {"hi": 5, "lo": 5} and (q_abs["threshold"] == 0.9).all()
+    q = bt.queries_to_threshold(steps, "r2_all", 0.9, {"hi": 1.0, "lo": 0.5}).set_index("task_id")
+    assert q["threshold"].to_dict() == pytest.approx({"hi": 0.9, "lo": 0.45})   # lo: 0.5 >= 0.45 from the 2nd step
+    assert q["first"].to_dict() == {"hi": 5, "lo": 3} and q["tau"].tolist() == [0.9, 0.9]
+    assert not q["first_censored"].any()
+    tight = bt.queries_to_threshold(steps, "r2_all", 0.9, {"hi": 2.0, "lo": 0.5}).set_index("task_id")
+    assert np.isnan(tight.loc["hi", "first"]) and tight.loc["hi", "first_censored"]   # 1.8 is never reached
+
+
+def test_relative_threshold_without_a_task_ceiling_fails_fast() -> None:
+    steps = _steps({("a", "m"): [0.2, 0.9], ("b", "m"): [0.2, 0.9]})
+    with pytest.raises(KeyError, match="'b'"):
+        bt.queries_to_threshold(steps, "r2_all", 0.9, {"a": 1.0})
+
+
+def test_task_ceilings_reads_one_value_per_task_and_refuses_undefined_ones() -> None:
+    cells = pd.DataFrame({"task_id": ["a", "a", "b"], "split_half_r2": [0.9, 0.9, 0.5]})
+    assert bt.task_ceilings(cells, "split_half_r2") == {"a": 0.9, "b": 0.5}
+    for bad in (float("nan"), 0.0, -0.1):
+        with pytest.raises(ValueError, match="undefined or <= 0"):
+            bt.task_ceilings(cells.assign(split_half_r2=[0.9, 0.9, bad]), "split_half_r2")
+    with pytest.raises(ValueError, match="not constant"):
+        bt.task_ceilings(cells.assign(split_half_r2=[0.9, 0.8, 0.5]), "split_half_r2")
+    with pytest.raises(KeyError):
+        bt.task_ceilings(cells, "nope")
+
+
+def test_tau_sweep_is_relative_to_the_ceiling() -> None:
+    steps = _steps({("a", "m"): [0.1, 0.4, 0.7, 0.8], ("b", "m"): [0.1, 0.2, 0.3, 0.4]})
+    systems = pd.DataFrame([{"reconstructor": "m", "design_label": "random", "design": "random", "role": "best"}])
+    scale = {"a": 0.8, "b": 0.4}
+    sw = bt.tau_sweep(steps, systems, "r2_all", [0.5, 1.0], scale)
+    assert sw["relative"].all() and not bt.tau_sweep(steps, systems, "r2_all", [0.5]).loc[0, "relative"]
+    first = sw[sw["crossing"] == "first"].set_index("tau")
+    assert first.loc[0.5, "median"] == 3.0 and first.loc[1.0, "median"] == 5.0   # thresholds 0.4 / 0.2 and 0.8 / 0.4
+    assert first.loc[1.0, "censored_share"] == 0.0

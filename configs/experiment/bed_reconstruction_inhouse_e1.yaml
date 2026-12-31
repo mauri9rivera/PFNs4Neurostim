@@ -1,0 +1,84 @@
+# E1 -- map vs optimum on the in-house 7 x 7 x 7 x 10 waveform sweep (Hyp D; written 2026-12-31).
+# Plan: memo .research_assistant/docs/ideas/bed-watson-like-questions-and-experiments.md §5 (E1; the hand-designed baselines are E2's list).
+#
+# EXPLORATORY, one animal (rCer1.5), 4 EMG channels of one electrode: descriptive only. No margin, no tie rule, no verdict, no CI
+#   over animals.
+#
+# Question: how well does each surrogate reconstruct the whole map from the sites an OPTIMISATION run chose, and what does a
+#   map-targeting design buy over an optimum-targeting one, in R^2 and in regret?
+#
+# WHEN THINGS WERE DECLARED: the query counts (20 / 40 / 80 / 120), regions, regrets, new designs and their levels were declared
+#   2026-12-31, BEFORE any of E1's new rows existed but AFTER the baseline run's R^2 (random, max-variance, max-entropy, EIG) had been
+#   read. The split-half descriptives quoted below were also seen before.
+#
+# Expected (memo §5): the optimisation designs win regret and the top decile and lose the bottom half of the map.
+#
+# Regret on this grid. The memo expects it to be too easy, because the optimum sits at the maximum-charge corner. On the split-half
+#   truth that corner (500 us, 500 Hz, 250 ms) is the best site for FCU and triceps only; biceps peaks at 80 ms and ECR at 40 ms,
+#   with several sites within a few % of the maximum. The truth is a mean of 3-5 trials, so its maximum is itself noisy: picking the
+#   site with the best half-A mean over ALL sites already costs 0.49 (biceps) and 0.19 (ECR) of the range, 0 for FCU and triceps.
+#   Read every regret next to that reference (tables/budget_readouts_reference.csv, the star of the figure).
+#   The top-decile R^2 has the same problem: that half-A reference scores about -0.07 there on biceps, so read it per channel.
+#
+# Designs, acquisition named per family:
+#   from the baseline run (cached, entries inherited verbatim): random; TabPFN-2.5 max_variance, max_entropy, eig_mixture; GP-MLL
+#     max_variance_gp, eig_gp.
+#   optimisation: Thompson sampling = ts_marginal for TabPFN-2.5 and ts_joint for GP-MLL (the Hyp A headline rules); EI for both
+#     (incumbent = best observation so far, in the surrogate's online-scaled y). A PFN-vs-GP gap between the two TS rows mixes surrogate
+#     and acquisition; the cross rows below split it.
+#   halton: the budget's worth of distinct sites from a scrambled Halton sequence (one realisation per rep), snapped to the nearest unused
+#     site in level-rank space (the levels are not evenly spaced). Scored at every prefix from n_init, like an active design.
+#   one_factor: three 7-site lines crossing at the control site, 19 sites.
+#   watson_pairwise: after Watson, Sawan & Dancause 2016 (PLoS ONE 11:e0159441): each axis at 5 evenly spread levels x each other axis at
+#     3 (low, mid, high), the third at control: 6 x 15 = 90 conditions, 60 distinct sites with these levels.
+#   control levels: 200 us, 300 Hz, 40 ms = the levels nearest that paper's standard ICMS train (0.2 ms, 303 Hz, 43 ms). Taken from the
+#     paper, not from responses. Confirmed by the user 2026-12-31, before the run (alternative: the grid's middle level, index 3 on every axis: 200 us, 200 Hz, 100 ms;
+#     Watson then has 49 sites).
+#   Fixed size (one_factor 19, watson_pairwise 60 queries): repeats 1, compared AT THEIR OWN SIZE: every sequential design is also read at
+#     those query counts (match_fixed_sizes). Filling to 120 with repeats is not possible for one_factor (3-5 queryable trials per site).
+#     Confirmed by the user 2026-12-31, before the run.
+#
+# Trial limit: a site has 3-5 half-A trials and leaves the candidate set once they are used. An optimisation design that exhausts its
+#   favourite site is pushed elsewhere, which a live experiment would not do: its cumulative regret is overstated and its map R^2 may be
+#   flattered. n_unique_sites and n_exhausted_sites are reported per row.
+#
+# Cross: only the optimisation designs are replayed by the other surrogate (list below); the 2026-12-26 rule (own designs only) holds for
+#   every other design.
+#
+# Readouts (figures.budget_readouts; derived by refitting on the stored sequences, so no stored cell changes identity):
+#   R^2 over all 343 sites; region R^2 = 1 - MSE_region / Var_all on the top decile (34 sites) and the bottom half (172) by the truth;
+#   recommended / best-queried / cumulative regret over the truth's range. Recommended = highest predicted mean over the grid. The design
+#   only ever sees half A; every score is taken on half B. cumulative_regret is comparable at equal query counts only.
+#
+# Hardware and optimizer. The baseline's TabPFN cells were computed on the GPU (device is in their identity); the new designs and their
+#   replays carry `device: cpu`, so the baseline's cells are reused and the new ones run on the CPU. GP-MLL is pinned to the L-BFGS fit
+#   the baseline's GP rows used (the project default has been Adam since 2026-12-24, and BED identities do not tell the two apart), so E1's
+#   GP rows are fitted alike.
+#
+# Tag e1: its own run folder; the baseline run is not touched.
+extends: bed_reconstruction_inhouse.yaml
+tag: e1
+model_params:
+  gp_mll: {optimizer: lbfgs, n_opt_steps: 50, lr: 1.0, n_restarts: 5}
+append:
+  designs:
+    - {name: ts_marginal, kind: active, acquisition: ts_marginal, params: {}, models: [tabpfn_v2_5], device: cpu}
+    - {name: ts_joint, kind: active, acquisition: ts_joint, params: {}, models: [gp_mll], device: cpu}
+    - {name: ei, kind: active, acquisition: ei, params: {}, models: [tabpfn_v2_5, gp_mll], device: cpu}
+    - {name: halton, kind: ordered, rule: {name: halton, scramble: true}, device: cpu}
+    # levels are indices into the 7 sorted levels: width 50 100 150 200 300 400 500 us; frequency 25 50 100 200 300 400 500 Hz;
+    # train duration 20 40 80 100 150 200 250 ms
+    - {name: one_factor, kind: fixed, rule: {name: one_factor, control: {pulse_width: 3, frequency: 4, train_duration: 1}, repeats: 1}, device: cpu}
+    - {name: watson_pairwise, kind: fixed, rule: {name: watson_pairwise, control: {pulse_width: 3, frequency: 4, train_duration: 1}, primary_levels: [0, 2, 3, 4, 6], paired_levels: [0, 3, 6], repeats: 1}, device: cpu}
+cross: [ts_marginal, ts_joint, ei]
+figures:
+  waveform_curves: null                  # built by the baseline run
+  queries_to_tau: null                   # E2 is the baseline run's; its best-design rule must not see the optimisation rows
+  budget_readouts:
+    budgets: [20, 40, 80, 120]           # memo §5 (proposed 2026-11-30)
+    match_fixed_sizes: true              # also read every sequential design at 19 and 60 queries
+    top_fraction: 0.1
+    bottom_fraction: 0.5
+    regret: recommended_regret           # x axis of the figure; the other two are in the tables
+    device: cpu
+    workers: 2

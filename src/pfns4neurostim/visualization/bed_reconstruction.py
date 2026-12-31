@@ -33,6 +33,8 @@ __all__ = ["plot_error_curves", "target_reach", "plot_target_reach", "paired_dif
 
 #: Quantiles of the band / whiskers around the median.
 _IQR: tuple[float, float] = (0.25, 0.75)
+#: Design kinds with a query order (``ordered`` = the response-blind Halton sequence).
+_SEQUENTIAL_KINDS: tuple[str, ...] = ("active", "ordered")
 #: Legend columns below the panels.
 _LEGEND_COLUMNS: int = 2
 
@@ -148,7 +150,7 @@ def target_reach(steps: pd.DataFrame, readout: str, target: float) -> pd.DataFra
     Returns:
         Columns ``design_label``, ``reconstructor``, ``n_queries``, ``share`` (0-1), ``n_cells``.
     """
-    act = steps[steps["design_kind"] == "active"].sort_values([*_CELL_KEYS, "n_queries"])
+    act = steps[steps["design_kind"].isin(_SEQUENTIAL_KINDS)].sort_values([*_CELL_KEYS, "n_queries"])
     run_min = act.groupby(list(_CELL_KEYS))[readout].cummin()                     # [rows]
     act = act.assign(reached=run_min <= float(target))
     out = act.groupby(["design_label", "reconstructor", "n_queries"])["reached"].agg(["mean", "size"]).reset_index()
@@ -205,7 +207,7 @@ def paired_differences(cells: pd.DataFrame, metric: str, model: str, other: str)
     """
     sub = cells[np.isfinite(cells[metric])]
     out: list[pd.DataFrame] = []
-    free = sub[sub["design_model"].isna() & (sub["design_kind"] == "active")]
+    free = sub[sub["design_model"].isna() & sub["design_kind"].isin(_SEQUENTIAL_KINDS)]
     for name, g in free.groupby("design"):
         per = g.groupby(["task_id", "reconstructor"])[metric].mean().unstack("reconstructor")
         if {model, other} <= set(per.columns):
@@ -270,7 +272,7 @@ def plot_calibration(steps: pd.DataFrame, readout: str, exclude: Sequence[str] =
 
     Active designs only (a fixed design has no query order).
     """
-    act = steps[steps["design_kind"] == "active"]
+    act = steps[steps["design_kind"].isin(_SEQUENTIAL_KINDS)]
     fig = plot_error_curves(act, act.iloc[0:0], readout, exclude, band=True)
     fig.axes[0].axhline(0.0, color=style.OUTLINE_COLOR, linewidth=style.REFERENCE_LINE_WIDTH, zorder=1)
     fig.axes[0].set_title(style.BED_CALIBRATION_TITLE, fontsize=style.FONT_SIZES["title"])

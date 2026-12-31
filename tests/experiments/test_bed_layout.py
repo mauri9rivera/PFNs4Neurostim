@@ -34,7 +34,7 @@ def test_the_two_trees_share_every_setting_and_no_model(ds: str) -> None:
     assert [x["name"] for x in tuned.raw["designs"]] == ["random", *RC_DESIGNS]
     assert all(x["models"] == [RC] for x in tuned.raw["designs"][1:])
     assert tuned.raw["designs"][0] in plain.raw["designs"]                # the same shared random design
-    model_keys = {"output_root", "reconstructors", "designs", "model_params", "figures"}
+    model_keys = {"output_root", "reconstructors", "designs", "model_params", "figures", "tag"}   # tag: which finetuned version
     assert {k: v for k, v in tuned.raw.items() if k not in model_keys} == {
         k: v for k, v in plain.raw.items() if k not in model_keys}         # tasks, budget, seeds, scaling: identical
     assert not plain.raw["cross"]

@@ -11,9 +11,7 @@
 #   split-half R^2 ceiling (task meta: biceps 0.84, ECR 0.88, FCU 0.91, triceps 0.97), which is computed over ALL 343 sites:
 #   the ceiling restricted to a design's unqueried sites is computed afterwards from the stored sequences (it differs).
 #   A fixed design is scored once, at its full size (no AUC; auc_* columns are NaN by design).
-# Sparse axis: PRIMARY = frequency (arm `freq_*`). The train_duration arm (`dur_*`) is PROVISIONAL: it waits on the lab's
-#   answer on the response window and is not in `run_designs`; run it into its own tag with
-#   --set tag=e4_duration run_designs=[dur_mid_k1,...] (names below).
+# Sparse axis: frequency (`freq_*`). The train-duration arm was dropped 2026-12-31 (user); it had never been reported.
 # Context: the full pulse width x train duration plane at k = 1, 2, 3 frequency levels (7 x 7 = 49 sites per level), and
 #   EVERY half-A repetition of each site (repeats: all; 2-3 per site: the repetitions the lab would hold for a measured
 #   condition). Half-B trials are never queried. Query order is irrelevant (scored at full size).
@@ -38,8 +36,7 @@
 # Figures: no E4 figure is built here; the run's generic error-curve figure is drawn on r2_unqueried (fixed designs: one
 #   point each) and the figures of the other experiments are off.
 #
-# Design names (primary arm, in `run_designs` below): freq_mid_k{1,2,3}, freq_ext_k{1,2,3}, freq_var_k{2,3};
-#   provisional arm: dur_mid_k{1,2,3}, dur_ext_k{1,2,3}, dur_var_k{2,3}.
+# Design names: freq_mid_k{1,2,3}, freq_ext_k{1,2,3}, freq_var_k{2,3}.
 #
 # Amended 2026-12-04 (review): TabPFN-2.5 runs with inference_config MIN_UNIQUE_FOR_NUMERICAL_FEATURES = 1. With the
 #   default (4), TabPFN 6.3.2 marks a column CATEGORICAL when it has < 4 distinct values in a context of > 100 rows
@@ -77,7 +74,6 @@ model_params:
     inference_config: {MIN_UNIQUE_FOR_NUMERICAL_FEATURES: 1}   # force every feature numeric (header, 2026-12-04)
 reconstructors: [tabpfn_v2_5, gp_mll, separable_product, observed_mean]
 designs:
-  # --- freq arm (frequency sparse) -- PRIMARY
   - {name: freq_mid_k1, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: fixed, k: 1, levels: [3], repeats: all}}
   - {name: freq_mid_k2, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: fixed, k: 2, levels: [2, 4], repeats: all}}
   - {name: freq_mid_k3, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: fixed, k: 3, levels: [1, 3, 5], repeats: all}}
@@ -86,15 +82,6 @@ designs:
   - {name: freq_ext_k3, kind: fixed, rule: {name: sparse_axis, axis: frequency, probe: extremes, k: 3, first_end: lowest, repeats: all}}
   - {name: freq_var_k2, kind: level_greedy, rule: {axis: frequency, k: 2, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
   - {name: freq_var_k3, kind: level_greedy, rule: {axis: frequency, k: 3, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
-  # --- dur arm (train_duration sparse) -- PROVISIONAL (waits on the lab's response-window answer)
-  - {name: dur_mid_k1, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: fixed, k: 1, levels: [3], repeats: all}}
-  - {name: dur_mid_k2, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: fixed, k: 2, levels: [2, 4], repeats: all}}
-  - {name: dur_mid_k3, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: fixed, k: 3, levels: [1, 3, 5], repeats: all}}
-  - {name: dur_ext_k1, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: extremes, k: 1, first_end: lowest, repeats: all}}
-  - {name: dur_ext_k2, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: extremes, k: 2, first_end: lowest, repeats: all}}
-  - {name: dur_ext_k3, kind: fixed, rule: {name: sparse_axis, axis: train_duration, probe: extremes, k: 3, first_end: lowest, repeats: all}}
-  - {name: dur_var_k2, kind: level_greedy, rule: {axis: train_duration, k: 2, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
-  - {name: dur_var_k3, kind: level_greedy, rule: {axis: train_duration, k: 3, seed_levels: [3], repeats: all}, models: [tabpfn_v2_5, gp_mll]}
 run_designs: [freq_mid_k1, freq_mid_k2, freq_mid_k3, freq_ext_k1, freq_ext_k2, freq_ext_k3, freq_var_k2, freq_var_k3]
 cross: true
 readouts:

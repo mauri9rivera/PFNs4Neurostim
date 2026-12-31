@@ -1610,6 +1610,12 @@ BED_E2_MEDIAN_YLABEL: str = "Median queries to tau\n(IQR band; open = not reache
 BED_E2_CENSORED_YLABEL: str = "Cells not reached\nwithin the budget (%)"
 BED_E2_TAU_XLABEL: str = "Threshold tau ({readout})"
 BED_E2_LEGEND: str = "{model} | {design}"
+#: Relative thresholds (``figures.queries_to_tau.tau_relative_to``): the threshold is ``tau`` x a per-task ceiling.
+BED_E2_REACH_TITLE_RELATIVE: str = "{readout} >= {tau:g} x {ceiling}: share of cells reached by each query count"
+BED_E2_SWEEP_TITLE_RELATIVE: str = ("Sensitivity to the threshold: queries to {readout} >= tau x {ceiling} "
+                                    "(declared tau = {tau:g})")
+BED_E2_TAU_XLABEL_RELATIVE: str = "Threshold tau (fraction of {ceiling}; {readout})"
+BED_E2_CEILING_NAMES: dict[str, str] = {"split_half_r2": "split-half ceiling"}
 #: A reference system (each surrogate on a reference design, e.g. random) is drawn lighter and thinner.
 BED_E2_REFERENCE_ALPHA: float = 0.45
 BED_E2_REFERENCE_WIDTH: float = 0.7
@@ -1618,6 +1624,36 @@ BED_E2_BAND_ALPHA: float = 0.15
 BED_E2_TAU_LINESTYLE: str = ":"
 BED_E2_CENSORED_MARKER: str = "o"
 BED_E2_PERCENT: float = 100.0
+
+# --- BED E1: map vs optimum, the (regret, R^2) plane (``visualization/bed_budget_readouts.py``) ----------------------
+#: Sub-folder of ``figures/`` of the E1 figure.
+BED_E1_DIR: str = "budget_readouts"
+#: Design -> (marker, legend name). Key: the acquisition type of an active design, the design name of any other. Colour is
+#: the reconstructor's; an open marker = the design was driven by the other model (cross reconstruction).
+BED_E1_DESIGNS: dict[str, tuple[str, str]] = {
+    "random": ("o", "random"),
+    "halton": ("h", "Halton"),
+    "one_factor": ("P", "one factor at a time"),
+    "watson_pairwise": ("X", "Watson pairwise"),
+    "max_variance": ("s", "max variance"),
+    "max_entropy": ("p", "max entropy"),
+    "eig": ("D", "EIG"),
+    "eig_mixture": ("D", "EIG"),
+    "ei": ("^", "EI"),
+    "ts_marginal": ("v", "TS (ts_marginal)"),
+    "ts_joint": ("<", "TS (ts_joint)"),
+}
+BED_E1_PANELS_PER_ROW: int = 3
+BED_E1_PANEL_ASPECT: float = 1.0
+BED_E1_MARKER_SIZE: float = 6.0
+BED_E1_PANEL_TITLE: str = "{n} queries"
+BED_E1_YLABEL: str = "$R^2$, all sites\n(median over channels)"
+#: The split-half reference: the half-A site means used as the reconstruction (what every trial a design may query knows).
+BED_E1_REFERENCE_MARKER: str = "*"
+BED_E1_REFERENCE_SIZE: float = 9.0
+BED_E1_REFERENCE_LABEL: str = "all half-A trials"
+BED_E1_CROSS_LABEL: str = "open: the other model's design"
+BED_E1_LEGEND_COLUMNS: int = 4
 
 # --- BED waveform curves (Hyp D, in-house sweep; ``visualization/bed_waveform_curves.py``, user 2026-12-02) ---------
 #: Sub-folder of ``figures/`` holding the surrogate-reconstructed screening views (one sub-folder per surrogate).

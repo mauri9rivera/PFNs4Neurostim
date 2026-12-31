@@ -17,7 +17,11 @@ cell, reconstructor) stores the per-step readouts. Both are cached through
 ``.../bed_reconstruction/``, so a design (EIG / IMSE are the expensive ones) is computed once and replayed by every
 reconstructor. A fixed design does not depend on the rep, so it has one cell per task. ``cross: true`` crosses every
 design with every reconstructor; ``false`` keeps each surrogate-driven design with its own model only (model-free and
-fixed designs still go to every reconstructor).
+fixed designs still go to every reconstructor); a **list of design names** crosses those designs only (E1).
+
+A design entry may carry ``device``: that design, and every reconstruction of it, then runs there instead of on the
+models' configured device (E1: new designs on the CPU next to cached GPU cells). It enters those cells' identities
+through the existing device fields; an entry without it keeps its identity.
 
 A config may be a thin overlay on another (``extends`` / ``append``, :func:`pfns4neurostim.config.load_extended_yaml`):
 the finetuning runs (``configs/experiment/finetuning/``) extend the plain ones with the TabPFN-2.5-RC row.
@@ -56,7 +60,7 @@ from ..evaluation.bed_logging import BED_LOG_MODES, configure_bed_logging, devic
 from ..evaluation.cache import CellStore, cell_key
 from ..models.fantasy import GP_CLOSED_FORM_ESTIMATOR, GP_CLOSED_FORM_UNUSED_PARAMS, uses_gp_closed_form
 from ..models.registry import GP_MLL_LEGACY_VERSION, MODEL_REGISTRY, build_surrogate, identity_params, model_version
-from ..seeding import rng_for, set_seed
+from ..seeding import rng_for, seed_for, set_seed
 
 __all__ = ["TASK_BUILDERS", "run_path", "BedReconstructionConfig", "DesignCell", "load_bed_reconstruction_config", "build_tasks",
            "select_tasks", "enumerate_cells", "run", "replot", "main"]
@@ -89,7 +93,14 @@ _DESIGN_KEYS: dict[str, set[str]] = {
     "active": {"name", "kind", "acquisition", "params", "models"},
     "fixed": {"name", "kind", "rule"},
     "level_greedy": {"name", "kind", "rule", "models"},   # E4 design-chosen levels (evaluation.reconstruction)
+    "ordered": {"name", "kind", "rule"},                  # response-blind rule with a query order (Halton)
 }
+#: Keys any design entry may add: ``device`` (module docstring).
+_DESIGN_OPTIONAL_KEYS: frozenset[str] = frozenset({"device"})
+#: Keys a scope may hold besides its required ones: a run without the block draws nothing for it.
+_OPTIONAL_KEYS: dict[str, set[str]] = {"figures": {"budget_readouts"}}
+#: Design kinds with a query order, scored at every prefix, hence with an AUC.
+_SEQUENTIAL_KINDS: tuple[str, ...] = ("active", "ordered")
 _TABLES: tuple[str, ...] = ("steps", "cells", "sequences", "held_out")
 #: Concurrent cache reads of :meth:`CellStore.prefetch` (``--read-workers``; 0 or 1 = serial). Reads are latency-bound
 #: on a cluster filesystem (~200 ms per file open measured on Narval scratch, 2026-11-27), so threads, not cores.
@@ -141,6 +152,11 @@ class BedReconstructionConfig:
         """Every configured fixed rule (also of designs not run: the held-out split protects them all)."""
         return [dict(d["rule"]) for d in self.raw["designs"] if d["kind"] == "fixed"]
 
+    def crosses(self, design: str) -> bool:
+        """Whether every reconstructor replays this design's sequences (``cross``: a boolean or a list of names)."""
+        cross = self.raw["cross"]
+        return cross if isinstance(cross, bool) else design in cross
+
 
 def _check_scopes(raw: dict[str, Any], path: str) -> None:
     """Raise on an unknown or missing key in any fixed scope."""
@@ -150,7 +166,7 @@ def _check_scopes(raw: dict[str, Any], path: str) -> None:
             node = node.get(part, {}) if isinstance(node, dict) else {}
         if not isinstance(node, dict):
             raise ValueError(f"{path}: {scope!r} must be a mapping.")
-        unknown, missing = set(node) - allowed, allowed - set(node)
+        unknown, missing = set(node) - allowed - _OPTIONAL_KEYS.get(scope, set()), allowed - set(node)
         if unknown:
             raise ValueError(f"{path}: unknown key(s) {sorted(unknown)} under {scope or 'top level'!r}.")
         if missing:
@@ -212,8 +228,8 @@ def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = 
         raise ValueError(f"{path}: tasks.select must be a mapping meta key -> list of values or null.")
     if raw["online_y_scaler"] not in RECON_Y_MODES:
         raise ValueError(f"{path}: online_y_scaler must be one of {list(RECON_Y_MODES)}.")
-    if not isinstance(raw["requery"], bool) or not isinstance(raw["cross"], bool):
-        raise ValueError(f"{path}: requery and cross must be booleans.")
+    if not isinstance(raw["requery"], bool) or not isinstance(raw["cross"], (bool, list)):
+        raise ValueError(f"{path}: requery must be a boolean, cross a boolean or a list of design names.")
     if not 1 <= int(raw["n_init"]) < int(raw["budget"]) or int(raw["n_reps"]) < 1:
         raise ValueError(f"{path}: need 1 <= n_init < budget and n_reps >= 1.")
     if not raw["reconstructors"] or not all(_is_known_reconstructor(r) for r in raw["reconstructors"]):
@@ -225,12 +241,24 @@ def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = 
     names = [d.get("name") for d in raw["designs"]]
     if len(set(names)) != len(names):
         raise ValueError(f"{path}: design names must be unique, got {names}.")
+    if isinstance(raw["cross"], list):
+        driven = {d.get("name") for d in raw["designs"] if d.get("models")}
+        if not raw["cross"] or not set(raw["cross"]) <= driven:
+            raise ValueError(f"{path}: cross {raw['cross']} must list designs that have design models "
+                             f"({sorted(driven)}); use false for none.")
     used_models: set[str] = {r for r in raw["reconstructors"] if r in MODEL_REGISTRY}
     for d in raw["designs"]:
         kind = d.get("kind")
-        if kind not in _DESIGN_KEYS or set(d) != _DESIGN_KEYS[kind]:
+        if kind not in _DESIGN_KEYS or set(d) - _DESIGN_OPTIONAL_KEYS != _DESIGN_KEYS[kind]:
             raise ValueError(f"{path}: design {d.get('name')!r} needs exactly the keys of its kind "
                              f"({ {k: sorted(v) for k, v in _DESIGN_KEYS.items()} }), got {sorted(d)}.")
+        if "device" in d and (not isinstance(d["device"], str) or not d["device"]):
+            raise ValueError(f"{path}: design {d['name']!r}: device must be a device name, got {d['device']!r}.")
+        if kind == "ordered":
+            rc.validate_ordered_rule(d["rule"], f"{path}: design {d['name']!r}")
+            if float(raw["held_out"]["fraction"]) != 0.0:
+                raise ValueError(f"{path}: design {d['name']!r} (ordered) needs held_out.fraction 0.")
+            continue
         if kind == "fixed":
             if d["rule"].get("name") not in rc.FIXED_RULES:
                 raise ValueError(f"{path}: design {d['name']!r}: unknown fixed rule; registered {sorted(rc.FIXED_RULES)}.")
@@ -265,6 +293,7 @@ def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = 
         raise ValueError(f"{path}: model_params for model(s) {sorted(extra)} that no design or reconstructor uses.")
     for m in used_models:
         _load_group("model", m)                                     # every used model has a config group
+    from .bed_budget_readouts import validate_budget_readouts  # noqa: PLC0415 - on demand
     from .bed_reconstruction_figures import (  # noqa: PLC0415 - on demand
         validate_elpd, validate_illustration, validate_queries_to_tau, validate_waveform)
 
@@ -273,6 +302,7 @@ def load_bed_reconstruction_config(path: str, overrides: Sequence[str] | None = 
     validate_waveform(raw["figures"]["waveform_curves"], path)
     validate_queries_to_tau(raw["figures"]["queries_to_tau"],
                             [f"{n}_{s}" for n in raw["readouts"]["names"] for s in rc.SITE_SETS], path)
+    validate_budget_readouts(raw["figures"].get("budget_readouts"), int(raw["n_init"]), int(raw["budget"]), path)
     if raw["figures"]["readout"] not in [f"{n}_{s}" for n in raw["readouts"]["names"] for s in rc.SITE_SETS]:
         raise ValueError(f"{path}: figures.readout must be a computed '<readout>_<set>' column.")
     excluded = list(raw["figures"]["curves_exclude"] or [])
@@ -348,12 +378,17 @@ def _model_params(cfg: BedReconstructionConfig, model: str) -> dict[str, Any]:
     return _raw_model_params(cfg.raw, model)
 
 
-def _build(cfg: BedReconstructionConfig, key: str) -> Any:
-    """Construct a fresh reconstructor / design surrogate (per-model ``device`` overrides the run's)."""
+def _cell_device(cfg: BedReconstructionConfig, model: str, design: Mapping[str, Any] | None = None) -> str:
+    """Device of a registry model: the design's own ``device`` (when a design is given), else the model's, else the run's."""
+    return (design or {}).get("device") or _model_params(cfg, model).get("device") or str(cfg.raw["device"])
+
+
+def _build(cfg: BedReconstructionConfig, key: str, design: Mapping[str, Any] | None = None) -> Any:
+    """Construct a fresh reconstructor / design surrogate on its device (:func:`_cell_device`)."""
     if key in rc.BASELINE_RECONSTRUCTORS:
         return rc.BASELINE_RECONSTRUCTORS[key][1]()
-    params = _model_params(cfg, key)
-    device = params.pop("device", None) or str(cfg.raw["device"])
+    device = _cell_device(cfg, key, design)
+    params = {k: v for k, v in _model_params(cfg, key).items() if k != "device"}
     return build_surrogate(key, device=device, **params)
 
 
@@ -421,16 +456,20 @@ def enumerate_cells(cfg: BedReconstructionConfig) -> list[tuple[DesignCell, list
         if d["kind"] == "fixed":
             out.append((DesignCell(d, None, None), recons))
             continue
+        if d["kind"] == "ordered":               # model-free; an unscrambled rule has one realisation, so one cell
+            reps = range(int(cfg.raw["n_reps"])) if d["rule"]["scramble"] else [None]
+            out.extend((DesignCell(d, None, rep), recons) for rep in reps)
+            continue
         if d["kind"] == "level_greedy":          # deterministic (fixed trial order, seeded models): one cell per model
             for model in d["models"]:
-                mine = recons if cfg.raw["cross"] else [r for r in recons if r == model
+                mine = recons if cfg.crosses(d["name"]) else [r for r in recons if r == model
                                                         or r in rc.BASELINE_RECONSTRUCTORS]
                 out.append((DesignCell(d, model, None), mine))
             continue
         for rep in range(int(cfg.raw["n_reps"])):
             for model in (d["models"] or [None]):
-                mine = recons if (cfg.raw["cross"] or model is None) else [r for r in recons if r == model
-                                                                          or r in rc.BASELINE_RECONSTRUCTORS]
+                mine = recons if (cfg.crosses(d["name"]) or model is None) else [r for r in recons if r == model
+                                                                                 or r in rc.BASELINE_RECONSTRUCTORS]
                 out.append((DesignCell(d, model, rep), mine))
     return out
 
@@ -448,12 +487,16 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
     if d["kind"] == "fixed":
         identity["rule"] = dict(d["rule"])
         return identity
+    if d["kind"] == "ordered":
+        identity.update({"rule": dict(d["rule"]), "budget": int(cfg.raw["budget"]), "n_init": int(cfg.raw["n_init"]),
+                         "rep": cell.rep})
+        return identity
     if d["kind"] == "level_greedy":
         params = _model_params(cfg, cell.model)
         identity.update({"rule": dict(d["rule"]), "design_model": cell.model,
                          "design_model_version": _bed_model_version(cell.model, params),
                          "design_model_params": _identity_params(cell.model, params),
-                         "device": params.get("device") or str(cfg.raw["device"]),
+                         "device": _cell_device(cfg, cell.model, d),
                          "online_y_scaler": cfg.raw["online_y_scaler"]})
         return identity
     identity.update({"acquisition": _identity_acquisition(d, cell.model), "budget": int(cfg.raw["budget"]),
@@ -462,12 +505,13 @@ def _design_identity(cfg: BedReconstructionConfig, task: ReconTask, split: rc.Ta
         params = _model_params(cfg, cell.model)
         identity.update({"design_model_version": _bed_model_version(cell.model, params),
                          "design_model_params": _identity_params(cell.model, params),
-                         "device": params.get("device") or str(cfg.raw["device"]),
+                         "device": _cell_device(cfg, cell.model, d),
                          "online_y_scaler": cfg.raw["online_y_scaler"]})
     return identity
 
 
-def _recon_identity(cfg: BedReconstructionConfig, design_identity: dict[str, Any], recon: str) -> dict[str, Any]:
+def _recon_identity(cfg: BedReconstructionConfig, design_identity: dict[str, Any], recon: str,
+                    design: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Everything that can change a reconstruction cell's readouts."""
     identity = {**design_identity, "experiment": _RECON_EXPERIMENT, "design_key": cell_key(design_identity),
                 "reconstructor": recon, "reconstructor_version": _version(cfg.raw, recon),
@@ -476,7 +520,7 @@ def _recon_identity(cfg: BedReconstructionConfig, design_identity: dict[str, Any
     if recon in MODEL_REGISTRY:
         params = _model_params(cfg, recon)
         identity["reconstructor_params"] = _identity_params(recon, params)
-        identity["recon_device"] = params.get("device") or str(cfg.raw["device"])
+        identity["recon_device"] = _cell_device(cfg, recon, design)
     return identity
 
 
@@ -486,13 +530,20 @@ def _run_design(cfg: BedReconstructionConfig, task: ReconTask, split: rc.TaskSpl
     d = cell.design
     if d["kind"] == "fixed":
         seq = rc.run_fixed_design(task, split, d["rule"], bool(cfg.raw["requery"]))
+    elif d["kind"] == "ordered":
+        seq = rc.run_ordered_design(task, split, d["rule"], budget=int(cfg.raw["budget"]), n_init=int(cfg.raw["n_init"]),
+                                    requery=bool(cfg.raw["requery"]),
+                                    rng=rng_for(task.task_id, "ordered", d["name"], cell.rep, base_seed=cfg.seed))
     elif d["kind"] == "level_greedy":
-        seq = rc.run_level_greedy_design(task, split, d["rule"], _build(cfg, cell.model), bool(cfg.raw["requery"]),
+        seq = rc.run_level_greedy_design(task, split, d["rule"], _build(cfg, cell.model, d), bool(cfg.raw["requery"]),
                                          str(cfg.raw["online_y_scaler"]))
     else:
         block = _acquisition_block(d)
         spec, params = build_acquisition(block["type"], block["params"], block["schedules"])
-        surrogate = _build(cfg, cell.model) if cell.model is not None else None
+        # TabPFN's Thompson draw samples from torch's global generator, not from rng_acq: seed it per cell, or the design
+        # would depend on which cells the process computed before it (lanes, resumed runs).
+        set_seed(seed_for(task.task_id, "design", d["name"], cell.model, cell.rep, base_seed=cfg.seed))
+        surrogate = _build(cfg, cell.model, d) if cell.model is not None else None
         seq = rc.run_active_design(
             task, split, surrogate, spec, params, budget=int(cfg.raw["budget"]), n_init=int(cfg.raw["n_init"]),
             requery=bool(cfg.raw["requery"]), online_y=str(cfg.raw["online_y_scaler"]),
@@ -503,10 +554,10 @@ def _run_design(cfg: BedReconstructionConfig, task: ReconTask, split: rc.TaskSpl
             {"sequence": seq.to_dict()})
 
 
-def _run_recon(cfg: BedReconstructionConfig, task: ReconTask, split: rc.TaskSplit, seq: rc.QuerySequence, recon: str
-               ) -> tuple[dict[str, Any], dict[str, Any]]:
+def _run_recon(cfg: BedReconstructionConfig, task: ReconTask, split: rc.TaskSplit, seq: rc.QuerySequence, recon: str,
+               design: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compute one reconstruction cell: ``(payload, trajectory)``, the per-step rows in the payload."""
-    rows = rc.reconstruct(task, split, seq, _build(cfg, recon), online_y=str(cfg.raw["online_y_scaler"]),
+    rows = rc.reconstruct(task, split, seq, _build(cfg, recon, design), online_y=str(cfg.raw["online_y_scaler"]),
                           readouts=list(cfg.raw["readouts"]["names"]),
                           min_sites=int(cfg.raw["readouts"]["min_sites"]))
     return {"rows": rows}, {}
@@ -530,7 +581,7 @@ def _cell_columns(task: ReconTask, split: rc.TaskSplit, cell: DesignCell, recon:
 
 
 def _summary(steps: list[dict[str, Any]], kind: str, readout_cols: Sequence[str]) -> dict[str, Any]:
-    """One cell's endpoint: AUC of each held-out readout (active only; NaN for a fixed design) and final readouts."""
+    """One cell's endpoint: AUC of each held-out readout (NaN for a fixed design, which has no order) and final readouts."""
     df = pd.DataFrame(steps)
     out: dict[str, Any] = {"n_queries_final": int(df["n_queries"].iloc[-1]),
                            "recon_fit_time_s": float(df["fit_time_s"].mean())}
@@ -541,7 +592,7 @@ def _summary(steps: list[dict[str, Any]], kind: str, readout_cols: Sequence[str]
         # A secondary set can be empty at some prefixes (``unqueried`` once every pool site was queried under requery):
         # its AUC is then NaN. The primary set (every site) is never empty, so its AUC fails fast on a non-finite error.
         defined = set_name == rc.PRIMARY_SITE_SET or bool(np.isfinite(df[col]).all()) if col in df.columns else False
-        if kind == "active" and col in df.columns and defined:
+        if kind in _SEQUENTIAL_KINDS and col in df.columns and defined:
             out[f"auc_{col}"] = rc.normalised_auc(df["n_queries"], df[col])
         else:
             out[f"auc_{col}"] = float("nan")              # a fixed design has no query order (module docstring)
@@ -573,7 +624,7 @@ def _cell_requests(cfg: BedReconstructionConfig, tasks: Sequence[ReconTask],
         for cell, recons in plan:
             d_id = _design_identity(cfg, task, split, cell)
             requests.append((task.dataset, _DESIGN_EXPERIMENT, d_id))
-            requests.extend((task.dataset, _RECON_EXPERIMENT, _recon_identity(cfg, d_id, r)) for r in recons)
+            requests.extend((task.dataset, _RECON_EXPERIMENT, _recon_identity(cfg, d_id, r, cell.design)) for r in recons)
     return requests
 
 
@@ -632,10 +683,10 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
                                  "trial": seq.trial_indices[q], "value": seq.values[q], "is_init": q < seq.n_init,
                                  **{a: float(task.X_sites[seq.site_indices[q], j]) for j, a in enumerate(task.axes)}})
             for recon in recons:
-                r_id = _recon_identity(cfg, d_id, recon)
+                r_id = _recon_identity(cfg, d_id, recon, cell.design)
                 r_hit = store.run(task.dataset, _RECON_EXPERIMENT, r_id,
                                   f"{task.task_id} {cell.label} rep={cell.rep} -> {recon}",
-                                  lambda: _run_recon(cfg, task, split, seq, recon))
+                                  lambda: _run_recon(cfg, task, split, seq, recon, cell.design))
                 if r_hit is None:
                     continue
                 cols = _cell_columns(task, split, cell, recon, cfg)
@@ -680,7 +731,8 @@ def run(cfg: BedReconstructionConfig, store: CellStore | None = None, *, shard: 
 
 def replot(run_dir: str, illustration: dict[str, Any] | None = None,
            fit_summary: dict[str, Any] | None = None, elpd: dict[str, Any] | None = None,
-           waveform: dict[str, Any] | None = None, queries_to_tau: dict[str, Any] | None = None) -> list[str]:
+           waveform: dict[str, Any] | None = None, queries_to_tau: dict[str, Any] | None = None,
+           budget_readouts: dict[str, Any] | None = None) -> list[str]:
     """Rebuild the figures from a run's ``tables/`` and ``config.yaml``.
 
     Args:
@@ -695,12 +747,15 @@ def replot(run_dir: str, illustration: dict[str, Any] | None = None,
             block; none = no waveform-curve tables or figures.
         queries_to_tau: ``figures.queries_to_tau`` block (E2: queries to a reconstruction threshold); default the run's
             own block; none = no E2 tables or figures.
+        budget_readouts: ``figures.budget_readouts`` block (E1: R^2, region R^2 and regret at declared query counts);
+            default the run's own block; none = no E1 tables or figure.
 
     Returns:
         Written figure paths (and the illustrations' ``candidates.csv``).
     """
     from ..visualization import bed_reconstruction as viz  # noqa: PLC0415 - matplotlib on demand
     from ..visualization import style  # noqa: PLC0415
+    from .bed_budget_readouts import write_budget_readouts  # noqa: PLC0415
     from .bed_reconstruction_figures import (  # noqa: PLC0415
         write_elpd, write_illustrations, write_queries_to_tau, write_waveform_curves)
 
@@ -739,6 +794,8 @@ def replot(run_dir: str, illustration: dict[str, Any] | None = None,
     written += write_waveform_curves(run_dir, resolved, waveform_block, formats)
     e2_block = queries_to_tau if queries_to_tau is not None else resolved["figures"].get("queries_to_tau")
     written += write_queries_to_tau(run_dir, e2_block, formats)
+    e1_block = budget_readouts if budget_readouts is not None else resolved["figures"].get("budget_readouts")
+    written += write_budget_readouts(run_dir, resolved, e1_block, formats)
     block = illustration if illustration is not None else resolved["figures"].get("illustration")
     return written + write_illustrations(run_dir, resolved, block, formats)
 
@@ -775,7 +832,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.replot:
         for path in replot(cfg.run_dir, cfg.raw["figures"]["illustration"], cfg.raw["figures"]["fit_summary"],
                            cfg.raw["figures"]["elpd"], cfg.raw["figures"]["waveform_curves"],
-                           cfg.raw["figures"]["queries_to_tau"]):
+                           cfg.raw["figures"]["queries_to_tau"], cfg.raw["figures"].get("budget_readouts")):
             print(path)
         return 0
     store = CellStore(str(cfg.raw["cells_root"]), enabled=not args.no_cache, only_cached=args.only_cached)
