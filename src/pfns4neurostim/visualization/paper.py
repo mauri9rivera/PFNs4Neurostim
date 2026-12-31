@@ -290,17 +290,18 @@ def draw_loo_elpd(ax: Any, table: pd.DataFrame, *, order: Sequence[str], title: 
     Args:
         ax: Target axes.
         table: :func:`~pfns4neurostim.evaluation.loo_elpd.summarise_loo` rows.
-        order: Models from top to bottom; exactly those of ``table``.
+        order: Models from top to bottom, all of ``table``'s; one that ``table`` lacks keeps its row, empty.
         title: Dataset name; the pulse and curve counts are added.
         model_labels: Write the model names on the y axis (off for the panels right of the first, which share its order).
 
     Raises:
-        ValueError: If ``order`` and ``table`` do not hold the same models.
+        ValueError: If ``table`` holds a model that ``order`` lacks.
     """
-    if sorted(order) != sorted(table["model"]):
+    if not set(table["model"]) <= set(order):
         raise ValueError(f"draw_loo_elpd: order {list(order)} does not match the models {list(table['model'])}.")
-    ranked = table.set_index("model").loc[list(order)[::-1]].reset_index()                   # bottom to top
-    y = np.arange(len(ranked), dtype=float)                                                 # [M]
+    slots = list(order)[::-1]                                                               # bottom to top
+    ranked = table.set_index("model").loc[[m for m in slots if m in set(table["model"])]].reset_index()
+    y = np.array([slots.index(m) for m in ranked["model"]], dtype=float)                     # [M]
     best = float(ranked["elpd"].max())
     ax.axvline(best, color=S.OUTLINE_COLOR, linestyle="--", linewidth=S.REFERENCE_LINE_WIDTH, zorder=1)
     common = dict(markersize=S.MARKER_SIZE + 1, linestyle="none", linewidth=S.LINE_WIDTH, capsize=0)
@@ -313,9 +314,9 @@ def draw_loo_elpd(ax: Any, table: pd.DataFrame, *, order: Sequence[str], title: 
             ax.errorbar([best + row.delta], [yi + S.PAPER_LOO_DELTA_OFFSET], xerr=[row.delta_se], color=color, **triangle)
     for style_kw, key in ((circle, "elpd"), (triangle, "delta")):                            # model-neutral legend entries
         ax.errorbar([], [], xerr=[], color=S.OUTLINE_COLOR, label=S.PAPER_LOO_LEGEND[key], **style_kw)
-    ax.set_yticks(y)
-    ax.set_yticklabels([S.PAPER_LOO_LABELS.get(m, S.model_label(m)) if model_labels else "" for m in ranked["model"]])
-    ax.set_ylim(-S.PAPER_LOO_YLIM_PAD[0], len(ranked) - 1 + S.PAPER_LOO_YLIM_PAD[1])
+    ax.set_yticks(np.arange(len(slots), dtype=float))
+    ax.set_yticklabels([S.PAPER_LOO_LABELS.get(m, S.model_label(m)) if model_labels else "" for m in slots])
+    ax.set_ylim(-S.PAPER_LOO_YLIM_PAD[0], len(slots) - 1 + S.PAPER_LOO_YLIM_PAD[1])
     ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(S.PAPER_LOO_X_TICKS))
     ax.set_title(S.PAPER_LOO_TITLE.format(title=title, pulses=int(ranked["n_pulses"].iloc[0]),
                                           curves=int(ranked["n_curves"].iloc[0])), fontsize=S.FONT_SIZES["title"])

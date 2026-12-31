@@ -158,6 +158,12 @@ def test_draw_loo_elpd_draws_absolute_sums_in_the_given_order(ax) -> None:
     assert [t.get_text() for t in ax.get_yticklabels()] == ["", ""] and len(ax.get_yticks()) == 2
 
 
+def test_draw_loo_elpd_keeps_an_empty_row_for_a_model_without_scores(ax) -> None:
+    table = pd.DataFrame({"model": [PFN], "n_pulses": 10, "n_curves": 1, "elpd": [5.0], "se": [1.0], "delta": [0.0], "delta_se": [0.0]})
+    P.draw_loo_elpd(ax, table, order=[PFN, GP], title="Set")
+    assert float(ax.containers[0][0].get_ydata(orig=False)[0]) == 1.0 and len(ax.get_yticks()) == 2
+
+
 # ── draw_interaction_curves ───────────────────────────────────────────────────
 
 def _grid_pairs(axes: tuple[str, str] = ("current", "pw")) -> pd.DataFrame:

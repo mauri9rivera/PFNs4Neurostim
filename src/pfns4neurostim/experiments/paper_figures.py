@@ -338,6 +338,19 @@ def read_loo(block: Mapping[str, Any], dataset: str, models: Sequence[str]) -> d
     return out
 
 
+def loo_models(block: Mapping[str, Any], dataset: str, models: Sequence[str], datasets: Sequence[str]) -> list[str]:
+    """The models scored on one dataset: ``block["only"]`` (model -> dataset keys) limits a model to some datasets.
+
+    Raises:
+        ValueError: If ``only`` names an unknown model or dataset.
+    """
+    only = {str(m): [str(k) for k in keys] for m, keys in dict(block.get("only") or {}).items()}
+    unknown = (set(only) - set(models)) | {k for keys in only.values() for k in keys if k not in datasets}
+    if unknown:
+        raise ValueError(f"elpd.only: unknown model(s) or dataset(s) {sorted(unknown)}.")
+    return [m for m in models if m not in only or dataset in only[m]]
+
+
 def _draw_examples(container: Any, axes: Sequence[Any], cfg: Mapping[str, Any], steps: pd.DataFrame,
                    dataset: Mapping[str, Any]) -> None:
     """Row 1: the config's example curve refitted by every model on the same first ``t`` random pulses."""
@@ -400,7 +413,8 @@ def render_recruitment_surrogates(cfg: dict[str, Any], out_dir: str) -> list[str
         steps = steps[(steps["design"] == design) & steps["reconstructor"].isin(models)]
         if str(d["key"]) == str(cfg["examples"]["dataset"]):
             _draw_examples(rows[0], top, cfg, steps, d)
-        table = summarise_loo(read_loo(cfg["elpd"], str(d["key"]), models), models)
+        scored = loo_models(cfg["elpd"], str(d["key"]), models, [str(x["key"]) for x in datasets])
+        table = summarise_loo(read_loo(cfg["elpd"], str(d["key"]), scored), scored)
         print(f"[paper_figures] {d['key']} leave-one-out ELPD\n{table.round(1).to_string(index=False)}", flush=True)
         P.draw_loo_elpd(mid[j], table, order=cfg["elpd"]["order"], title=str(d["title"]), model_labels=j == 0)
         shown = steps[steps["n_queries"] >= steps["reconstructor"].map(first).fillna(0)]

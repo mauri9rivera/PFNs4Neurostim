@@ -284,6 +284,16 @@ def test_largest_gap_count_takes_the_largest_median_gap_over_curves() -> None:
         pf.largest_gap_count(pd.DataFrame(rows), "random", "r2_all", {**gap, "min_queries": 50})
 
 
+def test_loo_models_limits_a_model_to_its_datasets() -> None:
+    block = {"only": {"rl": ["a"]}}
+    assert pf.loo_models(block, "a", ["rl", "gp"], ["a", "b"]) == ["rl", "gp"]
+    assert pf.loo_models(block, "b", ["rl", "gp"], ["a", "b"]) == ["gp"]
+    assert pf.loo_models({}, "b", ["rl", "gp"], ["a", "b"]) == ["rl", "gp"]
+    for bad in ({"rl": ["c"]}, {"xx": ["a"]}):
+        with pytest.raises(ValueError, match="unknown"):
+            pf.loo_models({"only": bad}, "a", ["rl", "gp"], ["a", "b"])
+
+
 def test_read_loo_stacks_shards_maps_names_and_fails_when_absent(tmp_path: Path) -> None:
     (tmp_path / "d").mkdir()
     for name in ("gp.0of2", "gp.1of2", "hier"):

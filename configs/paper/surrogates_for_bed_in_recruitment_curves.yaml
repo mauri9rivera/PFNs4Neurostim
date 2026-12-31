@@ -20,7 +20,8 @@
 # Row 2: leave-one-out ELPD summed over every pulse of the dataset, absolute, as Fig. 3e-g: circle = ELPD, bar = its SE, triangle =
 #   difference from the best model with its SE (scripts/bed_loo_elpd.py, configs/experiment/bed_loo_elpd.yaml). hbMEP rat = the
 #   paper's own 900 curves / 46,056 pulses. TabPFN-2.5, its finetuned version and GP-MLL: exact, one refit per pulse, one curve
-#   at a time. Rectified-logistic: hbMEP's hierarchical Bayesian model, all curves jointly, PSIS-LOO.
+#   at a time. Rectified-logistic: hbMEP's hierarchical Bayesian model, all curves jointly, PSIS-LOO, and
+#   on the two hbMEP datasets only (user, 2026-12-31); its row is empty on NINDS.
 #   Per-pulse scores are floored at -20 nats on the range-normalised scale (rule of 2026-12-05): TabPFN's far-tail bars hold
 #   exactly zero mass, so its unfloored sum would be -inf on three datasets. The paper has no floor.
 # Row 3: R^2 over all sites against queries on the shared random design, median over curves (no band: user, 2026-12-30; repetitions averaged per
@@ -48,6 +49,7 @@ elpd:
   dir: output/bed/loo-elpd
   model_dirs: {tabpfn_v2_5_rcft: output/bed/finetuning/recruitment-prior/b80399de514d/lr_1.0e-5_params/loo-elpd}
   order: [hbmep_rectified_logistic, tabpfn_v2_5, tabpfn_v2_5_rcft, gp_mll]   # top to bottom, same in every panel (user, 2026-12-27)
+  only: {hbmep_rectified_logistic: [hbmep_rat, hbmep_tms]}
   files: {hbmep_rectified_logistic: hbmep_bayes_rectified_logistic}   # the row 2 fit of this model is the hierarchical one
 r2: {readout: r2_all, band: false, ylim: [0.4, 1.0], first_query: {hbmep_rectified_logistic: 8}}
 datasets:
