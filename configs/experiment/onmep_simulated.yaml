@@ -5,13 +5,13 @@
 # Every value carries its source. "UNSTATED" = the paper gives no value; the one here is our choice, with its reason.
 # No Gaussian process and no acquisition optimiser appear in the method (grid argmax).
 #
-#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/finetuning/onmep_simulated.yaml
+#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/onmep_simulated.yaml
 # (pfns4neurostim-hbmep environment, from the repository root; --set key=value, --subjects START:STOP to split a run)
 experiment: onmep_benchmark
 protocol: simulated
 seed: 42                                  # UNSTATED; repository default
 data_root: ./data
-output_root: output/bed/finetuning/onmep-benchmark
+output_root: output/bed/onmep-benchmark   # a comparator, not finetuning (moved 2026-12-17)
 condition: simulated
 tag: baseline
 runtime:

@@ -18,7 +18,7 @@ from pfns4neurostim.data.bed_tasks import ReconTask
 from pfns4neurostim.experiments import onmep_benchmark as ob
 from pfns4neurostim.models.baselines import onmep as om
 
-CONFIG = os.path.join(os.path.dirname(__file__), "..", "..", "configs", "experiment", "finetuning", "onmep_{}.yaml")
+CONFIG = os.path.join(os.path.dirname(__file__), "..", "..", "configs", "experiment", "onmep_{}.yaml")
 TRUTH = {"a": 40.0, "b": 0.15, "g": 0.01, "h": 2.0, "v": 1.0, "c1": 0.05, "c2": 0.05}
 X = np.array([0.0, 0.5, 1.0, 2.0])                                                  # [M] linear-Gaussian design points
 NOISE, SD_T, SD_U, RHO = 0.5, 1.0, 0.8, 0.6

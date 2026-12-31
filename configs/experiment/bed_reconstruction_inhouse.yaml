@@ -1,3 +1,9 @@
+# 2026-12-16 (user): E2 declared for this dataset, with a per-channel RELATIVE threshold: tau = 0.9 x each EMG channel's
+#   split-half ceiling (tasks' meta split_half_r2, column split_half_r2 of cells.csv; figures.queries_to_tau.tau_relative_to),
+#   i.e. the queries until all-site R^2 >= 0.9 x ceiling_channel. EXPLORATORY and chosen AFTER the final R^2 values had been
+#   read (as every threshold of this study; the sweep grid is relative too, 0.5-1.0 x ceiling). The per-task absolute
+#   threshold is recorded in the `threshold` column of tables/e2_queries_to_tau.csv. One subject (rCer1.5), so the
+#   result is descriptive. A channel whose ceiling were undefined or <= 0 would raise (never dropped silently).
 # 2026-12-16 (user): IMSE and EPIG are dropped from the BED comparison, for every model. The candidates are EIG,
 #   max-variance and max-entropy. Their designs stay listed below only so that this run can be reassembled.
 # Amended 2026-12-01 (user): one merged run per task, tag baseline (was criteria): every design, the BED criteria
@@ -127,4 +133,11 @@ figures:
     #   step as refit_gap in tables/waveform_errors.csv
     device: cpu
     workers: 4
-  queries_to_tau: null                   # E2 queries to R^2 >= tau (declared per dataset; NINDS 2026-12-04)
+  queries_to_tau:                        # E2 (user, 2026-12-16; header): queries to R^2 >= tau x each channel's split-half ceiling
+    readout: r2_all
+    tau: 0.9                             # a FRACTION of the ceiling here (tau_relative_to), not an absolute R^2
+    tau_relative_to: split_half_r2       # cells.csv column: R^2 of half-A site means predicting half-B means, per channel
+    tau_grid: [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0]   # sensitivity, fractions of the ceiling (secondary figure)
+    best_by: auc_rmse_norm_all           # each surrogate's best own design: lowest median AUC of all-site nRMSE
+    lower_is_better: true
+    references: [random]                 # each surrogate also on the shared random design (lighter lines)

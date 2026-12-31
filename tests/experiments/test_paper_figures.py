@@ -237,6 +237,12 @@ def test_declared_tau_reads_the_experiment_configs_block(tmp_path: Path) -> None
     assert pf.declared_tau(path, "r2_all") == 0.8
 
 
+def test_declared_tau_is_none_for_a_relative_threshold(tmp_path: Path) -> None:
+    """A per-task relative tau (2026-12-16) is no single absolute line: the paper panel shows the placeholder."""
+    block = {"readout": "r2_all", "tau": 0.9, "tau_relative_to": "split_half_r2"}
+    assert pf.declared_tau(_write(tmp_path / "e.yaml", {"figures": {"queries_to_tau": block}}), "r2_all") is None
+
+
 @pytest.mark.parametrize("raw", [{"figures": {"queries_to_tau": None}}, {"figures": None}, {}])
 def test_declared_tau_is_none_when_the_config_declares_none(tmp_path: Path, raw: dict[str, Any]) -> None:
     assert pf.declared_tau(_write(tmp_path / "e.yaml", raw), "r2_all") is None

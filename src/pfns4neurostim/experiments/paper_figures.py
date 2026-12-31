@@ -334,7 +334,10 @@ def declared_tau(config_path: str | None, readout: str) -> float | None:
         readout: The readout this figure scores; must be the one the config declares.
 
     Returns:
-        ``tau``, or None when the config has no ``queries_to_tau`` block (E2 not declared for that dataset).
+        ``tau``, or None when the config has no ``queries_to_tau`` block (E2 not declared for that dataset). Also None
+        when the block declares a per-task *relative* threshold (``tau_relative_to``, 2026-12-16): the paper reach
+        panel draws one absolute tau for all tasks, so it shows the "not declared" placeholder for such a dataset
+        instead of a wrong absolute line (relative reach is read from the run's ``tables/e2_*.csv``).
 
     Raises:
         ValueError: If the declared readout differs from ``readout``.
@@ -348,6 +351,8 @@ def declared_tau(config_path: str | None, readout: str) -> float | None:
         return None
     if str(block["readout"]) != readout:
         raise ValueError(f"{config_path}: E2 readout {block['readout']!r} is not {readout!r}.")
+    if block.get("tau_relative_to") is not None:
+        return None
     return float(block["tau"])
 
 

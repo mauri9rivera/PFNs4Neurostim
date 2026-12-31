@@ -527,6 +527,32 @@ def test_runner_writes_queries_to_tau(tmp_path: Any, toy_builder: None) -> None:
             br.load_bed_reconstruction_config(_config(tmp_path, [], None, None, bad))
 
 
+def toy_ceiling_tasks(data_root: str) -> list[ReconTask]:
+    """``TASK_BUILDERS`` entry: the toy tasks, each with a split-half ceiling in its meta (0.8 and 0.5)."""
+    out = []
+    for task, ceiling in zip(toy_tasks(data_root), ("0.8000", "0.5000")):
+        out.append(dataclasses.replace(task, meta={**task.meta, "split_half_r2": ceiling}))
+    return out
+
+
+def test_runner_writes_relative_queries_to_tau(tmp_path: Any, toy_builder: None,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """``tau_relative_to``: the cells table records each task's absolute threshold = tau x its ceiling column."""
+    e2 = {"readout": "r2_all", "tau": 0.5, "tau_relative_to": "split_half_r2", "tau_grid": [0.2, 0.5, 0.8],
+          "best_by": "auc_rmse_norm_all", "lower_is_better": True, "references": ["random"]}
+    with pytest.raises(KeyError, match="split_half_r2"):                  # the plain toy tasks carry no ceiling column
+        br.run(br.load_bed_reconstruction_config(_config(tmp_path, [], None, None, e2)))
+    for bad in ({**e2, "tau_relative_to": 3}, {**e2, "unknown_key": 1}):
+        with pytest.raises(ValueError):
+            br.load_bed_reconstruction_config(_config(tmp_path, [], None, None, bad))
+    monkeypatch.setitem(br.TASK_BUILDERS, "toy", f"{__name__}:toy_ceiling_tasks")
+    run_dir = br.run(br.load_bed_reconstruction_config(_config(tmp_path, [], None, None, e2)))
+    q = pd.read_csv(os.path.join(run_dir, "tables", brf.E2_CELLS_TABLE))
+    assert q.groupby("task_id")["threshold"].first().to_dict() == pytest.approx({"toy/a2": 0.4, "toy/b1": 0.25})
+    sweep = pd.read_csv(os.path.join(run_dir, "tables", brf.E2_SWEEP_TABLE))
+    assert sweep["relative"].all() and set(sweep["tau"]) == {0.2, 0.5, 0.8}
+
+
 # ---------------------------------------------------------------------------
 # hbMEP-paper style (user, 2026-12-09): queried / unqueried split, example selection, optional block keys, preview folder
 # ---------------------------------------------------------------------------

@@ -1135,9 +1135,12 @@ def write_waveform_curves(run_dir: str, resolved: Mapping[str, Any], block: Mapp
 # ---------------------------------------------------------------------------
 # E2: queries to a reconstruction threshold (user, 2026-12-04)
 # ---------------------------------------------------------------------------
-#: Keys of the ``figures.queries_to_tau`` block (all required).
+#: Keys of the ``figures.queries_to_tau`` block (all required), and the optional ones. ``tau_relative_to`` (user,
+#: 2026-12-16) names a task-level column of ``cells.csv`` (e.g. ``split_half_r2``): ``tau`` and ``tau_grid`` are then
+#: fractions of each task's value of it (threshold of task i = tau * column_i); absent or null = absolute thresholds.
 QUERIES_TO_TAU_KEYS: frozenset[str] = frozenset({
     "readout", "tau", "tau_grid", "best_by", "lower_is_better", "references"})
+QUERIES_TO_TAU_OPTIONAL_KEYS: frozenset[str] = frozenset({"tau_relative_to"})
 #: Derived tables under ``tables/``: every cell at the declared tau, the tau sweep of the drawn systems, the systems.
 E2_CELLS_TABLE: str = "e2_queries_to_tau.csv"
 E2_SWEEP_TABLE: str = "e2_tau_sweep.csv"
@@ -1160,7 +1163,8 @@ def validate_queries_to_tau(block: Mapping[str, Any] | None, readouts: Sequence[
         return
     if not isinstance(block, Mapping):
         raise ValueError(f"{where}: figures.queries_to_tau must be a mapping or null.")
-    unknown, missing = set(block) - QUERIES_TO_TAU_KEYS, QUERIES_TO_TAU_KEYS - set(block)
+    unknown = set(block) - QUERIES_TO_TAU_KEYS - QUERIES_TO_TAU_OPTIONAL_KEYS
+    missing = QUERIES_TO_TAU_KEYS - set(block)
     if unknown or missing:
         raise ValueError(f"{where}: figures.queries_to_tau unknown key(s) {sorted(unknown)}, missing {sorted(missing)}.")
     if block["readout"] not in readouts:
@@ -1174,6 +1178,9 @@ def validate_queries_to_tau(block: Mapping[str, Any] | None, readouts: Sequence[
         raise ValueError(f"{where}: figures.queries_to_tau needs best_by (a cells.csv column) and lower_is_better.")
     if not all(isinstance(r, str) for r in (block["references"] or [])):
         raise ValueError(f"{where}: figures.queries_to_tau.references must list design labels.")
+    rel = block.get("tau_relative_to")
+    if rel is not None and not isinstance(rel, str):
+        raise ValueError(f"{where}: figures.queries_to_tau.tau_relative_to must be a cells.csv column name or null.")
 
 
 def write_queries_to_tau(run_dir: str, block: Mapping[str, Any] | None, formats: Sequence[str]) -> list[str]:
@@ -1183,6 +1190,10 @@ def write_queries_to_tau(run_dir: str, block: Mapping[str, Any] | None, formats:
     design table), :data:`E2_SYSTEMS_TABLE` (the drawn systems and the selection), :data:`E2_SWEEP_TABLE` (the tau sweep
     of the drawn systems). Figures (``figures/<style.BED_E2_DIR>/``): ``reach_tau<tau>`` (share reached by each query
     count) and ``tau_sensitivity`` (the sweep, secondary; user 2026-12-04). The observed mean is never drawn.
+
+    With ``tau_relative_to`` the threshold of each task is ``tau`` times that column of ``cells.csv`` (per-task ceiling,
+    :func:`~pfns4neurostim.analysis.bed_threshold.task_ceilings`, which raises on an undefined or non-positive one); the
+    absolute threshold used is the ``threshold`` column of :data:`E2_CELLS_TABLE`, and the sweep grid is relative too.
 
     Args:
         run_dir: Run directory.
@@ -1205,10 +1216,15 @@ def write_queries_to_tau(run_dir: str, block: Mapping[str, Any] | None, formats:
     best = best_designs(drawn, str(block["best_by"]), bool(block["lower_is_better"]))
     systems = bt.system_cells(cells, best, list(block["references"] or []))
     tdir = os.path.join(run_dir, "tables")
-    q_all = bt.queries_to_threshold(steps, readout, tau)
+    relative_to = block.get("tau_relative_to")
+    scale = None if relative_to is None else bt.task_ceilings(cells, str(relative_to))   # {task_id: ceiling}
+    if scale is not None:
+        print(f"[bed_reconstruction] E2 threshold = {tau:g} x {relative_to}; ceilings "
+              f"{ {t: round(v, 4) for t, v in scale.items()} }", flush=True)
+    q_all = bt.queries_to_threshold(steps, readout, tau, scale)
     meta = cells[list(bt.CELL_KEYS) + [c for c in ("design", "design_model", "design_kind") if c in cells]]
     q_all = q_all.merge(meta.drop_duplicates(list(bt.CELL_KEYS)), on=list(bt.CELL_KEYS), how="left")
-    sweep = bt.tau_sweep(steps, systems, readout, [float(t) for t in block["tau_grid"]])
+    sweep = bt.tau_sweep(steps, systems, readout, [float(t) for t in block["tau_grid"]], scale)
     paths = [os.path.join(tdir, f) for f in (E2_CELLS_TABLE, E2_SYSTEMS_TABLE, E2_SWEEP_TABLE)]
     q_all.to_csv(paths[0], index=False)
     systems.merge(best[["reconstructor", "design_label", "metric", "median", "runner_up", "runner_up_median"]],
@@ -1222,8 +1238,8 @@ def write_queries_to_tau(run_dir: str, block: Mapping[str, Any] | None, formats:
     share = bt.reach_share(q_sys, range(int(steps["n_queries"].min()), budget + 1))
     label = style.axis_label(readout).replace("\n", " ")
     fmt = tuple(formats)
-    paths += style.save_figure(tviz.plot_threshold_reach(share, systems, tau, label), edir, f"reach_tau{tau:g}",
+    paths += style.save_figure(tviz.plot_threshold_reach(share, systems, tau, label, relative_to), edir, f"reach_tau{tau:g}",
                                formats=fmt)
-    paths += style.save_figure(tviz.plot_tau_sensitivity(sweep, systems, tau, label, budget), edir,
+    paths += style.save_figure(tviz.plot_tau_sensitivity(sweep, systems, tau, label, budget, relative_to), edir,
                                "tau_sensitivity", formats=fmt)
     return paths

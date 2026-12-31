@@ -10,10 +10,10 @@
 #   * no ML-PEST (its 50 uV cutoff has no meaning for rat EMG areas) and no true curve: R2, nRMSE and log density instead.
 # The outlier mixture is what the paper uses on real data (Results 2.5, Supp Fig S4).
 #
-#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/finetuning/onmep_pool_hbmep_bipolar.yaml
+#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/onmep_pool_hbmep_bipolar.yaml
 extends: onmep_simulated.yaml
 protocol: pool
-condition: hbmep-rat-bipolar
+condition: hbmep_rat/bipolar     # <dataset>/<condition>, as output/bed/bed-reconstruction (2026-12-17)
 model:
   mixture: {q_max: 0.05, outlier_scale: 10.0}   # Supp Fig S4: q ~ Uniform(0, 0.05), outlier normal+(10)
   y_rule: observed_max

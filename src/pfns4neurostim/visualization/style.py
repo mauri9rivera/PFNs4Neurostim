@@ -1615,6 +1615,12 @@ BED_E2_MEDIAN_YLABEL: str = "Median queries to tau\n(IQR band; open = not reache
 BED_E2_CENSORED_YLABEL: str = "Cells not reached\nwithin the budget (%)"
 BED_E2_TAU_XLABEL: str = "Threshold tau ({readout})"
 BED_E2_LEGEND: str = "{model} | {design}"
+#: Relative thresholds (``figures.queries_to_tau.tau_relative_to``): the threshold is ``tau`` x a per-task ceiling.
+BED_E2_REACH_TITLE_RELATIVE: str = "{readout} >= {tau:g} x {ceiling}: share of cells reached by each query count"
+BED_E2_SWEEP_TITLE_RELATIVE: str = ("Sensitivity to the threshold: queries to {readout} >= tau x {ceiling} "
+                                    "(declared tau = {tau:g})")
+BED_E2_TAU_XLABEL_RELATIVE: str = "Threshold tau (fraction of {ceiling}; {readout})"
+BED_E2_CEILING_NAMES: dict[str, str] = {"split_half_r2": "split-half ceiling"}
 #: A reference system (each surrogate on a reference design, e.g. random) is drawn lighter and thinner.
 BED_E2_REFERENCE_ALPHA: float = 0.45
 BED_E2_REFERENCE_WIDTH: float = 0.7

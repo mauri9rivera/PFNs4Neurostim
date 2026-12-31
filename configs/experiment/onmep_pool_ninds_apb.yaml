@@ -6,9 +6,9 @@
 # read 2026-12-15) states an amplifier gain of 1000, so 1 V recorded = 1 mV of EMG. Task maxima 2.3 / 6.6 / 9.3 mV (min /
 # median / max over 19 tasks).
 #
-#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/finetuning/onmep_pool_ninds_apb.yaml
+#   python -m pfns4neurostim onmep_benchmark --config configs/experiment/onmep_pool_ninds_apb.yaml
 extends: onmep_pool_hbmep_bipolar.yaml
-condition: ninds-tms-apb
+condition: ninds_tms/apb         # <dataset>/<condition>, as output/bed/bed-reconstruction (2026-12-17)
 model:
   y_rule: identity
 pool:

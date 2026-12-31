@@ -67,6 +67,7 @@ TASK_BUILDERS: dict[str, str] = {
     "sparc9": "pfns4neurostim.data.bed_tasks_sparc9:build_sparc9_tasks",
     "ninds_tms": "pfns4neurostim.data.bed_tasks_ninds:build_ninds_from_screening",
     "hbmep_rat": "pfns4neurostim.data.bed_tasks_hbmep:build_hbmep_from_screening",
+    "hbmep_tms": "pfns4neurostim.data.bed_tasks_hbmep_tms:build_hbmep_tms_from_screening",
     "inhouse_7x7x7x10": "pfns4neurostim.data.bed_tasks_inhouse:build_inhouse_from_screening",
 }
 #: ``tasks.select`` key matched against :attr:`ReconTask.task_id` instead of a ``meta`` entry (2026-11-30), so a config

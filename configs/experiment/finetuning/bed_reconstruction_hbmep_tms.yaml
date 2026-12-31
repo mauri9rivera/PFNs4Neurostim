@@ -1,0 +1,8 @@
+# hbMEP human TMS with the finetuned TabPFN-2.5 row (TabPFN-2.5-RC); a thin overlay on the plain config.
+extends: ../bed_reconstruction_hbmep_tms.yaml
+output_root: output/bed/finetuning/bed-reconstruction
+model_params:
+  tabpfn_v2_5_rcft: {device: cuda, checkpoint: output/bed/finetuning/recruitment-prior/759e57389c38/lr_1.0e-5/best.ckpt}
+append:
+  reconstructors: [tabpfn_v2_5_rcft]
+  figures.fit_summary.paired_against: [tabpfn_v2_5_rcft]

@@ -1,0 +1,25 @@
+# hbMEP human TMS (27 participants x 6 muscles = 162 curves): every active design of the BED comparison with the corrected EIG
+# (eig_mixture, models/fantasy.py) for TabPFN-2.5, and the max-variance / max-entropy designs for TabPFN-2.5-RC; as the mixture runs
+# of the other 1-D datasets (hbmep_bipolar_mixture, ninds_apb_mixture). The `random` cells of the baseline run are cache hits.
+# The old PFN `eig` and `eig_rcft` are not run. `eig_mixture_rcft` waited on the checkpoint choice (user, 2026-12-17) and was added on
+# 2026-12-20, when RC-759 was kept (user); its entry matches the other datasets' mixture configs, so cell keys match. IMSE and
+# EPIG are dropped from the BED comparison (user, 2026-12-16). Design entries are copied from the other datasets' configs, so cell
+# keys match.
+# Phases (cells share the cache; never mix hardware in a unit):
+#   TabPFN, GPU:  run_designs=[max_variance,max_entropy,max_variance_rcft,max_entropy_rcft,eig_mixture,eig_mixture_rcft]
+#   GP-MLL, CPU:  run_designs=[max_variance_gp,eig_gp]
+#   assembly:     no override, --only-cached.
+#
+#   python -m pfns4neurostim bed_reconstruction --config configs/experiment/finetuning/bed_reconstruction_hbmep_tms_mixture.yaml
+extends: bed_reconstruction_hbmep_tms.yaml
+tag: mixture
+append:
+  designs:
+    - {name: max_variance, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5]}
+    - {name: max_entropy, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5]}
+    - {name: max_variance_gp, kind: active, acquisition: max_variance, params: {}, models: [gp_mll]}
+    - {name: eig_gp, kind: active, acquisition: eig, params: {}, models: [gp_mll]}       # K is irrelevant for the frozen GP
+    - {name: eig_mixture, kind: active, acquisition: eig_mixture, params: {n_strata: 32}, models: [tabpfn_v2_5]}
+    - {name: max_variance_rcft, kind: active, acquisition: max_variance, params: {}, models: [tabpfn_v2_5_rcft]}
+    - {name: max_entropy_rcft, kind: active, acquisition: max_entropy, params: {}, models: [tabpfn_v2_5_rcft]}
+    - {name: eig_mixture_rcft, kind: active, acquisition: eig_mixture, params: {n_strata: 32}, models: [tabpfn_v2_5_rcft]}

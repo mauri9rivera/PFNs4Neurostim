@@ -46,8 +46,13 @@ def _legend(fig: mpl.figure.Figure, ax: mpl.axes.Axes) -> None:
                fontsize=style.FONT_SIZES["legend"], frameon=False)
 
 
+def _ceiling_name(relative_to: str) -> str:
+    """Display name of a per-task ceiling column (the column name when the style has no entry)."""
+    return style.BED_E2_CEILING_NAMES.get(relative_to, relative_to)
+
+
 def plot_threshold_reach(share: pd.DataFrame, systems: pd.DataFrame, tau: float,
-                         readout_label: str) -> mpl.figure.Figure:
+                         readout_label: str, relative_to: str | None = None) -> mpl.figure.Figure:
     """Share of cells that reached ``tau`` by each query count; columns = crossing definitions.
 
     Args:
@@ -55,6 +60,7 @@ def plot_threshold_reach(share: pd.DataFrame, systems: pd.DataFrame, tau: float,
         systems: :func:`~pfns4neurostim.analysis.bed_threshold.system_cells` output.
         tau: The threshold (title).
         readout_label: Display name of the readout (title).
+        relative_to: Per-task ceiling column when ``tau`` is a fraction of it (title), else None.
 
     Returns:
         The figure.
@@ -72,12 +78,14 @@ def plot_threshold_reach(share: pd.DataFrame, systems: pd.DataFrame, tau: float,
         style.set_integer_xaxis(ax)
     axes[0][0].set_ylabel(style.BED_E2_REACH_YLABEL)
     _legend(fig, axes[0][0])
-    fig.suptitle(style.BED_E2_REACH_TITLE.format(readout=readout_label, tau=tau), fontsize=style.FONT_SIZES["title"])
+    title = (style.BED_E2_REACH_TITLE.format(readout=readout_label, tau=tau) if relative_to is None else
+             style.BED_E2_REACH_TITLE_RELATIVE.format(readout=readout_label, tau=tau, ceiling=_ceiling_name(relative_to)))
+    fig.suptitle(title, fontsize=style.FONT_SIZES["title"])
     return fig
 
 
 def plot_tau_sensitivity(sweep: pd.DataFrame, systems: pd.DataFrame, tau: float, readout_label: str,
-                         budget: Mapping[str, int] | int) -> mpl.figure.Figure:
+                         budget: Mapping[str, int] | int, relative_to: str | None = None) -> mpl.figure.Figure:
     """The threshold sweep: median queries to tau (top) and the share not reached (bottom), vs tau.
 
     A median that falls among censored cells is drawn as an open marker at the budget (the median is "more than the
@@ -89,6 +97,7 @@ def plot_tau_sensitivity(sweep: pd.DataFrame, systems: pd.DataFrame, tau: float,
         tau: The declared threshold (vertical marker).
         readout_label: Display name of the readout.
         budget: The run's query budget (y position of an unreached median).
+        relative_to: Per-task ceiling column when the sweep is in fractions of it (title, x label), else None.
 
     Returns:
         The figure.
@@ -114,7 +123,9 @@ def plot_tau_sensitivity(sweep: pd.DataFrame, systems: pd.DataFrame, tau: float,
                     alpha=kw.get("alpha", 1.0))
             axes[1][j].plot(d["tau"], style.BED_E2_PERCENT * d["censored_share"], **{**kw, "label": "_nolegend_"})
         axes[0][j].set_title(style.BED_E2_CROSSING_TITLES[c], fontsize=style.FONT_SIZES["tick"])
-        axes[1][j].set_xlabel(style.BED_E2_TAU_XLABEL.format(readout=readout_label))
+        axes[1][j].set_xlabel(style.BED_E2_TAU_XLABEL.format(readout=readout_label) if relative_to is None else
+                              style.BED_E2_TAU_XLABEL_RELATIVE.format(readout=readout_label,
+                                                                      ceiling=_ceiling_name(relative_to)))
         axes[1][j].set_ylim(0.0, style.BED_E2_PERCENT)
         for ax in (axes[0][j], axes[1][j]):
             ax.axvline(tau, color=style.OUTLINE_COLOR, linestyle=style.BED_E2_TAU_LINESTYLE,
@@ -122,5 +133,7 @@ def plot_tau_sensitivity(sweep: pd.DataFrame, systems: pd.DataFrame, tau: float,
     axes[0][0].set_ylabel(style.BED_E2_MEDIAN_YLABEL)
     axes[1][0].set_ylabel(style.BED_E2_CENSORED_YLABEL)
     _legend(fig, axes[0][0])
-    fig.suptitle(style.BED_E2_SWEEP_TITLE.format(readout=readout_label, tau=tau), fontsize=style.FONT_SIZES["title"])
+    title = (style.BED_E2_SWEEP_TITLE.format(readout=readout_label, tau=tau) if relative_to is None else
+             style.BED_E2_SWEEP_TITLE_RELATIVE.format(readout=readout_label, tau=tau, ceiling=_ceiling_name(relative_to)))
+    fig.suptitle(title, fontsize=style.FONT_SIZES["title"])
     return fig

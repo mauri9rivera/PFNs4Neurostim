@@ -19,7 +19,7 @@ acquisition seeds, so designs are paired and are identical at ``n = 3``.
 and held-out responses to ``units/<unit>.npz``. A model fitted on the first ``n_zero + n`` entries and scored on
 ``x_heldout, y_heldout`` gives a row comparable with the ``heldout_log_density`` of ``steps.csv``.
 
-    python -m pfns4neurostim onmep_benchmark --config configs/experiment/finetuning/onmep_simulated.yaml
+    python -m pfns4neurostim onmep_benchmark --config configs/experiment/onmep_simulated.yaml
 """
 from __future__ import annotations
 
