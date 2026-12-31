@@ -1,0 +1,176 @@
+# Synthetic drift v2, Stage 1, phase 1: multi-session forecasting on G5 patients with exact truth (Hyp E, task-plan Step 18;
+# one-pager docs/ideas/local-global-drift-across-sessions.md, contract docs/synthetic_drift_v2_contract.md). PRE-REGISTERED
+# HEADER, dated 2026-12-18 (rewritten, not patched, from the 2026-12-17 header): this comment is committed before the first
+# reading of any multi-session result, and fixes WHICH quantities are computed and the declared defaults, nothing else.
+#
+# Nature. Descriptive only (log 2026-11-25, "pure diagnosis"): no margin, no tie rule, no verdict.
+#
+# What is computed. Phase 1 = one operation type per patient. One patient = one G5 base map (the v1 draws, seeded
+# identically). A series = 17 sessions of 960 stimulations (16 past + the target, the last), joined end to end; delivery
+# protocol shuffle (one order per session). There is no clock: time is the cumulative stimulation index tau = s * 960 + j,
+# the time input of every model (column t, in stimulations). Each patient draws ONE origin j0 ~ U{64, ..., 896} in the
+# target session, independently of the condition, so a patient's j0 is the same in every condition (matched origins). For
+# every patient x condition x history h in {0, 1, 2, 4, 8, 16} past sessions x model row, the model is conditioned on every
+# trial of the h sessions before the target plus the target-session trials with j < j0, and forecasts the 64 target-session
+# stimulations j0 .. j0 + 63, each at its own (electrode, t); the electrode grid is forecast at tau(S - 1, j0). Scores as the
+# v1 synthetic run: CRPS, causal-bin log score (bins from the full context), PIT, the central 80 % interval (coverage), the
+# exact expected CRPS / log score under the known noise (64 quantiles), the error of the predicted mean against the truth mu,
+# and the regret of the grid argmax against the true map at (S - 1, j0). Each target also carries drifted[S - 1, electrode]
+# and target_changed[electrode] (its signal at the horizon's last stimulation differs from the map at the target onset); each
+# cell carries j0, the control flag and, for the local conditions, the target event's onset, duration, ramp progress at j0
+# (progress_at_j0 = c(tau(S - 1, j0))) and complete_at_j0. Data cohort synthetic-drift-sessions-2026-12-18 (the generator's
+# COHORT, stamped in every cell identity), tag stage1.
+#
+# Primary measure per condition. All six conditions: the forecast scores (CRPS, log score, PIT, coverage). swap and migration
+# also: the regret. The regret is not informative for null, fatigue, trend and baseline: a global operation applies the same
+# log2 gain to every electrode and never changes the best electrode (null changes nothing), so their regret measures the map
+# estimate only, not the tracking of drift. Analysis splits: control vs non-control, and progress_at_j0 (from just after the
+# onset to past completion) for the local conditions; NOT drifted, which is True for nearly every electrode late in a local
+# series.
+#
+# AMENDMENT 2026-12-28 (user), made AFTER the Stage 1 results of 2026-12-24 were read. fatigue only: every session now
+# starts at its own log2 level b_s ~ N(0, 0.25^2) (as baseline) and decays at its own rate, tau_s ~ LogUniform[80, 1280]
+# stimulations; before, every session started at the base map with tau = 320. Reason: realism (a patient is not equally
+# tired, nor tires in the same way, at every session), not a score. The depth (0.5), the other five conditions and their
+# cached cells are unchanged; the fatigue cells of 2026-12-24 belong to the old definition and must not be mixed in.
+#
+# Declared defaults (2026-12-18, agreed with the user, not tuned; disclosure 7 lists those the orchestrator proposed).
+#   - Sessions: 17 x 960 stimulations; nothing happens between sessions; a transition still running at a session's end
+#     continues at the next session's start (local conditions).
+#   - Operations (6 conditions): null; swap and migration (local: a sequence of sequential, non-overlapping events from a
+#     renewal process at 0.5 onsets per session, each event persisting until a later one changes the map again, each with
+#     its own duration D ~ LogUniform[8, 1920] stimulations along a half-cosine ramp with exact onset and completion; the
+#     last event is the TARGET event, whose onset is placed so that j0 falls inside its transition: u ~ U(0.05, 1.0), onset =
+#     tau(S - 1, j0) - u * 1.25 * D, so j0 lies between just after the onset and 25 % of D past completion); fatigue (every
+#     session s, log2 gain b_s - 0.5 (1 - exp(-j / tau_s)), b_s ~ N(0, 0.25^2), tau_s ~ LogUniform[80, 1280], nothing carried
+#     over; amended 2026-12-28); trend (log2 gain linear in tau, 0 at the first stimulation
+#     and -0.75 at the last); baseline (per-session log2 gain ~ N(0, 0.25^2), redrawn every session). Global operations act on
+#     every electrode.
+#   - Controls (local conditions): 10 % of the kept patients (the 10th and 20th of 20) have the target onset inside the
+#     horizon, onset = tau(S - 1, j0) + U{0, ..., 63}, with D ~ LogUniform[8, 64] so the change happens inside the horizon:
+#     no model can see it coming.
+#   - Local events: k = max(2, round(n_nonsilent / 3)) territories per event. Swap: a random k-cycle of the current territory
+#     masses. Migration: jumps r ~ LogNormal(0.871, 0.592) electrodes toward a seed drawn among the 3 nearest other seeds of
+#     the territory's current centroid, borders fixed, displacements accumulating; each migration event draws exit ~
+#     Bernoulli(0.075): without exit no moved peak may leave the array extent (+- 0.5 electrode), with exit at least one must.
+#     Acceptance: every event keeps the map's maximum >= 0.4 x the base maximum (and the exit rule); the TARGET event must
+#     also move the noiseless best electrode >= 1 electrode (minimum effect, target only: see disclosure 7). A failed draw
+#     is redrawn (16 tries, else the patient is replaced). 20 patients kept per condition.
+#   - GP context cap 2,500 points under two rules: latest (the 2,500 most recent by t) and stratified (every target-session
+#     point, the remainder split evenly across the past sessions, an indivisible remainder to the most recent ones, uniform
+#     within a session, seeded). A context <= 2,500 binds no rule, so the two rule rows share one cell there: always at h = 0
+#     and 1, and at h = 2 when j0 <= 580.
+#   - Periodic GPs: gp_periodic_fixed = Scale(M52-ARD(x) * M12(t) * Periodic(t)) with the period fixed to one session (960
+#     stimulations), and gp_periodic_learned with the period learned by type-II ML from gpytorch's default initialisation
+#     (no hint).
+#
+# Disclosures. (1) There is no clock (user, 2026-12-18): the only period left is the session (fatigue restarts every session
+# at a random level and rate, so it is not exactly periodic since 2026-12-28; baseline is redrawn every session); a daily cycle is not modelled, and the baseline condition stands in for day-to-day
+# reactivity. (2) The GP rows see at most 2,500 points while TabPFN-2.5 conditions on the full context (up to 16 x 960 + 896
+# = 16,256 points), so a history contrast mixes model and context size. (3) The GP scales t to [0, 1] over the context window
+# by max(span, 1) (the engine is unchanged from v1); with t in stimulations every context spans >= 63 stimulations, so it is
+# always stretched, and the horizon's reach in scaled units depends on the fitted span: about 1 at h = 0 and j0 = 64; for the
+# stratified rows it shrinks with history to about 0.004 at h = 16, while the latest rows level off near 0.026 once the cap
+# binds (their context then spans about 2,500 stimulations at every history). The same holds for gp_periodic_fixed's frozen
+# period in scaled units (about 960 / 2,500 under latest, about 960 / 16,000 under stratified at h = 16). (4) The G5 family, noise model (A3 fit) and scenario magnitudes carry the disclosures of
+# drift_forecast_synthetic.yaml (2026-12-07 / 2026-12-08); the operation sizes are informed by the in-vivo drift
+# diagnostics. (5) Two smoke runs (2026-12-17, on the 2026-12-17 design; one patient each: null / swap_fast with GP-static,
+# and fatigue / migration_slow at histories 1 and 16 with four rows) were computed and their scores printed before the
+# 2026-12-17 header was committed; they served plumbing and timing only, and no declared setting was changed after them.
+# (6) The 2026-12-17 design (committed d42b291: hours clock, fast / slow local conditions, three fixed origins) was revised
+# on 2026-12-18 after a generator-only audit (the pooled-context oracle regret and event statistics of the generated series);
+# no model score was read in that revision. (7) Proposed by the orchestrator and confirmed by the user on 2026-12-18 after
+# the phase-1 generator audit (no model score read): exit_share 0.075 (the user asked for 5-10 %), activation_floor 0.4,
+# control_duration_range [8, 64], direction_neighbours 3, drawing j0 first and placing the target onset backward from it
+# (needed for matched origins; the same (u, D) distribution), the exit fallback (when no exiting draw is found, the
+# non-exiting draw passing the other rules that moves the best electrode farthest is kept, recorded exit_realised false),
+# controls assigned by kept position (a dropped draw passes its control slot to the next index), and the minimum effect
+# applied to the target event only: applied to every past event it dropped 12 of 32 migration draws and left the kept
+# patients at 0.42 past events per session against the declared 0.5 (dropped draws averaged 8.1 events, kept 6.7).
+experiment: drift_forecast_sessions
+implants: [msynth_null_shuffle, msynth_swap_shuffle, msynth_migration_shuffle, msynth_fatigue_shuffle, msynth_trend_shuffle,
+           msynth_baseline_shuffle]
+muscles: null            # null = every draw of the implant; a list of draw names splits a run
+output_root: output/neural-drift/drift-synthetic-sessions/forecast
+cells_root: output/cells
+tag: stage1
+seed: 42
+device: cuda             # default device; model_devices overrides it per drift model key (recorded in each cell's identity)
+model_devices: {}
+accept_devices: [cuda, cpu]
+histories: [0, 1, 2, 4, 8, 16]   # past sessions in the context
+horizon: 64                       # target stimulations j0 .. j0 + 63; must equal synthetic_sessions.horizon (validated)
+run_models: null
+models:                  # row -> {model: drift model key, context_rule: null | latest | stratified, params: build_drift_model}
+  tabpfn_v2_5_t: {model: tabpfn_v2_5_t, context_rule: null, params: {n_estimators: 8}}
+  gp_static_latest: {model: gp_static, context_rule: latest, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_static_stratified: {model: gp_static, context_rule: stratified, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_drift_latest: {model: gp_drift, context_rule: latest, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_drift_stratified: {model: gp_drift, context_rule: stratified, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_forget_latest: {model: gp_forget, context_rule: latest, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_forget_stratified: {model: gp_forget, context_rule: stratified, params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_periodic_fixed_latest: {model: gp_periodic_fixed, context_rule: latest,
+                             params: {adam_steps: 100, lr: 0.08, max_context: 2500, period_stimulations: 960}}
+  gp_periodic_fixed_stratified: {model: gp_periodic_fixed, context_rule: stratified,
+                                 params: {adam_steps: 100, lr: 0.08, max_context: 2500, period_stimulations: 960}}
+  gp_periodic_learned_latest: {model: gp_periodic_learned, context_rule: latest,
+                               params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+  gp_periodic_learned_stratified: {model: gp_periodic_learned, context_rule: stratified,
+                                   params: {adam_steps: 100, lr: 0.08, max_context: 2500}}
+scores:
+  crps_levels: 1000
+  log_score_bins: 10
+  log_score_floor: 1.0e-12
+  pit_coverage: 0.8       # central interval stored for the bar rows (q_lo / q_hi)
+  expected_quantiles: 64  # quantiles of the true observation distribution of the expected-score quadrature
+synthetic_sessions:
+  n_draws: 20              # patients KEPT per condition
+  max_draws: 60            # draw indices a condition may try before it fails loudly
+  n_sessions: 17           # 16 past + 1 target (the last)
+  session_length: 960      # stimulations per session; tau = s * 960 + j
+  n_electrodes_side: 8
+  drifted_rtol: 1.0e-3        # drifted flag: |signal - base| > drifted_rtol * base at some stimulation of the session
+  protocols: [shuffle]
+  origin_range: [64, 896]          # j0 in the target session, integer, inclusive; matched across conditions
+  horizon: 64                      # validated: origin_range[1] + horizon <= session_length
+  control_share: 0.1               # local conditions: onset inside the horizon
+  control_duration_range: [8, 64]  # controls: the change happens inside the horizon
+  target_sessions: [16]            # the last session only (phase 1); phase 2 snapshots: drift_forecast_sessions_snapshots.yaml
+  generator:                 # prototype hyperparameters (peak_generators_prototype.py, G2 / G5), declared defaults
+    parents_range: [1, 2]
+    parent_region: [0.2, 0.8]          # extent fractions
+    peaks_poisson_mean: 8
+    peaks_min: 4
+    peak_scatter: 1.6                  # electrodes
+    peak_sd_range: [0.4, 1.0]          # electrodes
+    rotation_range: [0.0, 3.141592653589793]
+    amplitude_log_mean: 0.0
+    amplitude_log_sigma: 0.8
+    background_width: 2.5              # electrodes
+    background_fraction: 0.15
+    territories: true                  # false = G2 (no borders)
+    territory_count_range: [6, 10]
+    territory_region: [0.0, 1.0]       # extent fractions
+    gain_log_mean: 0.0
+    gain_log_sigma: 0.6
+    silent_probability: 0.3
+    silent_factor: 0.1
+    top_level_electrodes: 10           # the j = 0 map is scaled so its 10 strongest electrodes average 1
+  noise:                     # the A3 fit of 2026-12-07 (use_fitted_noise: true), copied here, 4 significant digits
+    sigma: 0.1949              # sigma_fit median_snr (amendment 2): synthetic null median SNR 12.02 dB = in-vivo median 12.03 dB
+    floor_sigma: 0.3266        # median floor_sigma
+    floor: 0.02806             # solved from the median floor_frac and the null maps' floor-electrode level (top electrodes = 1)
+    ppf_nodes: 32              # Gauss-Hermite nodes of the quantile function (matches Monte Carlo to < 0.5 %)
+    ppf_iterations: 40         # bisection halvings
+  conditions:
+    "null": {type: "null"}    # quoted: a bare null is YAML None
+    swap: {type: swap, share: 0.3333333333, min_territories: 2, event_rate: 0.5, duration_range: [8, 1920],
+           origin_u_range: [0.05, 1.0], origin_overshoot: 1.25, min_effect_electrodes: 1.0, activation_floor: 0.4,
+           event_tries: 16}
+    migration: {type: local_migration, share: 0.3333333333, min_territories: 2, event_rate: 0.5,
+                duration_range: [8, 1920], origin_u_range: [0.05, 1.0], origin_overshoot: 1.25,
+                jump_log_mean: 0.871, jump_log_sd: 0.592, direction_neighbours: 3, exit_share: 0.075,
+                min_effect_electrodes: 1.0, activation_floor: 0.4, event_tries: 16}
+    fatigue: {type: fatigue, depth_log2: 0.5, sd_log2: 0.25, tau_range: [80, 1280]}   # tau in stimulations
+    trend: {type: trend, total_log2: -0.75}
+    baseline: {type: baseline, sd_log2: 0.25}

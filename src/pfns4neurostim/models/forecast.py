@@ -9,7 +9,9 @@ Inputs of every forecaster, for one EMG channel (implant x muscle):
 - ``X``: electrode positions MinMax-scaled over the **full** electrode grid (known before any trial, so causal),
   shape [N, 2], in [0, 1].
 - ``t``: the stimulation delivery index ``j`` (0, 1, 2, ...), float, shape [N] (log 2026-11-28; the sweep index
-  until then). Never rescaled by the caller: each model owns its time encoding.
+  until then); in the multi-session synthetic harness (``experiments/drift_forecast_sessions.py``) the cumulative
+  stimulation index ``tau = s * J + j`` (no clock, 2026-12-18). Never rescaled by the caller: each model owns its
+  time encoding.
 - ``y``: the response on the raw-EMG scale, shape [N]. Each model owns its own y transform, which must be causal
   (fitted on the context only) and inverted before the predictive is returned.
 
@@ -36,9 +38,12 @@ PredictiveKind = Literal["bars", "gaussian"]
 #: Every drift forecaster (logs 2026-11-25, 2026-11-28). ``tabpfn_v2_5_t`` / ``tabpfn_v2_5``: TabPFN-2.5 with / without
 #: t; ``tabpfn_recency``: TabPFN-2.5 without t on the last stimulations only; ``gp_static`` / ``gp_drift`` /
 #: ``gp_forget``: the neural_drift package GP with no time / an additive Matern-5/2 time term / a Matern-1/2 forgetting
-#: kernel; ``persistence``: each electrode's last hits shrunk to the recent mean (a reference forecast).
+#: kernel; ``persistence``: each electrode's last hits shrunk to the recent mean (a reference forecast);
+#: ``gp_periodic_fixed`` / ``gp_periodic_learned``: the forgetting kernel times a periodic kernel in t, period fixed
+#: (one session) or learned (synthetic drift v2, 2026-12-17; appended so no existing order moves).
 DRIFT_MODEL_KEYS: tuple[str, ...] = (
     "tabpfn_v2_5_t", "tabpfn_v2_5", "tabpfn_recency", "gp_static", "gp_drift", "gp_forget", "persistence",
+    "gp_periodic_fixed", "gp_periodic_learned",
 )
 
 #: Predictive family of each forecaster. A Gaussian predictive is fully described by its mean and SD, so its quantiles
@@ -46,6 +51,7 @@ DRIFT_MODEL_KEYS: tuple[str, ...] = (
 DRIFT_PREDICTIVE_KIND: dict[str, PredictiveKind] = {
     "tabpfn_v2_5_t": "bars", "tabpfn_v2_5": "bars", "tabpfn_recency": "bars",
     "gp_static": "gaussian", "gp_drift": "gaussian", "gp_forget": "gaussian", "persistence": "gaussian",
+    "gp_periodic_fixed": "gaussian", "gp_periodic_learned": "gaussian",
 }
 
 

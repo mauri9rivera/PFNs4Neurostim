@@ -1,0 +1,31 @@
+# Synthetic drift v2, forecast illustrations of the Stage 1 patients (Hyp E, task-plan Step 18; user request 2026-12-28).
+# Illustration only, written after the Stage 1 results (2026-12-24) were read: no score of this run enters a Stage 1 summary.
+#
+# What is computed. For a few Stage 1 patients, n_refits forecasts uniformly spaced over the series: refit k at stimulation
+# tau_k = round(k * T / n_refits), T = the stimulation of the patient's own Stage 1 origin. At each refit a model sees every
+# trial before tau_k (the capped GP: the 2,500 most recent of them, Stage 1's `latest` rule) and predicts every electrode at
+# tau_k. The last refit is the Stage 1 forecast with 16 past sessions, read from its cached cell. The earlier refits carry
+# their own data cohort, so they are never confused with Stage 1 cells.
+#
+# Around the last change (user request 2026-12-31). The last refit above is the Stage 1 origin, which lies inside or just
+# after the target event by design: most electrodes were not stimulated again yet, so it cannot show whether a model
+# adapts. `last_change` refits the same models every `step` stimulations around that origin, in the target session. Patients
+# are the first non-control ones, in draw order, whose session leaves room for it (first refit before the change, at least
+# min_after refits after the origin, change complete at the last one). The rule uses the timing of the event only; it
+# excludes e.g. swap draw00, whose session ends 86 stimulations after its change began.
+experiment: drift_sessions_illustration
+base_config: configs/experiment/drift_forecast_sessions_synthetic.yaml   # patients, models, scores; its run directory is used
+run_models: [tabpfn_v2_5_t, gp_drift_latest]     # map rows, in this order; computed in this order too
+illustration:
+  n_refits: 8
+  map_refits: [2, 4, 6, 8]     # refits (1-based) drawn as maps
+  patients: {swap: 2, migration: 2, "null": 1, fatigue: 1, trend: 1, baseline: 1}   # first non-control patients per condition
+  n_top: 2                     # traces: best electrodes of the true map averaged over the drawn time
+  n_random: 2                  # traces: electrodes drawn among the others, seeded per patient
+  last_change:
+    step: 64                   # stimulations between refits (every electrode is stimulated about once per 64)
+    n_before: 2                # refits before the Stage 1 origin
+    n_after: 6                 # refits after it, at most (fewer when the session ends)
+    min_after: 2               # patients with fewer are skipped
+    map_steps: [-2, 0, 1]      # refits drawn as maps (0 = Stage 1 origin); the last refit is always drawn too
+    patients: {swap: 3, migration: 3}

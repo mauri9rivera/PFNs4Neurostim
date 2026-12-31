@@ -56,6 +56,8 @@ __all__ = [
     "draw_g5",
     "evaluate",
     "evaluate_series",
+    "evaluate_peak_shifts",
+    "peak_territory",
     "territory_of",
     "territory_mass",
     "delivery_order",
@@ -403,6 +405,72 @@ def evaluate_series(
         out[rows] = base[None, :] * gain[:, terr] / draw.scale                                # [Js, E]
     if not np.isfinite(out).all():
         raise RuntimeError("synthetic_drift.evaluate_series: non-finite map value.")
+    return out
+
+
+def peak_territory(draw: G5Draw) -> np.ndarray:
+    """Territory holding each peak's centre on the base map (nearest territory seed, borders unshifted).
+
+    Added for synthetic drift v2 (local migration, 2026-12-17): a peak belongs to the territory of its centre at baseline,
+    including a peak whose centre lies off the array.
+
+    Args:
+        draw: The realised map.
+
+    Returns:
+        Index into ``draw.seeds`` of each peak, shape [K].
+    """
+    return np.argmin(((draw.centres[:, None, :] - draw.seeds[None, :, :]) ** 2).sum(axis=-1), axis=1)   # [K]
+
+
+def evaluate_peak_shifts(
+    draw: G5Draw, xy: np.ndarray, peak_shifts: np.ndarray, log2_gain: np.ndarray | None = None
+) -> np.ndarray:
+    """Signal ``mu`` at every stimulation when each peak translates on its own and the borders stay fixed.
+
+    Unlike :func:`evaluate_series` (rigid shift of peaks, background and seeds together), only the peaks move: the
+    background bumps stay on their parents and the **territory of an electrode is evaluated at its unshifted position**,
+    so a peak crossing a border takes the neighbour's gain (synthetic drift v2, local migration, 2026-12-17). With zero
+    shifts and gains the result equals :func:`evaluate` exactly (same summation order).
+
+    Args:
+        draw: The realised map.
+        xy: Electrode coordinates, shape [E, 2].
+        peak_shifts: Translation of each peak at each stimulation, shape [J, K, 2].
+        log2_gain: Per-territory log2 offsets at each stimulation, shape [J, M]; ``None`` = none.
+
+    Returns:
+        Map at each stimulation, shape [J, E].
+
+    Raises:
+        ValueError: On a shape mismatch.
+        RuntimeError: On a non-finite value.
+    """
+    xy = np.asarray(xy, dtype=float)
+    peak_shifts = np.asarray(peak_shifts, dtype=float)
+    n_peaks = draw.centres.shape[0]
+    if peak_shifts.ndim != 3 or peak_shifts.shape[1:] != (n_peaks, 2):
+        raise ValueError(f"peak_shifts must have shape [J, {n_peaks}, 2], got {peak_shifts.shape}.")
+    n_stim = peak_shifts.shape[0]
+    log2_gain = np.zeros((n_stim, draw.n_territories)) if log2_gain is None else np.asarray(log2_gain, dtype=float)
+    if log2_gain.shape != (n_stim, draw.n_territories):
+        raise ValueError(f"evaluate_peak_shifts: peak_shifts {peak_shifts.shape} and log2_gain {log2_gain.shape} disagree.")
+    centres = draw.centres[None, :, :] + peak_shifts                                          # [J, K, 2]
+    d = xy[None, :, None, :] - centres[:, None, :, :]                                         # [J, E, K, 2]
+    cos, sin = np.cos(draw.rots), np.sin(draw.rots)                                           # [K]
+    u = cos * d[..., 0] + sin * d[..., 1]                                                     # [J, E, K]
+    v = -sin * d[..., 0] + cos * d[..., 1]                                                    # [J, E, K]
+    z2 = (u / draw.sds[:, 0]) ** 2 + (v / draw.sds[:, 1]) ** 2                                # [J, E, K]
+    peaks = (draw.amps * np.exp(-0.5 * z2)).sum(axis=-1)                                      # [J, E]
+    n_parents = draw.parents.shape[0]
+    background = _bumps(xy, draw.parents, np.full((n_parents, 2), draw.background_width),
+                        np.full(n_parents, draw.background_amp), np.zeros(n_parents))         # [E]
+    base = peaks + background[None, :]                                                        # [J, E]
+    terr = _raw_and_territory(draw, xy, np.zeros(2))[1]                                       # [E] unshifted borders
+    gain = draw.gain[None, :] * np.exp2(log2_gain)                                            # [J, M]
+    out = base * gain[:, terr] / draw.scale                                                   # [J, E]
+    if not np.isfinite(out).all():
+        raise RuntimeError("synthetic_drift.evaluate_peak_shifts: non-finite map value.")
     return out
 
 

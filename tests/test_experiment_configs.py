@@ -16,6 +16,9 @@ from pfns4neurostim.experiments.bed_reconstruction import load_bed_reconstructio
 from pfns4neurostim.experiments.bed_screening import load_bed_screening_config
 from pfns4neurostim.experiments.drift_diagnostics import load_drift_diagnostics_config
 from pfns4neurostim.experiments.drift_forecast import load_drift_forecast_config
+from pfns4neurostim.experiments.drift_forecast_sessions import load_sessions_config
+from pfns4neurostim.experiments.drift_sessions_illustration import load_illustration_config
+from pfns4neurostim.experiments.drift_tracking_speed import load_tracking_config
 from pfns4neurostim.experiments.finetune_recruitment import load_finetune_recruitment_config
 from pfns4neurostim.analysis.drift_noise import load_drift_noise_config
 from pfns4neurostim.experiments.mechanism import load_mechanism_config
@@ -35,6 +38,12 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
         load_bed_reconstruction_config(path)
     elif os.path.basename(path).startswith("drift_diagnostics_"):
         load_drift_diagnostics_config(path)
+    elif os.path.basename(path).startswith("drift_forecast_sessions_"):
+        load_sessions_config(path)
+    elif os.path.basename(path) == "drift_sessions_illustration.yaml":
+        load_illustration_config(path)
+    elif os.path.basename(path) == "drift_tracking_speed.yaml":
+        load_tracking_config(path)
     elif os.path.basename(path).startswith("drift_forecast_"):
         load_drift_forecast_config(path)
     elif os.path.basename(path).startswith("finetune_recruitment_"):

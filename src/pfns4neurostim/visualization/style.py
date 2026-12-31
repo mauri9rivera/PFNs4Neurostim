@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import colorsys
 import os
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Sequence, Union
@@ -123,6 +124,8 @@ __all__ = [
     "apply_style",
     "figure",
     "axis_label",
+    "METRIC_GOALS",
+    "metric_label",
     "model_style",
     "model_label",
     "model_color",
@@ -463,6 +466,8 @@ MODEL_ORDER: tuple[str, ...] = (
     "gp_static",  # drift forecasters (Hyp E, 2026-11-25): appended after the GP members so no colour moves
     "gp_drift",
     "gp_forget",
+    "gp_periodic_fixed",  # synthetic drift v2 (2026-12-25): appended after the GP members so no colour moves
+    "gp_periodic_learned",
     "tabicl",
     "tabpfn_v3_5",
     "causilo",
@@ -511,6 +516,8 @@ _MODEL_SPECS: dict[str, tuple[str, Linestyle, str, str, int]] = {
     "gp_static": ("GP static", "--", "s", "gp", 4),
     "gp_drift": ("GP drift", (0, (5, 1.5, 1, 1.5)), "D", "gp", 4),
     "gp_forget": ("GP forget", (0, (1, 1)), "^", "gp", 4),
+    "gp_periodic_fixed": ("GP periodic (960)", (0, (6, 1.5)), "v", "gp", 4),
+    "gp_periodic_learned": ("GP periodic (learned)", (0, (3, 1, 1, 1)), "P", "gp", 4),
     "persistence": ("Persistence", (0, (3, 1, 1, 1, 1, 1)), "x", "baseline", 1),
     # BED reconstruction (Hyp D): the no-model reconstructor, the mean of the observed values (grey).
     "observed_mean": ("Observed mean", (0, (1, 2)), ".", "baseline", 1),
@@ -753,6 +760,22 @@ def plot_kwargs(model: str, **overrides: object) -> dict[str, object]:
 # Wording (axes, knobs, demos, datasets) - keep identical across all figures.
 # ---------------------------------------------------------------------------
 AXIS_LABELS: dict[str, str] = {
+    # synthetic drift v2 (visualization/drift_sessions.py)
+    "exp_crps_rel": "Expected CRPS\n(fraction of response range)",
+    "map_rmse_rel": "Map error, all electrodes\n(RMSE / response range)",
+    "coverage80": "Coverage of the\n80 % interval",
+    "regret_true": "Regret of the picked\nelectrode",
+    "history_sessions": "Past sessions in the context",
+    "exp_crps_vs_h0": "Expected CRPS relative\nto no past session",
+    "n_context_points": "Context size (stimulations)",
+    "forecast_seconds": "Fit + predict time (s)",
+    "since_onset": "Stimulations since the change began",
+    "change_followed": "Share of the change followed",
+    "tracking_delay": "Delay behind the truth at 50 %\nof the change (stimulations)",
+    "session_stimulation": "Stimulation in the session",
+    "response_au": "Response (a.u.)",
+    "series_stimulation": "Stimulation # (time t)",
+    "pit_histogram": "PIT",
     # Prior-predictive check of the recruitment-curve prior (finetuning plan Step 4).
     "ppc_x": "Intensity (MinMax)",
     "ppc_u": "Isotonic fit (own range)",
@@ -1758,7 +1781,8 @@ DRIFT_POOLED_TITLE_STIMULATION: str = "All {n} channels (aligned on the stimulat
 # --- Drift-forecast figures (Hyp E, ``visualization/drift_forecast.py``) -------------------------------------------
 #: Row order of every per-model drift figure: TabPFN family, GP family, then the non-learning reference.
 DRIFT_MODEL_ORDER: tuple[str, ...] = (
-    "tabpfn_v2_5_t", "tabpfn_v2_5", "tabpfn_recency", "gp_static", "gp_drift", "gp_forget", "persistence",
+    "tabpfn_v2_5_t", "tabpfn_v2_5", "tabpfn_recency", "gp_static", "gp_drift", "gp_forget",
+    "gp_periodic_fixed", "gp_periodic_learned", "persistence",
 )
 #: The three forecasters of the per-channel illustration (the drift package's illustrated trio: TabPFN-2.5 + t, the GP
 #: without time, the GP with an additive drift term).
@@ -1874,9 +1898,13 @@ DRIFT_ILLUSTRATION_MEAN_TITLE: str = "mean of the {n} best"
 #: x axis of the illustration's top row -> its subfolder of ``forecast_illustration/`` (user, 2026-11-30): the
 #: stimulation index (every hit at its own stimulation) or one point per window of ``window`` stimulations.
 DRIFT_ILLUSTRATION_X_AXES: dict[str, str] = {"stimulation": "time_sweep", "window": "stimulation_sweep"}
+#: The x axes drawn per dataset (keys of :data:`DRIFT_ILLUSTRATION_X_AXES`); a dataset not listed gets every axis. The
+#: synthetic benchmark is read on the stimulation index only (user, 2026-12-09: its runs write no ``stimulation_sweep/``).
+DRIFT_X_AXES_BY_DATASET: dict[str, tuple[str, ...]] = {"synthetic": ("stimulation",)}
 #: Legend and panel texts of the per-channel illustration.
 DRIFT_ILLUSTRATION_TEXT: dict[str, str] = {
     "forecast": "{model}: forecast mean (band: central {c:.0f} % predictive interval)",
+    "forecast_t1": "{model}: forecast at T + 1 of each refit (band: central {c:.0f} % interval where delivered)",
     "gt": "ground truth: mean of hits within +/-{h} stimulations (not causal)",
     "measured": "measured (one stimulation)",
     "measured_window": "measured (that window)",
@@ -1939,8 +1967,9 @@ DRIFT_RESPONSE_SCALE_NOTE: dict[bool, str] = {
     True: ("Responses are min-max scaled per channel for display (0 and 1 = the lowest and highest measured "
            "sweep x electrode mean of the session); every model is fitted and scored on raw EMG."),
 }
-#: *Within-session drift tracking* (archival-paper figure, ``visualization/drift_tracking.py``).
-DRIFT_TRACKING_TITLE: str = "Within-session drift tracking (rat3 spinal)"
+#: *Spinal drift* (archival-paper figure, ``visualization/drift_tracking.py``; *Within-session drift tracking* until
+#: 2026-12-09).
+DRIFT_TRACKING_TITLE: str = "Spinal drift"
 DRIFT_TRACKING_WIDTH: str = "double"
 #: Row heights (in): (a) sweep means + (b) rank matrix, (c) example forecast; width ratio of (a) to (b).
 DRIFT_TRACKING_ROW_HEIGHTS: tuple[float, float] = (3.0, 1.9)
@@ -1960,6 +1989,26 @@ DRIFT_TRACKING_GT_LABEL: str = "Ground truth (hits within +/-{h} stimulations)"
 DRIFT_TRACKING_BAND_LABEL: str = "Central {c:.0f} % predictive interval"
 DRIFT_TRACKING_LEGEND_COLUMNS: int = 4
 DRIFT_TRACKING_LETTER_OFFSET: tuple[float, float] = (0.0, 6.0)
+#: Gap (pt) between a panel letter and the left edge of a panel without y-axis labels (the synthetic figure's maps).
+DRIFT_TRACKING_MAP_LETTER_GAP: float = 4.0
+#: *Synthetic drift* (archival-paper figure, 2026-12-09; ``drift_tracking.plot_synthetic_drift``): same layout and sizes
+#: as the spinal figure. Panel (a) is a grid of truth maps (rows, columns): the no-drift base, then each drift scenario.
+SYNTHETIC_DRIFT_TITLE: str = "Synthetic drift (exact truth, shuffled delivery)"
+SYNTHETIC_DRIFT_MAP_GRID: tuple[int, int] = (2, 2)
+SYNTHETIC_DRIFT_MAP_TITLE: str = "{scenario}\nstimulation {j}"
+SYNTHETIC_DRIFT_RANK_TITLE: str = "Mean rank, {n} drift channels\n(1 = best of {m})"
+SYNTHETIC_DRIFT_EXAMPLE_TITLE: str = "Example: {scenario}, {draw}"
+SYNTHETIC_DRIFT_EXAMPLE_TITLES: tuple[str, ...] = ("best at the start (#{electrode})", "best at the end (#{electrode})",
+                                                   "next best (#{electrode})")
+SYNTHETIC_DRIFT_STAR_LABEL: str = "Best electrode of the map"
+SYNTHETIC_DRIFT_RING_LABEL: str = "Best electrode at stimulation 0"
+SYNTHETIC_DRIFT_TRUTH_LABEL: str = "True expected response"
+SYNTHETIC_DRIFT_BAND_LABEL: str = "Central {c:.0f} % interval (delivered stimulations)"
+SYNTHETIC_DRIFT_FORECAST_LABEL: str = "{model}: forecast at T + 1"
+#: Panel (c) of *Synthetic drift* draws neither the forecast-origin lines nor the hit-based window ground truth (user,
+#: 2026-12-09): the exact truth is the reference there. *Spinal drift* keeps both.
+SYNTHETIC_DRIFT_SHOW_ORIGINS: bool = False
+SYNTHETIC_DRIFT_SHOW_WINDOW_GT: bool = False
 DRIFT_PROVISIONAL_MARK: str = "†"
 DRIFT_PROVISIONAL_NOTE: str = ("† provisional: the implant's first 96 stimulations await the experimenter's "
                                "confirmation that stimulation was delivered.")
@@ -2019,6 +2068,8 @@ DRIFT_RANK_COLORBAR_SHRINK: float = 0.85
 #: on a linear axis; the two log-ratio panels were removed. The x axis is the stimulations kept per window (user,
 #: 2026-11-30), not the electrodes queried: a block window repeats electrodes, so n electrodes keep more than n.
 DRIFT_SENSITIVITY_WIDTH: str = "wide"
+#: Row title of the sensitivity figure (one row per channel group: every implant, then one per animal; 2026-12-09).
+DRIFT_SENSITIVITY_ROW_TITLE: str = "{name} ({n} channels)"
 DRIFT_SENSITIVITY_PANELS: tuple[tuple[str, str, float | None], ...] = (
     ("crps_per_range", "crps_per_range", None),
     ("mean_regret_rel", "mean_regret_rel", None),
@@ -2038,6 +2089,52 @@ DRIFT_REGRET_UNDEFINED_VALUE: float = 1.0
 DRIFT_PIT_REFERENCE_LABEL: str = "Uniform (calibrated)"
 DRIFT_MEAN_BAR_LABEL: str = "Mean over channels"
 DRIFT_SE_BAND_LABEL: str = "Mean +/- 1.96 SE over channels"
+
+
+# --- Synthetic drift v2 (Hyp E, task-plan Step 18; ``visualization/drift_sessions.py``, 2026-12-25) --------------------
+#: Conditions in display order with their labels; the local ones are the only ones whose regret is read (config header).
+DRIFT_SESSIONS_CONDITION_LABELS: dict[str, str] = {
+    "null": "No drift", "fatigue": "Fatigue", "trend": "Trend", "baseline": "Session baseline",
+    "swap": "Peak swap", "migration": "Migration",
+}
+DRIFT_SESSIONS_LOCAL: tuple[str, ...] = ("swap", "migration")
+DRIFT_SESSIONS_CI_LABEL: str = "Mean over patients, 95 % bootstrap interval"
+DRIFT_SESSIONS_NULL_LABEL: str = "{model}, no drift (different patients)"
+DRIFT_SESSIONS_CAP_LABEL: str = "GP context capped at 2,500 points"
+#: Colour of the event span (onset to completion) on time axes, and its alpha.
+DRIFT_SESSIONS_EVENT_COLOR: str = NEUTRAL_GREY
+DRIFT_SESSIONS_EVENT_ALPHA: float = 0.25
+DRIFT_SESSIONS_SPEED_LABELS: dict[str, str] = {"fast": "Fast", "slow": "Slow"}
+#: Forecast illustration (user, 2026-12-28): row heights (inches) of the map rows and of the trace rows, and its wording.
+DRIFT_SESSIONS_MAP_ROW_HEIGHT: float = 1.95
+DRIFT_SESSIONS_TRACE_ROW_HEIGHT: float = 1.75
+DRIFT_SESSIONS_TRACE_TITLE_PAD: float = 9.0
+DRIFT_SESSIONS_MAP_TITLE: str = "Stimulation {t:,} (session {session} of {n})"
+DRIFT_SESSIONS_TRUTH_ROW: str = "Truth"
+DRIFT_SESSIONS_FORECAST_LABEL: str = "{model}, forecast at each refit"
+DRIFT_SESSIONS_ILLUSTRATION_TITLE: str = ("{condition}, patient {patient}: electrode maps predicted from every earlier "
+                                          "stimulation")
+#: Last-change illustration (user, 2026-12-31): column titles before / from the onset, and its wording.
+DRIFT_SESSIONS_CHANGE_MAP_TITLES: tuple[str, str] = ("{n} stimulations before the change", "{n} after the change began")
+DRIFT_SESSIONS_CHANGE_TITLE: str = ("{condition}, patient {patient}: following the last change ({duration} stimulations "
+                                    "long; refit every {step})")
+DRIFT_SESSIONS_SHARE_TITLE: str = "Share of the change followed, whole map"
+DRIFT_SESSIONS_SHARE_LABEL: str = "0 = old, 1 = new map"
+#: Trace titles: the best electrodes of the true map averaged over the drawn time, and the random ones.
+DRIFT_SESSIONS_TOP_TITLES: tuple[str, ...] = ("Best electrode over time (#{electrode})", "2nd best (#{electrode})",
+                                              "3rd best (#{electrode})")
+DRIFT_SESSIONS_RANDOM_TITLE: str = "Random electrode (#{electrode})"
+DRIFT_SESSIONS_HIT_ALPHA: float = 0.45
+#: Session boundaries (dashed lines) and the times of the maps (triangles on the top edge) must not be confused.
+DRIFT_SESSIONS_BOUNDARY_COLOR: str = NEUTRAL_GREY
+DRIFT_SESSIONS_BOUNDARY_LINESTYLE: str = "--"
+DRIFT_SESSIONS_BOUNDARY_WIDTH: float = 0.9
+#: Free share of the time axis after the last refit.
+DRIFT_SESSIONS_TRACE_MARGIN: float = 0.02
+DRIFT_SESSIONS_MAP_TIME_MARKER: dict[str, object] = {
+    "marker": "v", "markersize": MARKER_SIZE * 1.8, "color": REFERENCE_FLOOR_COLOR, "markeredgecolor": OUTLINE_COLOR,
+    "markeredgewidth": 0.5,
+}
 
 
 def implant_colors(implants: Sequence[str]) -> dict[str, str]:
@@ -2125,6 +2222,49 @@ def axis_label(key: str) -> str:
     if key in KNOB_LABELS:
         return KNOB_LABELS[key]
     return key.replace("_", " ").capitalize()
+
+
+#: What a good value of each metric is, for :func:`metric_label`: an arrow (minimise / maximise) or, for a metric without a
+#: direction, its target. The one place where the direction of a metric is written.
+_MINIMISE: str = "\u2193"
+_MAXIMISE: str = "\u2191"
+METRIC_GOALS: dict[str, str] = {
+    "exp_crps_rel": _MINIMISE,
+    "exp_crps_vs_h0": _MINIMISE,
+    "crps_sum": _MINIMISE,
+    "mean_log_score": _MAXIMISE,
+    "pit_coverage_error": _MINIMISE,
+    "mean_regret_rel": _MINIMISE,
+    "regret_true": _MINIMISE,
+    "map_rmse_rel": _MINIMISE,
+    "mean_rank": _MINIMISE,
+    "forecast_seconds": _MINIMISE,
+    "tracking_delay": _MINIMISE,
+    "coverage80": "(target {nominal:.2f})",
+    "change_followed": "(target 1)",
+    "pit_histogram": "(flat = calibrated)",
+}
+
+
+def metric_label(key: str, name: str | None = None, **values: float) -> str:
+    """Name of a metric with its goal: ``Log score \u2191``, ``Delay \u2193 (stimulations)``, ``Coverage (target 0.80)``.
+
+    The goal follows the name and precedes a closing unit in parentheses. :func:`axis_label` itself never carries one.
+
+    Args:
+        key: Metric of :data:`METRIC_GOALS`.
+        name: Text naming the metric; default ``axis_label(key)``.
+        **values: Values the goal needs (``nominal`` for the coverage target; unused ones are ignored).
+
+    Returns:
+        The label.
+
+    Raises:
+        KeyError: If the metric has no goal in the table, or a value its goal needs is missing.
+    """
+    text = axis_label(key) if name is None else name
+    head, unit = re.fullmatch(r"(.*?)(\s*\([^()]*\))?", text, flags=re.DOTALL).groups()
+    return f"{head} {METRIC_GOALS[key].format(**values)}{unit or ''}"
 
 
 def set_integer_xaxis(ax: plt.Axes) -> None:
