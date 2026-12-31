@@ -1,6 +1,7 @@
-"""*Within-session drift tracking* figure (Hyp E, Step 7): the rank table and the assembled figure."""
+"""*Spinal drift* and *Synthetic drift* figures (Hyp E): the rank table and the assembled figures."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -119,3 +120,74 @@ def test_forecast_ranks_layout_puts_panels_in_rows_with_square_cells() -> None:
     np.testing.assert_allclose(panels[-1].images[0].get_array(), pooled)
     with pytest.raises(ValueError, match="none of"):
         dt.plot_forecast_ranks(s, nominal_coverage=0.8, models=models, layout=[[("x", ["nope"])]])
+
+
+# ----------------------------------------------------------------------------------- Synthetic drift (2026-12-09)
+def test_example_electrodes_early_late_then_next_best() -> None:
+    truth = np.zeros((10, 5))
+    truth[:, 0] = np.linspace(2.0, 0.0, 10)          # best at the start, fades
+    truth[:, 3] = np.linspace(0.0, 2.5, 10)          # best at the end
+    truth[:, 1] = 1.1                                # next best by session mean
+    truth[:, 2] = 0.5
+    assert dt.example_electrodes(truth) == (0, 3, 1)
+    with pytest.raises(ValueError, match="does not move"):
+        dt.example_electrodes(np.tile(np.arange(5.0), (4, 1)))
+
+
+def _synthetic_example() -> "dt.ChannelForecast":
+    """The base channel with an exact truth whose best electrode moves (#5 at the start, #0 at the end)."""
+    cf = base.make_cf(models=("tabpfn_v2_5_t", "gp_static", "gp_drift"))
+    truth = np.repeat(cf.gt, cf.window, axis=0)                                  # [S * window, E]
+    truth[-1, 0] = truth.max() + 1.0
+    return replace(cf, truth=truth)
+
+
+def test_synthetic_drift_figure_renders(tmp_path: Path) -> None:
+    """(a) a 2 x 2 grid of truth maps beside (b) the rank matrix, then (c) three example electrodes."""
+    cf = _synthetic_example()
+    t = base.make_tables()
+    maps = [(name, cf.truth) for name in ("No drift", "Gain", "Migration", "Swap")]
+    fig = dt.plot_synthetic_drift(maps, base.GRID, t["channel_scores"], cf, nominal_coverage=0.8,
+                                  example_title="Example: Migration, draw00",
+                                  example_models=("tabpfn_v2_5_t", "gp_static"),
+                                  score_models=("tabpfn_v2_5_t", "gp_static", "gp_drift"))
+    titles = [ax.get_title() for ax in fig.axes]
+    assert sum(tt.startswith(("No drift", "Gain", "Migration", "Swap")) for tt in titles) == 4
+    assert titles[0].endswith("stimulation 0") and titles[1].endswith(f"stimulation {cf.truth.shape[0] - 1}")
+    early, late, _ = dt.example_electrodes(cf.truth)
+    assert any(tt.endswith(style.SYNTHETIC_DRIFT_EXAMPLE_TITLES[0].format(electrode=early)) for tt in titles)
+    assert any(tt.endswith(style.SYNTHETIC_DRIFT_EXAMPLE_TITLES[1].format(electrode=late)) for tt in titles)
+    texts = [tx.get_text() for ax in fig.axes for tx in ax.texts]
+    assert {"(a)", "(b)", "(c)"} <= set(texts)
+    # panel (c): no forecast-origin lines, no window ground truth (2026-12-09), the exact truth kept
+    example_axes = [ax for ax in fig.axes if ax.get_xlabel() == style.axis_label("stimulation")]
+    assert len(example_axes) == 3
+    for ax in example_axes:
+        assert not ax.patches or all(type(p).__name__ != "StepPatch" for p in ax.patches)
+        assert not any(ln.get_linestyle() == "-" and ln.get_color() == style.NEUTRAL_GREY for ln in ax.get_lines())
+    legend = [tx.get_text() for tx in fig.legends[0].get_texts()]
+    assert style.SYNTHETIC_DRIFT_TRUTH_LABEL in legend and not any("Ground truth" in lab for lab in legend)
+    assert not any("Forecast origin" in lab for lab in legend)
+    assert Path(style.save_figure(fig, str(tmp_path), "synthetic")[0]).suffix == ".svg"
+
+
+def test_synthetic_drift_refuses_a_wrong_map_count_or_an_example_without_truth() -> None:
+    cf = _synthetic_example()
+    t = base.make_tables()
+    with pytest.raises(ValueError, match=r"panel \(a\) holds"):
+        dt.plot_synthetic_drift([("No drift", cf.truth)], base.GRID, t["channel_scores"], cf, nominal_coverage=0.8,
+                                example_title="x", example_models=("gp_static",))
+    with pytest.raises(ValueError, match="exact truth"):
+        dt.plot_synthetic_drift([("m", cf.truth)] * 4, base.GRID, t["channel_scores"], replace(cf, truth=None),
+                                nominal_coverage=0.8, example_title="x", example_models=("gp_static",))
+
+
+@pytest.mark.parametrize("name, keys", [("spinal_drift.yaml", "_TRACKING_KEYS"), ("synthetic_drift.yaml", "_SYNTHETIC_KEYS")])
+def test_paper_drift_configs_carry_exactly_their_builders_keys(name: str, keys: str) -> None:
+    """Each configs/paper drift YAML names its builder's kind and holds exactly that builder's keys."""
+    import yaml
+
+    from pfns4neurostim.experiments import drift_forecast_figures as dff
+
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / "paper" / name).read_text(encoding="utf-8"))
+    assert set(cfg) == getattr(dff, keys) and cfg["kind"] in dff.DRIFT_FIGURE_BUILDERS

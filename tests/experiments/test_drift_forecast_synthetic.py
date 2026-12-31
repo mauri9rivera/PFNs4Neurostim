@@ -403,11 +403,13 @@ def test_synthetic_replot_writes_the_audit_tables_the_figures_and_illustrations(
              for n in ("audit_regret", "audit_rank_agreement", "audit_contrasts", "audit_error_by_steps")}
     figures = _files(run_dir / "figures")
     assert {"truth_maps.svg", "regret_by_ground_truth.svg", "mean_error_by_steps_ahead.svg"} <= set(figures)
-    # one illustration per channel and x axis, as in vivo (2026-12-08); the candidates table stays spinal only
+    # one illustration per channel, on the stimulation index only (2026-12-09: no stimulation_sweep/ for synthetic
+    # runs); the candidates table stays spinal only
     obs = pd.read_csv(run_dir / "tables" / "obs.csv.gz")
     channels = obs[["implant", "muscle"]].drop_duplicates()
     illus = [f for f in figures if f.startswith("forecast_illustration/")]
-    assert len(illus) == len(channels) * len(style.DRIFT_ILLUSTRATION_X_AXES)
+    assert len(illus) == len(channels) and {f.split("/")[1] for f in illus} == {"time_sweep"}
+    assert not any(f.startswith("stimulation_sweep/") for f in figures)
     assert not (run_dir / "figures" / "forecast_illustration" / "candidates.csv").exists()
     assert {Path(p).suffix for p in paths} == {".csv", ".svg"} and {Path(f).suffix for f in figures} == {".svg"}
     # the tables of the run itself are never rewritten by a replot

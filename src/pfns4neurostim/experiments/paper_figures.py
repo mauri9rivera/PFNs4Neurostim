@@ -18,7 +18,7 @@ Figures are named by title, never by number (research_design section 0 figure pl
   figures, under the paper name.
 
 The built workshop items (*Multi-PFN benchmark table*, *How TabPFN updates*) are re-rendered by
-``scripts/workshop_figures.py`` from ``configs/paper/workshop_items.yaml``; *Within-session drift tracking* by
+``scripts/workshop_figures.py`` from ``configs/paper/workshop_items.yaml``; *Spinal drift* and *Synthetic drift* by
 ``scripts/drift_tracking_figure.py``.
 
     python scripts/paper_figures.py --config configs/paper/nhp_exploration_and_reconstruction.yaml
@@ -528,7 +528,7 @@ def render_drift_context_sensitivity(cfg: dict[str, Any], out_dir: str) -> list[
         out_dir: Destination directory.
 
     Returns:
-        Written paths (pooled, then one per animal).
+        Written paths (one figure: every channel pooled, then one row per animal).
     """
     from .drift_forecast_figures import build_context_sensitivity  # noqa: PLC0415
 
