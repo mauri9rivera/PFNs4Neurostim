@@ -1,0 +1,45 @@
+# Leave-one-out ELPD of the recruitment-curve surrogates on every recorded pulse (row 2 of *Surrogates for BED in recruitment
+# curves*; user, 2026-12-26: the metric and absolute scale of Tyagi et al. 2025, Fig. 3e-g).
+#
+#   python scripts/bed_loo_elpd.py exact --dataset hbmep_tms --model tabpfn_v2_5          (main environment)
+#   python scripts/bed_loo_elpd.py hierarchical --dataset hbmep_tms                        (pfns4neurostim-hbmep environment)
+#
+# hbmep_rat includes each rat's 20 pre-sweep zero-amplitude pulses, which the paper keeps and the BED runs drop: with them it
+#   holds the paper's own 900 curves / 46,056 pulses, hbmep_tms its 162 curves / 11,058 pulses.
+# exact: one refit per pulse, settings of the stored BED runs (GP-MLL: L-BFGS), y scaler refitted without the pulse.
+# hierarchical: hbMEP's StandardHB (rectified-logistic) on all pulses jointly, PSIS-LOO by arviz. The rat row is the authors'
+#   own model, already fitted; `stored --dataset hbmep_rat` rewrites its pointwise scores (output/bed/hbmep-reproduction/pilot_w1000_s1000), not refitted here.
+out_dir: output/bed/loo-elpd
+seed: 42
+floor_nats: -20.0                 # as the BED runs (figures.elpd.floor_nats)
+online_y_scaler: minmax           # as the BED runs
+models:                           # model -> which stored run's model_params it takes
+  tabpfn_v2_5: plain
+  tabpfn_v2_5_rcft: finetuned
+  gp_mll: plain
+datasets:
+  hbmep_rat:
+    plain: output/bed/bed-reconstruction/hbmep_rat/monopolar/baseline/config.yaml
+    finetuned: output/bed/finetuning/bed-reconstruction/hbmep_rat/monopolar/baseline/config.yaml
+    builders:
+      - {builder: hbmep_rat, args: {screening_config: configs/experiment/bed_screening_hbmep_rat_monopolar.yaml, channels: null, include_noise_block: true}}
+      - {builder: hbmep_rat, args: {screening_config: configs/experiment/bed_screening_hbmep_rat_bipolar.yaml, channels: null, include_noise_block: true}}
+    stored_psis_loo:              # the authors' own joint fit (hbmep-paper 443096a3f), 4 x (1000 + 1000), max R-hat 3.09
+      file: output/bed/hbmep-reproduction/pilot_w1000_s1000/rectified_logistic_loo.npz
+      data: data/external/hbmep_rat/raw/primary/rat_scs.csv
+      muscles: [LADM, LBiceps, LDeltoid, LECR, LFCR, LTriceps]
+  hbmep_tms:
+    plain: output/bed/bed-reconstruction/hbmep_tms/baseline/config.yaml
+    finetuned: output/bed/finetuning/bed-reconstruction/hbmep_tms/baseline/config.yaml
+  ninds_apb:
+    plain: output/bed/bed-reconstruction/ninds_tms/apb/baseline/config.yaml
+    finetuned: output/bed/finetuning/bed-reconstruction/ninds_tms/apb/baseline/config.yaml
+    hierarchical: {num_warmup: 4000, num_samples: 4000}   # the paper's real-data length: 1000 + 1000 had not converged
+  ninds_adm:
+    plain: output/bed/bed-reconstruction/ninds_tms/adm/baseline/config.yaml
+    finetuned: output/bed/finetuning/bed-reconstruction/ninds_tms/adm/baseline/config.yaml
+    hierarchical: {num_warmup: 4000, num_samples: 4000}   # the paper's real-data length: 1000 + 1000 had not converged
+hierarchical:                     # model settings: configs/model/hbmep_bayes_rectified_logistic.yaml, with the pilot's chain length
+  num_warmup: 1000
+  num_samples: 1000
+  progress_bar: false             # hbmep_tms keeps this length: 26,712 against the paper's ~26,700 (max R-hat 1.43, 169 divergences)

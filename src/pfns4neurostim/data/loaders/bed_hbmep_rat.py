@@ -97,7 +97,7 @@ def _orientation(seg: np.ndarray, lat: np.ndarray) -> np.ndarray:
     return out
 
 
-def load_hbmep_rat(data_root: str, subjects: Sequence[str], muscles: Sequence[str], pulse_duration_ms: float,
+def load_hbmep_rat(data_root: str, subjects: Sequence[str], muscles: Sequence[str], pulse_duration_ms: float | None,
                    configuration: str) -> BedTrials:
     """Load the amplitude x contact-configuration sweeps of the hbMEP rat SCS file.
 
@@ -105,7 +105,8 @@ def load_hbmep_rat(data_root: str, subjects: Sequence[str], muscles: Sequence[st
         data_root: Data root; the CSV is read from ``external/hbmep_rat/raw/primary/`` (``bed_fetch`` stage ``primary``).
         subjects: Rat ids (``participant``), e.g. ``['amap01', 'amap02']``.
         muscles: AUC columns used as channels (see the module docstring for the choice).
-        pulse_duration_ms: Pulse duration of the sweep (ms); other rows (the pre-sweep noise block) are dropped.
+        pulse_duration_ms: Pulse duration of the sweep (ms); other rows (the pre-sweep noise block) are dropped. ``None``
+            keeps every row, as the paper's own analysis does (46,056 pulses with the six muscles; leave-one-out ELPD).
         configuration: ``monopolar`` or ``bipolar`` (see the module docstring).
 
     Returns:
@@ -125,7 +126,7 @@ def load_hbmep_rat(data_root: str, subjects: Sequence[str], muscles: Sequence[st
         raise ValueError(f"hbmep_rat: unknown subject(s) {unknown} or muscle(s) {sorted(set(muscles) - set(raw.columns))}; "
                          f"the file has {sorted(raw['participant'].unique())}.")
     raw = raw[raw["participant"].isin(subjects)]                                     # [N_raw, 44]
-    sweep = raw[np.isclose(raw["pulse_duration"], pulse_duration_ms)]
+    sweep = raw if pulse_duration_ms is None else raw[np.isclose(raw["pulse_duration"], pulse_duration_ms)]
     valid = np.all([sweep[c] == v for c, v in _VALID_ROW.items()], axis=0)
     df = sweep[valid].sort_values(["participant", "time_pulse"]).copy()
     df["order"] = df.groupby("participant").cumcount().astype(float)   # delivery index within the rat (both kinds)

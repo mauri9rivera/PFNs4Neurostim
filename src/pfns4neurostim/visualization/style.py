@@ -856,7 +856,7 @@ AXIS_LABELS: dict[str, str] = {
     "auc_rmse_norm_all": "AUC of all-site nRMSE\n(norm. task target range)",
     "r2_all": "$R^2$, all sites",
     # Archival-paper drafts (2026-12-03): *Active reconstruction (BED)* and the stress-regime schematics.
-    "r2_all_median": "$R^2$, all sites\n(median, IQR over tasks)",
+    "r2_all_median": "$R^2$, all sites\n(median over curves)",
     "rmse_norm_all_median": "nRMSE, all sites\n(median, IQR over tasks)",
     "n_queries_wrapped": "Queries\n(incl. $n_\\mathrm{init}$)",   # two lines: six dataset columns at double width
     "r2_reach_share": "Tasks at $R^2 \\geq \\tau$ (%)\n(tasks x reps, first crossing)",
@@ -1473,13 +1473,6 @@ BED_PAIRED_POINT_SIZE: float = 6.0
 BED_PAIRED_SPREAD: float = 0.28
 BED_PAIRED_SAME: str = "{design} (same queries)"
 BED_PAIRED_OWN: str = "{design} (each on its own design)"
-BED_MATRIX_TITLE: str = "Median AUC: design (rows) x reconstructor (columns); outlined = own design"
-BED_MATRIX_XLABEL: str = "Reconstructor"
-BED_MATRIX_YLABEL: str = "Design (queries chosen by)"
-BED_MATRIX_TEXT_COLOR: str = "white"
-BED_MATRIX_TEXT_COLOR_LIGHT_CELL: str = "black"
-#: Normalised cell value above which a matrix cell is light (viridis), so its number is drawn dark.
-BED_MATRIX_LIGHT_THRESHOLD: float = 0.6
 BED_CALIBRATION_TITLE: str = "Calibration: does the predictive SD rank the errors? (1 = perfectly, 0 = not at all)"
 #: Pad of the shared y range (fraction of the recorded values' span); predictions and bands beyond it are clipped (view
 #: only: an extrapolating GP or sigmoid would otherwise flatten the recorded curve).
@@ -1607,23 +1600,25 @@ BED_ILLUSTRATION_STYLES: tuple[str, ...] = ("default", "hbmep", "models")
 #: design): the keys it needs, all required.
 BED_EXAMPLE_KEYS: tuple[str, ...] = ("design_label", "reconstructor", "rep", "readout", "percentiles")
 
-# --- *TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC* ---------------
-#: (``visualization/paper.py``, ``experiments/paper_figures.py``; user, 2026-12-09). The shaded band marks the query counts
-#: the go / no-go read-out is taken at; the paired-difference row draws two metrics, offset horizontally, one marker each.
-PAPER_REPLAY_WINDOW_ALPHA: float = 0.12
-PAPER_REPLAY_PAIRED_YLABEL: str = "Difference from {other}\n(median, {level:.0%} CI)"
-PAPER_REPLAY_PAIRED_LABELS: dict[str, str] = {"r2": "$R^2$ (> 0: {model} better)", "nrmse": "nRMSE (< 0: {model} better)"}
-PAPER_REPLAY_PAIRED_MARKERS: dict[str, str] = {"r2": "o", "nrmse": "s"}
-PAPER_REPLAY_PAIRED_OFFSET: float = 0.12
-PAPER_REPLAY_ELPD_YLABEL: str = "ELPD, mean $\\pm$ SEM\n(nats per held-out trial)"
-PAPER_REPLAY_ELPD_XLABEL: str = "Share of the\nquery budget (%)"
-PAPER_REPLAY_ELPD_PERCENT: float = 100.0
-#: Panel text where a dataset has no row of the finetuned model yet (the run has not been reconstructed with it).
-PAPER_REPLAY_NO_ROWS_TEXT: str = "no {model}\nrows yet"
-#: Legend texts: one per model of the random-design figure; best own design and shared reference of the active figure.
-PAPER_REPLAY_MODEL_LEGEND: str = "{model}"
-PAPER_REPLAY_ACTIVE_LEGEND: str = "{model}, {design}"
-PAPER_REPLAY_REFERENCE_LEGEND: str = "{model}, {design} design"
+# --- *Surrogates for BED in recruitment curves* (``visualization/paper.py``; user, 2026-12-26; after Tyagi et al. 2025, Fig. 3)
+#: The rectified-logistic model is fitted per curve in the example and R^2 rows and hierarchically in the ELPD row: the
+#: figure says which, where it is drawn. Other models keep :func:`model_label`.
+PAPER_RECRUITMENT_LEGEND: dict[str, str] = {"hbmep_rectified_logistic": "Rectified-logistic, per curve"}
+#: The reference model of this figure is black: the baseline grey is too pale for a main comparator.
+PAPER_RECRUITMENT_COLORS: dict[str, str] = {"hbmep_rectified_logistic": BED_HBMEP_MEAN_COLOR}
+PAPER_RECRUITMENT_TITLES: dict[str, str] = {"hbmep_rectified_logistic": "Rectified-logistic"}
+PAPER_LOO_LABELS: dict[str, str] = {"hbmep_rectified_logistic": "Rect.-logistic\n(hierarchical)"}
+PAPER_LOO_XLABEL: str = "Leave-one-out ELPD, summed over MEPs (nats, higher is better)"
+PAPER_LOO_TITLE: str = "{title}\n{pulses:,} MEPs, {curves:,} curves"
+PAPER_LOO_LEGEND: dict[str, str] = {"elpd": "ELPD $\\pm$ SE", "delta": "Difference from the best model $\\pm$ SE"}
+#: Vertical offset of the difference triangle above its model's circle (rows are 1 apart), and the row margins.
+PAPER_LOO_DELTA_OFFSET: float = 0.26
+PAPER_LOO_YLIM_PAD: tuple[float, float] = (0.45, 0.6)
+PAPER_LOO_X_TICKS: int = 3
+#: Opacity at the centre of the shaded predictive of the example fits (all nested intervals stacked).
+PAPER_DENSITY_MAX_ALPHA: float = 0.6
+PAPER_RECRUITMENT_SCORE: str = "$R^2$ {r2:.2f}"
+PAPER_RECRUITMENT_NOTE: str = "{title}, one curve after {t} of {total} random pulses ({percent:.0f} % of the budget)"
 
 # --- BED E2: queries to a reconstruction threshold (``visualization/bed_threshold.py``; user, 2026-12-04) ------------
 #: Sub-folder of ``figures/`` of the E2 figures.
@@ -1646,17 +1641,6 @@ BED_E2_BAND_ALPHA: float = 0.15
 BED_E2_TAU_LINESTYLE: str = ":"
 BED_E2_CENSORED_MARKER: str = "o"
 BED_E2_PERCENT: float = 100.0
-
-# --- *Active reconstruction (BED)* paper draft (``visualization/paper.py``; user, 2026-12-05) -----------------------
-#: Panel text where the E2 row has nothing to draw: the dataset declares no threshold.
-PAPER_TAU_NOT_DECLARED_TEXT: str = "threshold $\\tau$\nnot declared"
-#: The declared threshold, written in the panel of its E2 curve, and where (axes fraction, upper left, va top).
-PAPER_REACH_TAU_NOTE: str = "$R^2 \\geq {tau:g}$"
-PAPER_REACH_TAU_NOTE_XY: tuple[float, float] = (0.05, 0.95)
-#: Each surrogate's best own design, one line per surrogate in its colour (axes fraction: right edge of the first
-#: line from the bottom, and the line step upward).
-PAPER_DESIGN_NOTE_XY: tuple[float, float] = (0.97, 0.04)
-PAPER_DESIGN_NOTE_LINE_STEP: float = 0.1
 
 # --- BED waveform curves (Hyp D, in-house sweep; ``visualization/bed_waveform_curves.py``, user 2026-12-02) ---------
 #: Sub-folder of ``figures/`` holding the surrogate-reconstructed screening views (one sub-folder per surrogate).

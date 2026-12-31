@@ -1,0 +1,96 @@
+# Synthetic recruitment-curve prior, TEST SET of the 2026-12-27 revision: known truth, quieter baseline, 5 to 100 pulses.
+#
+# recruitment_prior_quiet_baseline.yaml with only the lines marked "TEST SET" changed. Every model is scored on this same set.
+# It shares the noise ranges of versions A and C, so it favours them over RC and version B: it is read for the errors in
+# threshold, S50 and saturation, and never chooses a version (rule: configs/experiment/finetune_recruitment_revision.yaml).
+#
+# Units: intensity x is the task's MinMax, [0, 1] = the tested range. Responses are in units of the rise h (h = 1 in
+#   the normalised mode), so every response-scale value below is a fraction of the rise.
+# Every axis takes its weights from this file; an axis with one option of weight 1 (or a weight-0 option) is "off".
+# Each Stage 3 ablation arm is a sibling file that changes exactly one axis; the file diff names the arm.
+
+name: recruitment_prior_quiet_test
+seed: 42                      # base seed; task i is drawn with seeding.rng_for(generator_id, split, i, base_seed=seed)
+validation_seed: 43           # held-out synthetic validation tasks use a disjoint seed stream (first principles)
+test_seed: 45                 # TEST SET: its own seed stream (44 is the first test set's)
+
+# Axis 1: shape family ------------------------------------------------------------------------------------------------
+family:
+  weights: {rectified_logistic: 1.0, logistic5: 0.0, gp_warp: 0.0}   # TEST SET: rectified-logistic only, as the first test set
+  rectified_logistic:
+    eps: 1.0e-3                         # hbMEP StandardHB rectifier smoothing (hbmep.model.standard.EPS), as a fraction
+                                        # of the rise h (the curve passes eps * h; equal to hbMEP at h = 1)
+    inflection_over_rise: [0.05, 5.0]   # v / h, log-uniform (first principles: from a sharp corner to a slow onset)
+  logistic5:
+    asymmetry: [0.2, 5.0]               # v, log-uniform; v = 1 is the logistic with 4 parameters (first principles)
+  gp_warp:
+    kernel: squared_exponential
+    lengthscale: [0.05, 0.5]            # fraction of the range, log-uniform
+    positive_transform: softplus
+    n_grid: 256                         # resolution of the warp's cumulative integral (first principles)
+
+# Axis 2: recruitment moment (half-maximal intensity s, or threshold for "beyond") -------------------------------------
+recruitment_moment:
+  weights: {in_range: 0.84210526, late: 0.10526316, beyond: 0.0, early: 0.05263158}   # TEST SET: training weights / 0.95, beyond excluded
+  in_range: {s50: [0.1, 0.9]}           # uniform; full rise visible
+  late:     {s50: [0.9, 1.3]}           # uniform; rise starts in range, saturation never reached
+  beyond:   {threshold: [1.0, 1.5]}     # uniform; never recruited in range: flat, noise-only curve
+  early:    {s50: [-0.3, 0.1]}          # uniform; already on the rise or the plateau at the lowest intensity
+
+# Axis 3: steepness ----------------------------------------------------------------------------------------------------
+steepness:
+  rise_width: [0.02, 1.0]               # intensity distance from 10 % to 90 % of the rise, log-uniform
+  rise_fractions: [0.1, 0.9]            # definition of the rise width; growth b is solved from it per family
+
+# Axis 4: magnitude ----------------------------------------------------------------------------------------------------
+magnitude:
+  weights: {normalised: 1.0, raw: 0.0}
+  normalised: {offset: [0.0, 0.2], rise: 1.0}               # offset g uniform, as a fraction of the rise
+  raw: {peak: [1.0e-3, 10.0], offset_fraction: [0.0, 0.2]}  # peak log-uniform over 4 decades (arbitrary units); off
+
+# Axis 5: noise --------------------------------------------------------------------------------------------------------
+# y = g + r + e. r ~ Gamma on the rise above the offset (hbMEP form, rate 1/c1 + 1/(c2 (mu - g))), zero where the rise
+# is below rise_eps. e = additive positive floor, Gamma with coefficient of variation floor_cv, its SD drawn on its own
+# scale (floor_sd_over_rise). The Gamma part carries N = Var_grid(mu) / 10^(snr_db / 10) on average over the grid, solved
+# through a common scale on (c1, c2) at the drawn ratio: snr_db describes the noise on the rise alone.
+noise:
+  snr_db: [-3.0, 20.0]                  # uniform in decibels (= log-uniform in power ratio); data/snr.py definition
+  floor_sd_over_rise: [0.0001, 0.2]     # log-uniform, per curve, in rise units (user, 2026-12-27)
+  c1_over_c2: [0.1, 10.0]               # log-uniform (first principles: Poisson-like to coefficient-of-variation-like)
+  floor_cv: 1.0                         # first principles
+  rise_eps: 1.0e-6                      # below this rise, r = 0 (no Gamma draw)
+  beyond_floor_sd: [0.0001, 0.2]        # beyond-range curves: the same baseline range (user, 2026-12-27)
+
+# Axis 6: outliers (off in the minimal first version) ------------------------------------------------------------------
+outliers:
+  weights: {none: 1.0, some: 0.0}
+  none: {}
+  some: {share: [0.0, 0.05], scale_over_rise: [1.0, 3.0]}
+
+# Axis 7: context size -------------------------------------------------------------------------------------------------
+context_size:
+  fixed: [5, 8, 12, 20, 30, 60, 100]    # TEST SET: task i has sizes[i % 7] pulses
+
+# Axis 8: placement of the context intensities -------------------------------------------------------------------------
+placement:
+  weights: {grid: 0.5, uniform: 0.5, clustered: 0.0}
+  grid:
+    master_levels: 64                   # equispaced on [0, 1], as hbMEP's simulations (nested subsets of 64)
+    levels: [4, 6, 8, 12, 16, 24, 32, 48, 64]   # K uniform over the values with ceil(n / K) <= max_repeats; the K
+                                        # levels are a nested subset of the master grid (round(linspace(0, 63, K)));
+                                        # if K > n, n of those K levels are taken the same way (one trial each),
+                                        # else the K levels are cycled in random order until n trials
+    max_repeats: 8                      # hbMEP's simulations use 1-8 repetitions
+  uniform: {}
+  clustered: {uniform_share: 0.5, width_over_rise: 1.0}   # off (Stage 3)
+
+# Axis 9: query intensities (training targets) -------------------------------------------------------------------------
+query:
+  weights: {uniform: 1.0, around_rise: 0.0}
+  n_query: 128                          # per task, fixed so batches stack (first principles)
+  around_rise: {width_over_rise: 1.0}   # off (Stage 3)
+
+# Stored with every task -----------------------------------------------------------------------------------------------
+store:
+  mean_grid_points: 100                 # noise-free mean on an equispaced grid over [0, 1]
+  flat_context_sd: 1.0e-3               # context SD below this (rise units) sets flat_context_flag; the task is kept

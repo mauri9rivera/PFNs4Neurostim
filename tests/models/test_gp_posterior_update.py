@@ -111,7 +111,7 @@ def test_conditioned_jitters_a_singular_kernel_instead_of_raising() -> None:
     y = np.repeat(np.array([1.0, -1.0]), 6)                               # [12]
     # noise exactly 0 makes K singular rather than merely ill-conditioned: with duplicate rows it has an
     # exact zero eigenvalue, which is the limit the converged fit was approaching on the real channel.
-    hp = {"lengthscale": np.array([0.5, 0.5]), "outputscale": 1.0, "noise": 0.0, "mean": 0.0}
+    hp = {"kernel": "rbf", "lengthscale": np.array([0.5, 0.5]), "outputscale": 1.0, "noise": 0.0, "mean": 0.0}
     with pytest.warns(RuntimeWarning, match="relative jitter"):
         L, alpha = GPSurrogate._conditioned(X, y, hp)
     assert np.isfinite(L).all() and np.isfinite(alpha).all()
@@ -123,7 +123,7 @@ def test_conditioned_is_untouched_when_the_kernel_is_well_conditioned(recwarn) -
     rng = np.random.default_rng(0)
     X = rng.uniform(size=(10, 2))                                          # [10, 2]
     y = rng.normal(size=10)                                                # [10]
-    hp = {"lengthscale": np.array([0.3, 0.3]), "outputscale": 1.0, "noise": 1e-2, "mean": 0.0}
+    hp = {"kernel": "rbf", "lengthscale": np.array([0.3, 0.3]), "outputscale": 1.0, "noise": 1e-2, "mean": 0.0}
     L, alpha = GPSurrogate._conditioned(X, y, hp)
     K = GPSurrogate._rbf(X, X, hp) + hp["noise"] * np.eye(10)
     np.testing.assert_allclose(L, np.linalg.cholesky(K))
@@ -138,6 +138,6 @@ def test_conditioned_fails_loudly_on_a_hopeless_kernel() -> None:
     """
     X = np.zeros((6, 2))                                                   # [6, 2] all identical
     y = np.array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0])                        # [6]
-    hp = {"lengthscale": np.array([1e8, 1e8]), "outputscale": -1.0, "noise": -1.0, "mean": 0.0}
+    hp = {"kernel": "rbf", "lengthscale": np.array([1e8, 1e8]), "outputscale": -1.0, "noise": -1.0, "mean": 0.0}
     with pytest.raises(RuntimeError, match="not positive definite"):
         GPSurrogate._conditioned(X, y, hp)

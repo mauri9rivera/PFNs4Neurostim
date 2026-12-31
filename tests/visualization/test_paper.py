@@ -113,99 +113,49 @@ def test_r2_convergence_does_not_modify_input(convergence_steps: pd.DataFrame) -
     pd.testing.assert_frame_equal(convergence_steps, before)
 
 
-# ── draw_r2_convergence ───────────────────────────────────────────────────────
+# ── draw_convergence ──────────────────────────────────────────────────────────
 
-def test_draw_r2_convergence_one_line_per_series(ax, convergence_steps: pd.DataFrame) -> None:
-    extra = convergence_steps[convergence_steps["design"] == "random"].assign(design="eig2", r2_all=0.1)
-    steps = pd.concat([convergence_steps, extra], ignore_index=True)
-    series = [dict(reconstructor=PFN, design="eig", linestyle="-", legend="PFN on eig"),
-              dict(reconstructor=PFN, design="eig2", linestyle="--", legend="PFN on eig2")]
-    P.draw_r2_convergence(ax, steps, series)
-    assert len(ax.lines) == 2
-    assert [ln.get_label() for ln in ax.lines] == ["PFN on eig", "PFN on eig2"]
-    assert [ln.get_linestyle() for ln in ax.lines] == ["-", "--"]
-    np.testing.assert_allclose(ax.lines[0].get_ydata(), [0.3, 0.7])
-    np.testing.assert_allclose(ax.lines[0].get_xdata(), [5.0, 10.0])
-    assert ax.lines[0].get_color() == style.model_style(PFN).color
-    assert len(ax.collections) == 2   # one IQR band each
+def test_draw_convergence_lines_bands_and_limits(ax, convergence_steps: pd.DataFrame) -> None:
+    series = [dict(reconstructor=PFN, design="eig", linestyle="-", legend="own"),
+              dict(reconstructor=PFN, design="random", linestyle="--", legend="ref", reference=True)]
+    P.draw_convergence(ax, convergence_steps, series, value="r2_all", ylabel="y", ylim=(0.4, 1.0))
+    own, ref = ax.lines
+    np.testing.assert_allclose(own.get_ydata(), [0.3, 0.7])
+    assert own.get_color() == style.model_style(PFN).color and ref.get_linestyle() == "--"
+    assert ref.get_alpha() == style.BED_E2_REFERENCE_ALPHA and len(ax.collections) == 1   # no band on a reference
+    assert ax.get_ylim() == (0.4, 1.0) and ax.get_ylabel() == "y"
 
 
-def test_draw_r2_convergence_axis_limits_and_labels(ax, convergence_steps: pd.DataFrame) -> None:
-    series = [dict(reconstructor=PFN, design="eig", linestyle="-", legend="x")]
-    P.draw_r2_convergence(ax, convergence_steps, series)
-    assert ax.get_ylim() == (style.R2_AXIS_FLOOR, 1.0)
-    assert ax.get_xlabel() == style.axis_label("n_queries_wrapped")
-    assert ax.get_ylabel() == style.axis_label("r2_all_median")
+def test_draw_convergence_without_bands(ax, convergence_steps: pd.DataFrame) -> None:
+    series = [dict(reconstructor=PFN, design="eig", linestyle="-", legend="own")]
+    P.draw_convergence(ax, convergence_steps, series, value="r2_all", ylabel="y", band=False)
+    assert len(ax.lines) == 1 and not ax.collections
 
 
-def test_draw_r2_convergence_custom_floor(ax, convergence_steps: pd.DataFrame) -> None:
-    series = [dict(reconstructor=PFN, design="eig", linestyle="-", legend="x")]
-    P.draw_r2_convergence(ax, convergence_steps, series, floor=-0.25)
-    assert ax.get_ylim() == (-0.25, 1.0)
-
-
-def test_draw_r2_convergence_raises_on_unknown_series(ax, convergence_steps: pd.DataFrame) -> None:
-    series = [dict(reconstructor=PFN, design="nope", linestyle="-", legend="x")]
+def test_draw_convergence_raises_on_unknown_series(ax, convergence_steps: pd.DataFrame) -> None:
     with pytest.raises(ValueError):
-        P.draw_r2_convergence(ax, convergence_steps, series)
+        P.draw_convergence(ax, convergence_steps, [dict(reconstructor=PFN, design="nope", linestyle="-", legend="x")],
+                           value="r2_all", ylabel="y")
 
 
-def test_draw_r2_convergence_reference_series_is_lighter_thinner_and_has_no_band(
-        ax, convergence_steps: pd.DataFrame) -> None:
-    series = [dict(reconstructor=PFN, design="eig", linestyle="-", legend="best"),
-              dict(reconstructor=PFN, design="random", linestyle="-", legend="ref", reference=True)]
-    P.draw_r2_convergence(ax, convergence_steps, series)
-    best, ref = ax.lines
-    assert best.get_alpha() in (None, 1.0) and ref.get_alpha() == style.BED_E2_REFERENCE_ALPHA
-    assert ref.get_linewidth() == style.BED_E2_REFERENCE_WIDTH < best.get_linewidth()
-    assert len(ax.collections) == 1   # the band of the best series only
+# ── draw_loo_elpd ─────────────────────────────────────────────────────────────
 
-
-def test_draw_design_note_one_coloured_line_per_reconstructor_bottom_up(ax) -> None:
-    P.draw_design_note(ax, [(PFN, "epig"), (GP, "eig")])
-    assert [t.get_text() for t in ax.texts] == ["epig", "eig"]
-    assert ax.texts[0].get_color() == style.model_style(PFN).color
-    assert ax.texts[1].get_color() == style.model_style(GP).color
-    assert ax.texts[1].get_position()[1] - ax.texts[0].get_position()[1] == pytest.approx(
-        style.PAPER_DESIGN_NOTE_LINE_STEP)
-
-
-def _reach_frame() -> pd.DataFrame:
-    """``reach_share`` rows of two systems over three query counts (share is a fraction)."""
-    rows = []
-    for recon, label, shares in ((PFN, "eig:tabpfn_v2_5", (0.0, 0.5, 1.0)), (PFN, "random", (0.0, 0.25, 0.5)),
-                                 (GP, "eig_gp:gp_mll", (0.25, 0.5, 0.75))):
-        for n, share in zip((5, 10, 15), shares):
-            rows.append({"reconstructor": recon, "design_label": label, "crossing": "first", "n_queries": n,
-                         "share": share, "n_cells": 4})
-    return pd.DataFrame(rows)
-
-
-def test_draw_queries_reach_one_step_line_per_series_in_percent(ax) -> None:
-    series = [dict(reconstructor=PFN, design_label="eig:tabpfn_v2_5", linestyle="-", legend="best"),
-              dict(reconstructor=PFN, design_label="random", linestyle="-", legend="ref", reference=True)]
-    P.draw_queries_reach(ax, _reach_frame(), series, tau=0.9, ylim=(0, 100))
-    assert [ln.get_label() for ln in ax.lines] == ["best", "ref"]
-    np.testing.assert_allclose(ax.lines[0].get_xdata(), [5, 10, 15])
-    np.testing.assert_allclose(ax.lines[0].get_ydata(), [0.0, 50.0, 100.0])
-    assert ax.lines[0].get_drawstyle() == "steps-post"
-    assert ax.lines[1].get_alpha() == style.BED_E2_REFERENCE_ALPHA
-    assert ax.lines[0].get_color() == style.model_style(PFN).color
-
-
-def test_draw_queries_reach_axes_note_and_labels(ax) -> None:
-    series = [dict(reconstructor=GP, design_label="eig_gp:gp_mll", linestyle="-", legend="gp")]
-    P.draw_queries_reach(ax, _reach_frame(), series, tau=0.6, ylim=(0, 100))
-    assert ax.get_ylim() == (0.0, 100.0)
-    assert [t.get_text() for t in ax.texts] == [style.PAPER_REACH_TAU_NOTE.format(tau=0.6)]
-    assert ax.get_xlabel() == style.axis_label("n_queries_wrapped")
-    assert ax.get_ylabel() == style.axis_label("r2_reach_share")
-
-
-def test_draw_queries_reach_raises_on_a_system_without_rows(ax) -> None:
-    series = [dict(reconstructor=GP, design_label="random", linestyle="-", legend="x")]
-    with pytest.raises(ValueError, match="no reach rows"):
-        P.draw_queries_reach(ax, _reach_frame(), series, tau=0.9, ylim=(0, 100))
+def test_draw_loo_elpd_draws_absolute_sums_in_the_given_order(ax) -> None:
+    table = pd.DataFrame({"model": [PFN, GP], "n_pulses": 1262, "n_curves": 19, "elpd": [26700.0, 26500.0],
+                          "se": [300.0, 310.0], "delta": [0.0, -200.0], "delta_se": [0.0, 40.0]})
+    P.draw_loo_elpd(ax, table, order=[GP, PFN], title="Set")
+    best, other, delta = [c[0] for c in ax.containers[:3]]                                # the best model has no triangle
+    assert [float(c.get_xdata(orig=False)[0]) for c in (best, other, delta)] == [26700.0, 26500.0, 26500.0]
+    assert [float(c.get_ydata(orig=False)[0]) for c in (best, other)] == [0.0, 1.0]
+    assert [c.get_color() for c in (best, other, delta)] == [style.model_color(PFN), style.model_color(GP), style.model_color(GP)]
+    handles, labels = ax.get_legend_handles_labels()
+    assert labels == list(style.PAPER_LOO_LEGEND.values()) and all(h[0].get_color() == style.OUTLINE_COLOR for h in handles)
+    assert [t.get_text() for t in ax.get_yticklabels()] == ["TabPFN-2.5", "GP-MLL"]        # bottom to top
+    assert ax.get_title() == "Set\n1,262 MEPs, 19 curves"
+    with pytest.raises(ValueError, match="does not match"):
+        P.draw_loo_elpd(ax, table, order=[GP], title="Set")
+    P.draw_loo_elpd(ax, table, order=[GP, PFN], title="Set", model_labels=False)
+    assert [t.get_text() for t in ax.get_yticklabels()] == ["", ""] and len(ax.get_yticks()) == 2
 
 
 # ── draw_interaction_curves ───────────────────────────────────────────────────

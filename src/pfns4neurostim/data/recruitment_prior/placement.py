@@ -1,13 +1,18 @@
 """Axes 7, 8 and 9 of the recruitment-curve prior: context size, context placement and query intensities.
 
-Spec: ``docs/recruitment_curve_finetuning/generator_spec.md`` (Axes 7-9). Declared values:
+Spec: ``.research_assistant/docs/technical-notes/generator_spec.md`` (Axes 7-9). Declared values:
 ``configs/generator/recruitment_prior_mvp.yaml`` (``context_size``, ``placement``, ``query`` blocks).
 
 Every axis takes its option weights from the config, so an axis is switched off by giving one option weight 1.
 Placement and query modes live in registries keyed by the YAML option names (:data:`PLACEMENT_MODES`,
-:data:`QUERY_MODES`), so a Stage 3 mode is one new entry. Modes with weight 0 in the minimal first version
-(``clustered``, ``around_rise``) are registered as functions that raise :class:`NotImplementedError` with the plan
-stage that implements them.
+:data:`QUERY_MODES`), so a Stage 3 mode is one new entry. ``clustered`` (weight 0) is registered as a function that
+raises :class:`NotImplementedError` with the plan stage that implements it.
+
+**Queries around the rise (Axis 9, ``around_rise``; user, 2026-12-30).** Each query is drawn around one of two centres,
+the 10 % point of the rise (the threshold as it is scored, not the rectified-logistic's own ``a``) and the half-maximal
+intensity, picked with equal probability: a normal with SD ``width_over_rise * rise_width``, truncated to [0, 1] (never
+clipped, which would pile queries on the edges). A centre outside [0, 1] is left out; with none left the queries are
+uniform. ``query_centres`` in the record counts the centres used (0 = the uniform fallback).
 
 **Grid rule (Axis 8).** A master grid of ``master_levels`` equispaced points on ``[0, 1]``. ``K`` is drawn uniformly
 over the declared ``levels`` with ``ceil(n / K) <= max_repeats``. The ``K`` levels are the master indices
@@ -22,14 +27,17 @@ exceed the grid size (consecutive values are at least 1 apart).
 from __future__ import annotations
 
 import math
-from typing import Any, Callable
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 
 import numpy as np
+from scipy.special import ndtr, ndtri
 
 from pfns4neurostim.data.recruitment_prior.sampling import draw_option
 
 __all__ = [
     "FIXED_REGIME",
+    "RiseWindow",
     "nested_indices",
     "sample_context_size",
     "place_context",
@@ -37,6 +45,21 @@ __all__ = [
     "PLACEMENT_MODES",
     "QUERY_MODES",
 ]
+
+
+@dataclass(frozen=True)
+class RiseWindow:
+    """Where a curve rises, in intensity units: what ``around_rise`` needs to know about it.
+
+    Attributes:
+        onset: Intensity of the low rise fraction (10 %).
+        s50: Half-maximal intensity.
+        width: Rise width (10 % to 90 %), > 0.
+    """
+
+    onset: float
+    s50: float
+    width: float
 
 
 def nested_indices(n_total: int, n_pick: int) -> np.ndarray:
@@ -142,15 +165,27 @@ def _place_clustered(mode_cfg: dict[str, Any], n: int, rng: np.random.Generator)
                               "it is implemented in plan Stage 3 (generator_spec Axis 8).")
 
 
-def _query_uniform(mode_cfg: dict[str, Any], n_query: int, rng: np.random.Generator) -> np.ndarray:
+def _query_uniform(mode_cfg: dict[str, Any], n_query: int, rng: np.random.Generator,
+                   rise: Optional[RiseWindow]) -> tuple[np.ndarray, dict[str, Any]]:
     """Uniform random query intensities on [0, 1]."""
-    return rng.uniform(0.0, 1.0, size=n_query)                             # [n_query]
+    return rng.uniform(0.0, 1.0, size=n_query), {}                         # [n_query]
 
 
-def _query_around_rise(mode_cfg: dict[str, Any], n_query: int, rng: np.random.Generator) -> np.ndarray:
-    """Dense-around-the-rise query intensities: not implemented in the minimal first version."""
-    raise NotImplementedError("query mode 'around_rise' has weight 0 in the minimal first version; "
-                              "it is implemented in plan Stage 3 (generator_spec Axis 9).")
+def _query_around_rise(mode_cfg: dict[str, Any], n_query: int, rng: np.random.Generator,
+                       rise: Optional[RiseWindow]) -> tuple[np.ndarray, dict[str, Any]]:
+    """Query intensities around the 10 % point and the half-maximal intensity (rule: module docstring)."""
+    if rise is None:
+        raise ValueError("query mode 'around_rise' needs the curve's RiseWindow.")
+    sd = float(mode_cfg["width_over_rise"]) * rise.width
+    if not (math.isfinite(sd) and sd > 0.0):
+        raise ValueError(f"query mode 'around_rise': the spread must be finite and > 0, got {sd}.")
+    centres = np.array([c for c in (rise.onset, rise.s50) if 0.0 <= c <= 1.0])               # [n_centres]
+    if centres.size == 0:
+        return rng.uniform(0.0, 1.0, size=n_query), {"query_centres": 0}
+    mu = centres[rng.integers(0, centres.size, size=n_query)]                                # [n_query]
+    low, high = ndtr((0.0 - mu) / sd), ndtr((1.0 - mu) / sd)                                 # [n_query] each
+    x = mu + sd * ndtri(rng.uniform(low, high))                                              # [n_query], truncated normal
+    return np.clip(x, 0.0, 1.0), {"query_centres": int(centres.size)}                        # clip: rounding only
 
 
 #: Placement modes by YAML option name: ``(mode_cfg, n, rng) -> (x [n], record)``.
@@ -160,8 +195,9 @@ PLACEMENT_MODES: dict[str, Callable[[dict[str, Any], int, np.random.Generator], 
     "clustered": _place_clustered,
 }
 
-#: Query modes by YAML option name: ``(mode_cfg, n_query, rng) -> x [n_query]``.
-QUERY_MODES: dict[str, Callable[[dict[str, Any], int, np.random.Generator], np.ndarray]] = {
+#: Query modes by YAML option name: ``(mode_cfg, n_query, rng, rise) -> (x [n_query], record)``.
+QUERY_MODES: dict[str, Callable[[dict[str, Any], int, np.random.Generator, Optional[RiseWindow]],
+                                tuple[np.ndarray, dict[str, Any]]]] = {
     "uniform": _query_uniform,
     "around_rise": _query_around_rise,
 }
@@ -199,22 +235,27 @@ def place_context(cfg_placement: dict[str, Any], n: int, rng: np.random.Generato
     return x, {"placement": mode, **record}
 
 
-def sample_query(cfg_query: dict[str, Any], rng: np.random.Generator) -> tuple[np.ndarray, dict[str, Any]]:
+def sample_query(cfg_query: dict[str, Any], rng: np.random.Generator,
+                 rise: Optional[RiseWindow] = None) -> tuple[np.ndarray, dict[str, Any]]:
     """Draw the ``n_query`` query intensities on [0, 1] with a mode drawn by weight (Axis 9).
 
     Args:
         cfg_query: The ``query`` block (``weights``, ``n_query`` and one sub-config per mode).
         rng: Random generator.
+        rise: Where the curve rises (needed by ``around_rise``).
 
     Returns:
-        ``(x_query, record)``: intensities, shape [n_query]; and ``{'query_mode'}``.
+        ``(x_query, record)``: intensities, shape [n_query]; and ``{'query_mode'}``, plus ``query_centres`` in
+        ``around_rise`` mode.
 
     Raises:
-        NotImplementedError: If ``around_rise`` (weight 0 in the MVP) is drawn.
+        ValueError: If ``n_query < 1``, or ``around_rise`` is drawn without ``rise``.
     """
     n_query = int(cfg_query["n_query"])
     if n_query < 1:
         raise ValueError(f"sample_query: n_query must be >= 1, got {n_query}.")
     mode = draw_option(cfg_query["weights"], rng)
-    x = _dispatch(QUERY_MODES, mode, "query")(cfg_query.get(mode, {}), n_query, rng)   # [n_query]
-    return x, {"query_mode": mode}
+    x, record = _dispatch(QUERY_MODES, mode, "query")(cfg_query.get(mode, {}), n_query, rng, rise)   # [n_query]
+    if x.shape != (n_query,) or not np.isfinite(x).all() or x.min() < 0.0 or x.max() > 1.0:
+        raise RuntimeError(f"sample_query: mode {mode!r} produced invalid intensities (shape {x.shape}).")
+    return x, {"query_mode": mode, **record}

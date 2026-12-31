@@ -34,6 +34,9 @@ needs no special case; a bar-distribution model is also asked for its own densit
   the piece of a late or early curve visible on [0, 1]). A curve that does not cross the level inside [0, 1] (it never
   reaches it, or is already at or above it at the lowest intensity) gives NaN: the task is excluded from that metric
   and the exclusion is reported, never dropped silently.
+* ``saturation_err`` (user, 2026-12-27): absolute error of the predicted mean at the highest intensity, as a fraction of
+  the rise. Defined only when the true curve has reached ``saturation_fraction`` of its rise there, else NaN (excluded
+  and counted): a curve that has not saturated in range has no saturation to read.
 
 **Calibration** (plan Step 9, user 2026-12-10), on the query observations:
 
@@ -65,17 +68,18 @@ from pfns4neurostim.evaluation.predictive_density import floor_log_density_span,
 __all__ = ["METRICS", "EXCLUDABLE_METRICS", "coverage_column", "metric_columns", "calibration_scores", "target_range", "true_mean_at", "true_signal_share", "true_level",
            "level_crossing",
            "crossing_error",
+           "saturation_error",
            "score_task"]
 
 #: Value columns of a task row (everything but identifiers), in output order.
 METRICS: tuple[str, ...] = ("r2", "rmse_norm", "elpd", "n_floored", "rmse_true_norm", "r2_true", "threshold_err",
-                            "half_max_err", "crps_norm", "sd_context", "sd_query", "sd_ratio", "fit_time_s")
+                            "half_max_err", "saturation_err", "crps_norm", "sd_context", "sd_query", "sd_ratio", "fit_time_s")
 #: Prefix of the coverage columns (``cover_50`` for the central 50 % interval); their levels come from the config.
 COVERAGE_PREFIX = "cover_"
 
 #: Metrics that are NaN (the task excluded from them, and counted): the crossing errors when a curve has no crossing,
-#: ``r2_true`` when the true mean is flat over the query intensities (see ``flat_signal_tolerance`` of :func:`score_task`).
-EXCLUDABLE_METRICS: tuple[str, ...] = ("r2_true", "threshold_err", "half_max_err")
+#: ``saturation_err`` when the true curve does not saturate in range, ``r2_true`` when the true mean is flat over the query intensities (see ``flat_signal_tolerance`` of :func:`score_task`).
+EXCLUDABLE_METRICS: tuple[str, ...] = ("r2_true", "threshold_err", "half_max_err", "saturation_err")
 #: ``min_sites`` argument of the BED readouts; ``r2`` and ``rmse_norm`` ignore it (only ``sigma_spearman`` uses it).
 _READOUT_MIN_SITES = 2
 
@@ -206,6 +210,23 @@ def crossing_error(x: np.ndarray, true_curve: np.ndarray, predicted_curve: np.nd
     return abs(level_crossing(x, predicted_curve, level) - level_crossing(x, true_curve, level))
 
 
+def saturation_error(task: CurveTask, predicted_curve: np.ndarray, fraction: float) -> float:
+    """Error of the predicted response at the highest intensity, for a curve that saturates in range.
+
+    Args:
+        task: A rectified-logistic task.
+        predicted_curve: Predicted mean curve on the store grid, shape [G].
+        fraction: Share of the rise the true curve must have reached at the highest intensity.
+
+    Returns:
+        ``|predicted - true| / rise`` at the last grid point, or NaN when the true curve is below that share.
+    """
+    truth = float(task.mean_grid[-1])
+    if truth < true_level(task, fraction):
+        return float("nan")
+    return abs(float(predicted_curve[-1]) - truth) / float(task.knobs["native_h"])
+
+
 def true_signal_share(task: CurveTask) -> float:
     """Variance of the true mean at the query intensities over the variance of the query observations.
 
@@ -283,6 +304,7 @@ def score_task(
     floor_nats: float,
     threshold_fraction: float,
     half_max_fraction: float,
+    saturation_fraction: float,
     flat_signal_tolerance: float,
     coverage_levels: tuple[float, ...],
     crps_levels: int,
@@ -300,6 +322,7 @@ def score_task(
         floor_nats: Per-observation log-density floor, nats on the range-normalised scale (BED uses -20).
         threshold_fraction: Level fraction of the threshold (``steepness.rise_fractions[0]`` of the generator config).
         half_max_fraction: Level fraction of the half-maximal intensity (0.5).
+        saturation_fraction: Share of its rise a curve must reach in range to have a ``saturation_err``.
         flat_signal_tolerance: ``r2_true`` is NaN (excluded) when ``var(true mean at the queries)`` is at most this
             fraction of ``var(y_query)``: R^2 against an (almost) constant truth is undefined.
         coverage_levels: Probabilities of the central predictive intervals whose coverage is reported.
@@ -347,6 +370,7 @@ def score_task(
                                                                      _READOUT_MIN_SITES),
         "threshold_err": crossing_error(x_grid, task.mean_grid, mean_grid, true_level(task, threshold_fraction)),
         "half_max_err": crossing_error(x_grid, task.mean_grid, mean_grid, true_level(task, half_max_fraction)),
+        "saturation_err": saturation_error(task, mean_grid, saturation_fraction),
         "crps_norm": float(np.mean(crps)) / scale,
         **coverage,
         "sd_context": sd_context,

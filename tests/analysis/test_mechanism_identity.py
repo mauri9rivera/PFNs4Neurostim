@@ -1,4 +1,4 @@
-"""Cell identities that must not move: the single update-analysis run (``bayes_update/nhp/baseline``).
+"""Cell identities that must not move: the single update-analysis run (``bayes_update/nhp/matern52_adam`` since 2026-12-24).
 
 Since 2026-11-22 one config produces it (``mechanism_bayes_update_nhp.yaml``: t 30-160, 10 draws, K2 level 1, 22 NHP
 channels, plus the t = 40 exemplar). Its cells were computed on Narval for OMEGA Phase 1 (refinement and long-t
@@ -21,11 +21,12 @@ from pfns4neurostim.experiments import mechanism
 
 #: ``(config, kind) -> (n cells, md5 of the sorted cell keys)``, pinned 2026-11-22 when the Phase 1 runs were folded into
 #: one (1,982 cells, all served from the cache). The pre-amendment grid's pins (config archived the same day) are in git
-#: history; they moved deliberately on 2026-10-28 (GP restart rule) and 2026-11-05 (CDF readouts).
+#: history; they moved deliberately on 2026-10-28 (GP restart rule), 2026-11-05 (CDF readouts) and 2026-12-24 (GP-MLL and
+#: GP-fixed on Matern-5/2, GP-MLL fitted with Adam; tag matern52_adam, so the 2026-11-22 cells stay cached but unused).
 EXPECTED: dict[tuple[str, str], tuple[int, str]] = {
-    ("mechanism_bayes_update_nhp", "cell"): (1980, "119152767d34b1413ce41d6f575994b1"),
-    ("mechanism_bayes_update_nhp", "exemplar"): (1, "2596b872ed57c78119db17deb25902e2"),
-    ("mechanism_bayes_update_nhp", "c1_exemplar"): (1, "2960436ef778079aa100c6ba64700fd4"),
+    ("mechanism_bayes_update_nhp", "cell"): (1980, "42bbad0f2141d15a588b20c24384ff91"),
+    ("mechanism_bayes_update_nhp", "exemplar"): (1, "f446dad0b2fda79b3e8cf7fc3e8a6b8e"),
+    ("mechanism_bayes_update_nhp", "c1_exemplar"): (1, "e0e6193076790e5eacf0b50c73dcee44"),
 }
 
 _NHP_DATA = os.path.join("data", "monkeys")

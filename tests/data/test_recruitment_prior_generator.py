@@ -1,6 +1,6 @@
 """The recruitment-curve task generator (plan Step 3): contract, reproducibility, records, switches, flat flag, fail fast.
 
-Spec: ``docs/recruitment_curve_finetuning/generator_spec.md`` ("Sampling order for one task", "What is stored", "Tests
+Spec: ``.research_assistant/docs/technical-notes/generator_spec.md`` ("Sampling order for one task", "What is stored", "Tests
 the generator must pass"). The declared YAML is only read, never written; every variant is a deep copy.
 """
 from __future__ import annotations
@@ -287,8 +287,8 @@ def test_non_finite_knob_raises_naming_the_task(cfg: dict[str, Any], monkeypatch
 def test_colliding_knob_records_raise(cfg: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     real = generator.placement.sample_query
 
-    def colliding(cfg_query: dict[str, Any], rng: np.random.Generator) -> tuple[np.ndarray, dict[str, Any]]:
-        x, record = real(cfg_query, rng)
+    def colliding(cfg_query: dict[str, Any], rng: np.random.Generator, rise: Any = None) -> tuple[np.ndarray, dict[str, Any]]:
+        x, record = real(cfg_query, rng, rise)
         record["family"] = "clash"
         return x, record
 

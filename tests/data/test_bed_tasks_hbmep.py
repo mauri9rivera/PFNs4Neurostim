@@ -34,3 +34,10 @@ def test_real_task_counts(configuration: str, n_tasks: int) -> None:
         assert np.all(np.diff(t.X_sites[:, 0]) > 0)                      # ascending, one site per amplitude
         assert np.all(t.n_trials() == 1)                                 # one pulse per (rat, site, amplitude)
         assert t.meta["cohort"]
+
+
+@pytest.mark.skipif(not _HAS_FILE, reason="hbMEP rat file not downloaded")
+def test_noise_block_restores_the_papers_pulse_count() -> None:
+    tasks = [t for c in ("monopolar", "bipolar") for t in build_hbmep_from_screening(
+        _DATA, os.path.join(_ROOT, "configs", "experiment", f"bed_screening_hbmep_rat_{c}.yaml"), include_noise_block=True)]
+    assert len(tasks) == 900 and sum(int(t.n_trials().sum()) for t in tasks) == 46056      # Tyagi et al. 2025, Fig. 3e

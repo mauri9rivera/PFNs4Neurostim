@@ -6,11 +6,47 @@ import gpytorch
 #         GPYTorch Model Definition
 # ============================================
 
+#: Stationary base kernels of :class:`ExactGP`, by config key. ``rbf`` is the historical kernel (and every default);
+#: ``matern52`` is Matern-5/2, adopted for Hyp A / B / C on 2026-12-24 (BED and drift unaffected).
+GP_KERNELS: tuple[str, ...] = ("rbf", "matern52")
+
+
+def _base_kernel(kernel: str, ard_num_dims: int) -> "gpytorch.kernels.Kernel":
+    """Build the ARD base kernel named by ``kernel``.
+
+    Args:
+        kernel: One of :data:`GP_KERNELS`.
+        ard_num_dims: Input dimensionality D (one lengthscale per dimension).
+
+    Returns:
+        The gpytorch base kernel (wrapped in a ``ScaleKernel`` by the caller).
+
+    Raises:
+        ValueError: On an unknown kernel key.
+    """
+    if kernel == "rbf":
+        return gpytorch.kernels.RBFKernel(ard_num_dims=ard_num_dims)
+    if kernel == "matern52":
+        return gpytorch.kernels.MaternKernel(nu=2.5, ard_num_dims=ard_num_dims)
+    raise ValueError(f"kernel must be one of {GP_KERNELS}, got {kernel!r}.")
+
+
 class ExactGP(gpytorch.models.ExactGP):
-    def __init__(self, train_x, train_y, likelihood):
+    """Stationary exact GP: constant mean and a scaled ARD base kernel (RBF by default, or Matern-5/2).
+
+    Args:
+        train_x: Training inputs, shape [N, D].
+        train_y: Training targets, shape [N].
+        likelihood: A gpytorch Gaussian likelihood.
+        kernel: Base kernel key, one of :data:`GP_KERNELS`.
+    """
+
+    def __init__(self, train_x: torch.Tensor, train_y: torch.Tensor,
+                 likelihood: "gpytorch.likelihoods.GaussianLikelihood", kernel: str = "rbf") -> None:
         super(ExactGP, self).__init__(train_x, train_y, likelihood)
         self.mean_module = gpytorch.means.ConstantMean()
-        self.covar_module = gpytorch.kernels.ScaleKernel(gpytorch.kernels.RBFKernel(ard_num_dims=train_x.shape[-1]))
+        self.covar_module = gpytorch.kernels.ScaleKernel(_base_kernel(kernel, train_x.shape[-1]))
+        self.kernel = kernel
         self.likf = likelihood
         self.name = 'ExactGP'
 

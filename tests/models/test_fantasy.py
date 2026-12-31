@@ -86,7 +86,8 @@ def test_hyp_c_identity_fingerprint_unchanged() -> None:
              **{k: p[k] for k in ("references", "anchors", "quadrature", "eps", "y_grid", "shared", "far_pitch")},
              "cdf_readouts": list(B.CDF_READOUTS),
              "revisits": [M._revisit_identity(p, int(t)) for t in cfg.context_sizes]}
-    assert cell_key(ident) == "98beedcd8926"
+    # Re-recorded 2026-12-24: gp_params / fixed_gp_params switched to Matern-5/2 + Adam (was 98beedcd8926).
+    assert cell_key(ident) == "e3674409d1b6"
 
 
 # ---------------------------------------------------------------------------

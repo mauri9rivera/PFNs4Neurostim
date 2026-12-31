@@ -146,7 +146,7 @@ def best_designs(cells: pd.DataFrame, metric: str, lower_is_better: bool, exclud
 
     Own designs only: a model-free design (empty ``design_model``) or one whose design model is the reconstructor.
     Ties keep the first design label in sorted order. Candidates: every acquisition but ``dropped``; and where a
-    reconstructor has ``eig_mixture`` cells, its ``eig`` cells are left out (superseded for PFNs, docs/bed_eig_bias.md).
+    reconstructor has ``eig_mixture`` cells, its ``eig`` cells are left out (superseded for PFNs, .research_assistant/docs/technical-notes/bed_eig_bias.md).
 
     Args:
         cells: ``tables/cells.csv`` of a run.

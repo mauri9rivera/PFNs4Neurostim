@@ -1,6 +1,6 @@
 """Single-pass meta-training of TabPFN-2.5 over the recruitment-curve shards (finetuning plan Step 5).
 
-Settings decided 2026-12-07: docs/recruitment_curve_finetuning/plan.md, Step 5, "Settled before the build".
+Settings decided 2026-12-07: .research_assistant/docs/ideas/recruitment-curve-finetuning/plan.md, Step 5, "Settled before the build".
 
 Design notes.
 
@@ -23,6 +23,11 @@ Design notes.
   pretrained weights (:func:`measure_loss_scale`), declared in the config before training, so ``crps_alpha`` trades the
   terms without changing the step size. ``crps_alpha = 0`` is the Step 7 objective exactly. Both terms are logged
   separately in the train and validation logs; the best checkpoint is chosen on the run's own objective.
+* **Parameter term (version E, user 2026-12-30).** With ``param_alpha = p > 0`` the objective above is weighted ``1 - p``
+  and ``p * mean_k(c_k * L_k)`` is added, ``L_k`` the errors in threshold, S50 and saturation
+  (:mod:`.parameter_loss`), each scaled by its own ``c_k`` (``param_scale_*``, the same gradient-norm ratio). The predicted
+  mean is read on the task's 100-point grid, appended as extra query rows: query rows do not influence each other in
+  TabPFN, and the extra rows enter neither CE, CRPS nor the clipping count. ``param_alpha = 0`` appends nothing.
 """
 from __future__ import annotations
 
@@ -31,7 +36,7 @@ import dataclasses
 import itertools
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
 import numpy as np
@@ -51,6 +56,9 @@ from torch.nn.utils import clip_grad_norm_
 from pfns4neurostim.data.recruitment_prior.generator import CurveTask
 from pfns4neurostim.data.recruitment_prior.shards import read_shards
 from pfns4neurostim.models.pfn.finetune.checkpoint import save_checkpoint
+from pfns4neurostim.models.pfn.finetune.parameter_loss import (
+    PARAMETERS, ParameterTarget, grid_mean_in_rise_units, parameter_losses, parameter_target,
+)
 from pfns4neurostim.models.pfn.finetune.regularisers import L2SP
 from pfns4neurostim.seeding import seed_for, set_seed
 
@@ -64,6 +72,7 @@ VALIDATION_LOG_NAME = "validation_log.csv"
 BEST_CHECKPOINT_NAME = "best.ckpt"
 FINAL_CHECKPOINT_NAME = "final.ckpt"
 TRAIN_LOG_COLUMNS = ("step", "tasks_seen", "loss", "ce", "crps", "penalty", "total", "grad_norm", "lr", "skipped_flat", "clipped_targets", "step_skipped")
+PARAM_LOG_COLUMNS = tuple(f"param_{name}" for name in PARAMETERS)  # appended to both logs when param_alpha > 0
 VALIDATION_LOG_COLUMNS = ("step", "tasks_seen", "validation_loss", "validation_ce", "validation_crps", "n_tasks", "skipped_flat", "clipped_targets", "is_best")
 
 
@@ -87,6 +96,16 @@ class FinetuneConfig:
     crps_alpha: float = 0.0
     crps_scale: float = 1.0
     loss_scale_steps: int = 16
+    param_alpha: float = 0.0
+    param_scale_threshold: float = 1.0
+    param_scale_s50: float = 1.0
+    param_scale_saturation: float = 1.0
+    param_tau: float = 0.02
+
+    @property
+    def param_scales(self) -> tuple[float, float, float]:
+        """The ``c_k`` of the parameter term, in the order of ``parameter_loss.PARAMETERS``."""
+        return self.param_scale_threshold, self.param_scale_s50, self.param_scale_saturation
 
 
 @dataclass(frozen=True)
@@ -100,6 +119,8 @@ class LossScale:
         ce: Mean CE of each step, shape [S].
         crps: Mean CRPS of each step, shape [S].
         task_indices: Training-task indices of each step.
+        param_scales: ``median(ce_grad_norm / param_grad_norm)`` per parameter (empty when ``param_alpha`` is 0).
+        param_grad_norm: Norm of each step's gradient per parameter, name -> [S] (same condition).
     """
 
     scale: float
@@ -108,6 +129,8 @@ class LossScale:
     ce: list[float]
     crps: list[float]
     task_indices: list[list[int]]
+    param_scales: dict[str, float] = field(default_factory=dict)
+    param_grad_norm: dict[str, list[float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -136,7 +159,7 @@ def task_seed(config: FinetuneConfig, split: str, index: int) -> int:
 
 
 def prepare_batch(
-    regressor: Any, task: CurveTask, *, n_estimators: int, seed: int
+    regressor: Any, task: CurveTask, *, n_estimators: int, seed: int, with_grid: bool = False
 ) -> tuple[RegressorBatch, int]:
     """Build the TabPFN batch of one task and clip its standardised query targets to the bar-distribution support.
 
@@ -148,6 +171,7 @@ def prepare_batch(
         task: One synthetic task.
         n_estimators: Ensemble size of this batch.
         seed: Preprocessing seed (:func:`task_seed`).
+        with_grid: Append the task's store grid (``linspace(0, 1, G)``, true mean as its dummy target) as extra query rows.
 
     Returns:
         ``(batch, n_clipped)``: the collated batch (batch size 1, no padding) and how many query targets were clipped.
@@ -155,6 +179,10 @@ def prepare_batch(
     n_context = len(task.x_context)
     X = np.concatenate([task.x_context, task.x_query])[:, None]  # [n_context + n_query, 1]
     y = np.concatenate([task.y_context, task.y_query])           # [n_context + n_query]
+    n_query = len(task.x_query)
+    if with_grid:                                                # G more query rows, never scored by CE or CRPS
+        X = np.concatenate([X, np.linspace(0.0, 1.0, len(task.mean_grid))[:, None]])
+        y = np.concatenate([y, task.mean_grid])
 
     def split_fn(X_: np.ndarray, y_: np.ndarray, stratify: Any = None) -> tuple[np.ndarray, ...]:
         return X_[:n_context], X_[n_context:], y_[:n_context], y_[n_context:]
@@ -167,10 +195,30 @@ def prepare_batch(
     batch = meta_dataset_collator([dataset[0]])
     borders = batch.znorm_space_bardist.borders  # [n_bars + 1]
     low, high = float(borders[0]), float(borders[-1])
-    y_query = batch.y_query                      # [1, n_query] standardised
-    n_clipped = int(((y_query < low) | (y_query > high)).sum())
+    y_query = batch.y_query                      # [1, n_query (+ G)] standardised
+    scored = y_query[:, :n_query]
+    n_clipped = int(((scored < low) | (scored > high)).sum())
     batch.y_query = y_query.clamp(min=low, max=high)
     return batch, n_clipped
+
+
+def _forward(regressor: Any, batch: RegressorBatch) -> tuple[torch.Tensor, torch.Tensor]:
+    """One forward pass, the estimator axis folded into the batch axis: ``(logits [E, Q, L], targets [E, Q])``."""
+    regressor.fit_from_preprocessed(batch.X_context, batch.y_context, batch.cat_indices, batch.configs)
+    _, per_estimator_logits, _ = regressor.forward(batch.X_query)  # list of [Q, 1, L]
+    logits_QBEL = torch.stack(per_estimator_logits, dim=2)         # [Q, 1, E, L]
+    n_query, n_batch, n_est, n_logits = logits_QBEL.shape
+    logits_BQL = logits_QBEL.permute(1, 2, 0, 3).reshape(n_batch * n_est, n_query, n_logits)  # [E, Q, L]
+    return logits_BQL, batch.y_query.repeat(n_batch * n_est, 1).to(logits_BQL.device)          # [E, Q]
+
+
+def _ce_and_crps(logits_BQL: torch.Tensor, targets_BQ: torch.Tensor, criterion: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """The two density terms of the scored query rows, logits [E, Q, L] and targets [E, Q]."""
+    ce = _compute_regression_loss(logits_BQL=logits_BQL, targets_BQ=targets_BQ, bardist_loss_fn=criterion,
+                                  ce_loss_weight=1.0)
+    crps = _ranked_probability_score_loss_from_bar_logits(
+        logits_BQL=logits_BQL.float(), targets_BQ=targets_BQ.float(), bardist_loss_fn=criterion, loss_type="crps")
+    return ce, crps
 
 
 def batch_loss_terms(regressor: Any, batch: RegressorBatch) -> tuple[torch.Tensor, torch.Tensor]:
@@ -187,22 +235,68 @@ def batch_loss_terms(regressor: Any, batch: RegressorBatch) -> tuple[torch.Tenso
     Returns:
         ``(ce, crps)``: two scalars, each the mean over estimators and query rows.
     """
-    regressor.fit_from_preprocessed(batch.X_context, batch.y_context, batch.cat_indices, batch.configs)
-    _, per_estimator_logits, _ = regressor.forward(batch.X_query)  # list of [Q, 1, L]
-    logits_QBEL = torch.stack(per_estimator_logits, dim=2)         # [Q, 1, E, L]
-    n_query, n_batch, n_est, n_logits = logits_QBEL.shape
-    logits_BQL = logits_QBEL.permute(1, 2, 0, 3).reshape(n_batch * n_est, n_query, n_logits)  # [E, Q, L]
-    targets_BQ = batch.y_query.repeat(n_batch * n_est, 1).to(logits_BQL.device)                # [E, Q]
+    logits_BQL, targets_BQ = _forward(regressor, batch)
+    return _ce_and_crps(logits_BQL, targets_BQ, batch.znorm_space_bardist)
+
+
+def batch_loss_terms_with_parameters(regressor: Any, batch: RegressorBatch, target: ParameterTarget, tau: float
+                                     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CE, CRPS and the parameter errors of one batch built with ``with_grid=True``, from one forward pass.
+
+    Args:
+        regressor: ``TabPFNRegressor`` in batched fit mode.
+        batch: Batch whose last ``G`` query rows are the task's grid.
+        target: The task's :class:`~.parameter_loss.ParameterTarget`.
+        tau: Smoothing of the crossings (rise units).
+
+    Returns:
+        ``(ce, crps, params)``: the terms of :func:`batch_loss_terms` on the scored rows alone, and the parameter losses, shape [3].
+    """
+    logits_BQL, targets_BQ = _forward(regressor, batch)
+    n_grid = len(target.z_true)
     criterion = batch.znorm_space_bardist
-    ce = _compute_regression_loss(logits_BQL=logits_BQL, targets_BQ=targets_BQ, bardist_loss_fn=criterion,
-                                  ce_loss_weight=1.0)
-    crps = _ranked_probability_score_loss_from_bar_logits(
-        logits_BQL=logits_BQL.float(), targets_BQ=targets_BQ.float(), bardist_loss_fn=criterion, loss_type="crps")
-    return ce, crps
+    ce, crps = _ce_and_crps(logits_BQL[:, :-n_grid], targets_BQ[:, :-n_grid], criterion)
+    with torch.autocast(device_type=logits_BQL.device.type, enabled=False):   # full precision: a mean over 5,000 bars
+        z = grid_mean_in_rise_units(logits_BQL[:, -n_grid:].float(), criterion, target)     # [E, G]
+        params = parameter_losses(z, target, tau)                                            # [3]
+    return ce, crps, params
 
 
-def objective(ce: torch.Tensor, crps: torch.Tensor, config: FinetuneConfig) -> torch.Tensor:
-    """The training objective ``(1 - crps_alpha) * ce + crps_alpha * crps_scale * crps`` (module docstring).
+def _prepare_task(regressor: Any, task: CurveTask, config: FinetuneConfig, split: str, n_estimators: int
+                  ) -> tuple[RegressorBatch, Optional[ParameterTarget], int]:
+    """``(batch, parameter target or None, n_clipped)`` of one task; the target and the grid rows only when ``param_alpha > 0``."""
+    with_parameters = config.param_alpha > 0.0
+    batch, n_clipped = prepare_batch(regressor, task, n_estimators=n_estimators, seed=task_seed(config, split, task.index),
+                                     with_grid=with_parameters)
+    return batch, parameter_target(task) if with_parameters else None, n_clipped
+
+
+def _task_terms(regressor: Any, batch: RegressorBatch, target: Optional[ParameterTarget], config: FinetuneConfig
+                ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """``(ce, crps, parameter losses [3] or None)`` of a prepared task."""
+    if target is None:
+        return (*batch_loss_terms(regressor, batch), None)
+    return batch_loss_terms_with_parameters(regressor, batch, target, config.param_tau)
+
+
+def _mean_in_range(values: list[np.ndarray], masks: list[np.ndarray]) -> tuple[Any, ...]:
+    """Mean loss per parameter over the tasks that have it; an empty cell when none has (never NaN).
+
+    Args:
+        values: Per task, the losses of :data:`PARAMETERS`, shape [3].
+        masks: Per task, which parameters it has, shape [3].
+
+    Returns:
+        One log cell per parameter.
+    """
+    v, m = np.asarray(values, dtype=float), np.asarray(masks, dtype=bool)                  # [T, 3] each
+    return tuple(float(v[m[:, k], k].mean()) if m[:, k].any() else "" for k in range(v.shape[1]))
+
+
+def objective(ce: torch.Tensor, crps: torch.Tensor, config: FinetuneConfig,
+              params: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """The training objective ``(1 - crps_alpha) * ce + crps_alpha * crps_scale * crps`` (module docstring), and with
+    ``params`` given ``(1 - param_alpha)`` times that plus ``param_alpha * mean_k(c_k * params_k)``.
 
     A term whose weight is zero is left out (not multiplied by zero), so ``crps_alpha = 0`` is the CE-only objective
     exactly and a non-finite unused term cannot leak into it.
@@ -210,11 +304,15 @@ def objective(ce: torch.Tensor, crps: torch.Tensor, config: FinetuneConfig) -> t
     Args:
         ce: Cross-entropy (scalar).
         crps: CRPS (scalar).
-        config: Run settings (``crps_alpha``, ``crps_scale``).
+        config: Run settings (``crps_alpha``, ``crps_scale``, ``param_alpha``, ``param_scale_*``).
+        params: Parameter losses, shape [3], or None for the density terms alone.
 
     Returns:
         The scalar objective.
     """
+    if params is not None:
+        scales = torch.as_tensor(config.param_scales, dtype=params.dtype, device=params.device)     # [3]
+        return (1.0 - config.param_alpha) * objective(ce, crps, config) + config.param_alpha * (scales * params).mean()
     alpha = config.crps_alpha
     if alpha == 0.0:
         return ce
@@ -261,6 +359,11 @@ def validate_config(config: FinetuneConfig) -> None:
         raise ValueError(f"FinetuneConfig.crps_alpha must lie in [0, 1], got {config.crps_alpha}")
     if not (math.isfinite(config.crps_scale) and config.crps_scale > 0.0):
         raise ValueError(f"FinetuneConfig.crps_scale must be finite and > 0, got {config.crps_scale}")
+    if not 0.0 <= config.param_alpha < 1.0:
+        raise ValueError(f"FinetuneConfig.param_alpha must lie in [0, 1), got {config.param_alpha}")
+    for name in ("param_scale_threshold", "param_scale_s50", "param_scale_saturation", "param_tau"):
+        if not (math.isfinite(getattr(config, name)) and getattr(config, name) > 0.0):
+            raise ValueError(f"FinetuneConfig.{name} must be finite and > 0, got {getattr(config, name)}")
     if config.loss_scale_steps < 1:
         raise ValueError(f"FinetuneConfig.loss_scale_steps must be >= 1, got {config.loss_scale_steps}")
 
@@ -344,11 +447,12 @@ def _step_groups(shard_dir: str, config: FinetuneConfig, counts: dict[str, int])
 
 
 def _validate(regressor: Any, model: torch.nn.Module, shard_dir: str, config: FinetuneConfig
-              ) -> tuple[float, float, float, int, int, int]:
+              ) -> tuple[float, float, float, int, int, int, tuple[Any, ...]]:
     """Mean objective, CE and CRPS over the fixed validation set (eval mode, no gradients).
 
     Returns:
-        ``(mean_objective, mean_ce, mean_crps, n_tasks_used, n_skipped_flat, n_clipped_targets)``.
+        ``(mean_objective, mean_ce, mean_crps, n_tasks_used, n_skipped_flat, n_clipped_targets, parameter_cells)``; the
+        last is empty when ``param_alpha`` is 0.
 
     Raises:
         RuntimeError: No usable validation task, or a non-finite loss (naming the task index).
@@ -357,6 +461,8 @@ def _validate(regressor: Any, model: torch.nn.Module, shard_dir: str, config: Fi
     losses: list[float] = []
     ces: list[float] = []
     crpss: list[float] = []
+    param_values: list[np.ndarray] = []
+    param_masks: list[np.ndarray] = []
     skipped = clipped = 0
     tasks = itertools.islice(read_shards(shard_dir, "validation"), config.n_validation_tasks)
     with torch.no_grad():
@@ -364,10 +470,9 @@ def _validate(regressor: Any, model: torch.nn.Module, shard_dir: str, config: Fi
             if task.flat_context_flag:
                 skipped += 1
                 continue
-            batch, n_clipped = prepare_batch(
-                regressor, task, n_estimators=config.n_estimators_validation, seed=task_seed(config, "validation", task.index))
-            ce, crps = batch_loss_terms(regressor, batch)
-            loss = float(objective(ce, crps, config))
+            batch, target, n_clipped = _prepare_task(regressor, task, config, "validation", config.n_estimators_validation)
+            ce, crps, param_loss = _task_terms(regressor, batch, target, config)
+            loss = float(objective(ce, crps, config, param_loss))
             if not (math.isfinite(loss) and math.isfinite(float(ce)) and math.isfinite(float(crps))):
                 raise RuntimeError(f"non-finite validation loss {loss} (CE {float(ce)}, CRPS {float(crps)}) on "
                                    f"validation task {task.index}")
@@ -375,10 +480,14 @@ def _validate(regressor: Any, model: torch.nn.Module, shard_dir: str, config: Fi
             ces.append(float(ce))
             crpss.append(float(crps))
             clipped += n_clipped
+            if param_loss is not None:
+                param_values.append(param_loss.cpu().numpy())
+                param_masks.append(target.in_range)
     model.train()
     if not losses:
         raise RuntimeError(f"no usable validation task under {shard_dir} (first {config.n_validation_tasks}, flat skipped: {skipped})")
-    return float(np.mean(losses)), float(np.mean(ces)), float(np.mean(crpss)), len(losses), skipped, clipped
+    cells = _mean_in_range(param_values, param_masks) if param_values else ()
+    return float(np.mean(losses)), float(np.mean(ces)), float(np.mean(crpss)), len(losses), skipped, clipped, cells
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -419,12 +528,13 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
     scaler = GradScaler() if use_amp else None
     generator_id = os.path.basename(os.path.normpath(shard_dir))
 
+    extra_columns = PARAM_LOG_COLUMNS if config.param_alpha > 0.0 else ()
     train_path = os.path.join(out_dir, TRAIN_LOG_NAME)
     validation_path = os.path.join(out_dir, VALIDATION_LOG_NAME)
     best_path = os.path.join(out_dir, BEST_CHECKPOINT_NAME)
     final_path = os.path.join(out_dir, FINAL_CHECKPOINT_NAME)
-    train_fh, train_writer = _open_log(train_path, TRAIN_LOG_COLUMNS)
-    val_fh, val_writer = _open_log(validation_path, VALIDATION_LOG_COLUMNS)
+    train_fh, train_writer = _open_log(train_path, TRAIN_LOG_COLUMNS + extra_columns)
+    val_fh, val_writer = _open_log(validation_path, VALIDATION_LOG_COLUMNS + extra_columns)
 
     state: dict[str, Any] = {"best": math.inf, "best_version": "", "last_validated_step": -1}
 
@@ -433,12 +543,12 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
                 "validation_loss": val_loss, "shard_dir": shard_dir, "generator_id": generator_id}
 
     def run_validation(step: int, tasks_seen: int) -> float:
-        loss, ce, crps, n_used, n_skipped, n_clipped = _validate(regressor, model, shard_dir, config)
+        loss, ce, crps, n_used, n_skipped, n_clipped, cells = _validate(regressor, model, shard_dir, config)
         is_best = loss < state["best"]
         if is_best:
             state["best"] = loss
             state["best_version"] = save_checkpoint(regressor, best_path, metadata(step, tasks_seen, loss))
-        _write_row(val_fh, val_writer, (step, tasks_seen, loss, ce, crps, n_used, n_skipped, n_clipped, int(is_best)))
+        _write_row(val_fh, val_writer, (step, tasks_seen, loss, ce, crps, n_used, n_skipped, n_clipped, int(is_best), *cells))
         state["last_validated_step"] = step
         return loss
 
@@ -452,14 +562,15 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
             task_losses: list[float] = []
             task_ces: list[float] = []
             task_crpss: list[float] = []
+            task_params: list[np.ndarray] = []
+            task_masks: list[np.ndarray] = []
             clipped = 0
             for task in group:
-                batch, n_clipped = prepare_batch(
-                    regressor, task, n_estimators=config.n_estimators_train, seed=task_seed(config, "train", task.index))
+                batch, target, n_clipped = _prepare_task(regressor, task, config, "train", config.n_estimators_train)
                 clipped += n_clipped
                 with autocast(enabled=use_amp), sdpa_kernel_context():
-                    ce, crps = batch_loss_terms(regressor, batch)
-                    loss = objective(ce, crps, config)
+                    ce, crps, param_loss = _task_terms(regressor, batch, target, config)
+                    loss = objective(ce, crps, config, param_loss)
                 if not (torch.isfinite(loss) and torch.isfinite(ce) and torch.isfinite(crps)):
                     raise RuntimeError(
                         f"non-finite loss {float(loss)} (CE {float(ce)}, CRPS {float(crps)}) at step {step + 1} on "
@@ -467,6 +578,9 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
                 task_losses.append(float(loss.detach()))
                 task_ces.append(float(ce.detach()))
                 task_crpss.append(float(crps.detach()))
+                if param_loss is not None:
+                    task_params.append(param_loss.detach().cpu().numpy())
+                    task_masks.append(target.in_range)
                 scaled = loss / len(group)  # mean of the per-task losses
                 with sdpa_kernel_context():
                     (scaler.scale(scaled) if scaler is not None else scaled).backward()
@@ -488,7 +602,8 @@ def finetune(regressor: Any, shard_dir: str, out_dir: str, config: FinetuneConfi
             n_clipped_total += clipped
             _write_row(train_fh, train_writer, (
                 step + 1, tasks_seen, mean_loss, float(np.mean(task_ces)), float(np.mean(task_crpss)), penalty_value, mean_loss + penalty_value, grad_norm,
-                float(optimizer.param_groups[0]["lr"]), skipped, clipped, int(step_skipped)))
+                float(optimizer.param_groups[0]["lr"]), skipped, clipped, int(step_skipped),
+                *(_mean_in_range(task_params, task_masks) if task_params else ())))
             n_steps_skipped += int(step_skipped)
             if scaler is not None:
                 scaler.step(optimizer)
@@ -529,7 +644,8 @@ def measure_loss_scale(regressor: Any, shard_dir: str, config: FinetuneConfig) -
     Reads the first ``loss_scale_steps`` training steps exactly as :func:`finetune` would group them (same tasks, same
     preprocessing seeds, flat tasks skipped). Each step's gradient of each term is the mean over its tasks, as the loop
     accumulates it; the L2-SP penalty is zero at the pretrained weights and is left out. Full precision (no autocast),
-    no optimizer step: the weights are not changed.
+    no optimizer step: the weights are not changed. With ``param_alpha > 0`` the same ratio is measured for each parameter
+    loss (``param_scales``).
 
     Args:
         regressor: ``TabPFNRegressor`` with the pretrained weights (its models are initialised once).
@@ -554,19 +670,27 @@ def measure_loss_scale(regressor: Any, shard_dir: str, config: FinetuneConfig) -
     ces: list[float] = []
     crpss: list[float] = []
     indices: list[list[int]] = []
+    names = PARAMETERS if config.param_alpha > 0.0 else ()
+    param_norms: dict[str, list[float]] = {name: [] for name in names}
     for group in _step_groups(shard_dir, config, counts):
         if len(indices) == config.loss_scale_steps:
             break
         g_ce = [torch.zeros_like(p) for p in params]
         g_crps = [torch.zeros_like(p) for p in params]
+        g_param = {name: [torch.zeros_like(p) for p in params] for name in names}
         step_ce: list[float] = []
         step_crps: list[float] = []
         for task in group:
-            batch, _ = prepare_batch(regressor, task, n_estimators=config.n_estimators_train,
-                                     seed=task_seed(config, "train", task.index))
+            batch, target, _ = _prepare_task(regressor, task, config, "train", config.n_estimators_train)
             with sdpa_kernel_context():
-                ce, crps = batch_loss_terms(regressor, batch)
+                ce, crps, param_loss = _task_terms(regressor, batch, target, config)
                 d_ce = torch.autograd.grad(ce / len(group), params, retain_graph=True, allow_unused=True)
+                for k, name in enumerate(names):
+                    if target.in_range[k]:
+                        for acc, g in zip(g_param[name], torch.autograd.grad(param_loss[k] / len(group), params,
+                                                                             retain_graph=True, allow_unused=True)):
+                            if g is not None:
+                                acc += g
                 d_crps = torch.autograd.grad(crps / len(group), params, allow_unused=True)
             for acc_ce, acc_crps, a, b in zip(g_ce, g_crps, d_ce, d_crps):
                 if a is not None:
@@ -579,6 +703,11 @@ def measure_loss_scale(regressor: Any, shard_dir: str, config: FinetuneConfig) -
         if not (math.isfinite(n_ce) and math.isfinite(n_crps) and n_crps > 0.0):
             raise RuntimeError(f"loss scale step {len(indices) + 1}: gradient norms CE {n_ce}, CRPS {n_crps} "
                                f"(tasks {[t.index for t in group]})")
+        for name in names:
+            norm = _grad_norm(g_param[name])
+            if not (math.isfinite(norm) and norm > 0.0):
+                raise RuntimeError(f"loss scale step {len(indices) + 1}: gradient norm of {name} is {norm}")
+            param_norms[name].append(norm)
         ce_norms.append(n_ce)
         crps_norms.append(n_crps)
         ces.append(float(np.mean(step_ce)))
@@ -589,4 +718,5 @@ def measure_loss_scale(regressor: Any, shard_dir: str, config: FinetuneConfig) -
                            f"loss_scale_steps is {config.loss_scale_steps}")
     ratio = np.asarray(ce_norms) / np.asarray(crps_norms)                                      # [S]
     return LossScale(scale=float(np.median(ratio)), ce_grad_norm=ce_norms, crps_grad_norm=crps_norms, ce=ces,
-                     crps=crpss, task_indices=indices)
+                     crps=crpss, task_indices=indices, param_grad_norm=param_norms,
+                     param_scales={n: float(np.median(np.asarray(ce_norms) / np.asarray(v))) for n, v in param_norms.items()})

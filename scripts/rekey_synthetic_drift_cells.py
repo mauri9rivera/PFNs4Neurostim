@@ -12,7 +12,7 @@ never overwritten.
 
 Usage (one line)::
 
-    python scripts/rekey_synthetic_drift_cells.py --old-run output/neural-drift/drift-synthetic/forecast/baseline --config configs/experiment/drift_forecast_synthetic.yaml --implants synth_null_shuffle synth_gain_shuffle --dry-run
+    python scripts/rekey_synthetic_drift_cells.py --old-run output/archive/cleanup_2026-12-26/neural-drift/drift-synthetic/forecast/baseline --config configs/experiment/drift_forecast_synthetic.yaml --implants synth_null_shuffle synth_gain_shuffle --dry-run
 """
 from __future__ import annotations
 

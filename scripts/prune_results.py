@@ -52,7 +52,7 @@ import yaml
 
 from pfns4neurostim.data.stress import KNOB_REGISTRY
 from pfns4neurostim.evaluation.cache import cell_key, cell_path
-from pfns4neurostim.models.registry import MODEL_REGISTRY
+from pfns4neurostim.models.registry import MODEL_REGISTRY, model_version
 
 #: Knobs renamed without a change of definition: old name -> new name (see scripts/relabel_knob_cells.py).
 RENAMED_KNOBS: dict[str, str] = {"k2_snr": "k2_channel"}
@@ -156,9 +156,21 @@ def classify_cells(
             dead.append((path, f"C1 unregistered knob {knob}"))
         elif not _params_requestable(knob, identity.get("knob_params")):
             dead.append((path, f"C2 {knob} params {sorted(identity.get('knob_params') or {})} not accepted"))
-        elif model in MODEL_REGISTRY and identity.get("model_version") != MODEL_REGISTRY[model].version:
+        elif model in MODEL_REGISTRY and identity.get("model_version") != _expected_version(model, identity):
             dead.append((path, f"C3 stale {model} version"))
     return dead, kept
+
+
+def _expected_version(model: str, identity: dict[str, Any]) -> str:
+    """The version the current registry gives a cell's model *with that cell's params*.
+
+    A GP row's version names its kernel and optimizer (2026-12-24), so a Matern / Adam cell and an RBF / L-BFGS cell are
+    both current; only a row whose params merely refine its version is read from them (a checkpoint row stores no path).
+    """
+    spec = MODEL_REGISTRY[model]
+    if spec.version_fn is not None and not spec.version_requires_params:
+        return model_version(model, identity.get("model_params") or {})
+    return spec.version
 
 
 def _run_dirs(output: str) -> list[str]:

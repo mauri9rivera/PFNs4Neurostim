@@ -8,13 +8,8 @@ Figures are named by title, never by number. The orchestration (which runs, whic
   reconstruction*.
 * :func:`draw_trial_strip` / :func:`draw_failure_map` -- the row-1 schematics of *NHP stress regimes (in vivo)*:
   what each knob does to one real channel (K2 / K5: its trials; K6: its electrodes).
-* :func:`r2_convergence` / :func:`draw_queries_reach` and their ``draw_*`` -- *Active reconstruction (BED)*: R^2 of
-  the reconstructed map over all sites against the query count, and the share of tasks that reached a declared R^2
-  threshold (E2) by each query count.
-* :func:`draw_convergence` / :func:`draw_paired_median_difference` / :func:`draw_elpd_by_fraction` /
-  :func:`draw_elpd_by_system` -- *TabPFN-2.5-RC
-  against TabPFN-2.5 on real recruitment curves* and *Active designs with TabPFN-2.5-RC*: any step readout vs queries,
-  the median paired difference of two reconstructors with its bootstrap CI, and ELPD against the share of the budget.
+* :func:`draw_recruitment_examples` / :func:`draw_loo_elpd` / :func:`draw_convergence` -- *Surrogates for BED in
+  recruitment curves*: one curve fitted by each model, leave-one-out ELPD per model, a step readout vs queries.
 * :func:`draw_interaction_curves` -- Watson-style interaction curves (response vs one axis, one line per level of a
   second axis, averaged over the rest).
 
@@ -37,13 +32,9 @@ __all__ = [
     "draw_trial_strip",
     "draw_failure_map",
     "r2_convergence",
-    "draw_r2_convergence",
-    "draw_queries_reach",
-    "draw_design_note",
     "draw_convergence",
-    "draw_paired_median_difference",
-    "draw_elpd_by_fraction",
-    "draw_elpd_by_system",
+    "draw_loo_elpd",
+    "draw_recruitment_examples",
     "draw_interaction_curves",
     "placeholder",
 ]
@@ -184,7 +175,7 @@ def draw_failure_map(ax: Any, y_gt: np.ndarray, ch2xy: np.ndarray, failure_time:
 
 
 # ---------------------------------------------------------------------------
-# Active reconstruction (BED)
+# Surrogates for BED in recruitment curves
 # ---------------------------------------------------------------------------
 def _per_task(steps: pd.DataFrame, value: str) -> pd.DataFrame:
     """Reps reduced within a task first (mean), so a task with more reps cannot dominate: ``task_id, n_queries``."""
@@ -230,73 +221,6 @@ def _band(ax: Any, summary: pd.DataFrame, *, color: str, linestyle: Any, label: 
         ax.fill_between(x, summary["lower"], summary["upper"], color=color, alpha=S.BAND_ALPHA, lw=0)
 
 
-def draw_r2_convergence(ax: Any, steps: pd.DataFrame, series: Sequence[Mapping[str, Any]], *,
-                        floor: float = S.R2_AXIS_FLOOR) -> None:
-    """R^2 over all sites vs queries, one line and IQR band per (reconstructor, design) series.
-
-    Args:
-        ax: Target axes.
-        steps: ``steps.csv`` of one run.
-        series: Each ``{reconstructor, design, linestyle, legend}`` plus an optional ``reference`` flag (a reference
-            design is drawn lighter and thinner, without a band); colour from the reconstructor.
-        floor: Bottom of the y axis (display clip).
-    """
-    for s in series:
-        st = S.model_style(str(s["reconstructor"]))
-        ref = bool(s.get("reference", False))
-        _band(ax, r2_convergence(steps, str(s["design"]), str(s["reconstructor"])), color=st.color,
-              linestyle=s["linestyle"], label=str(s["legend"]), zorder=st.zorder, reference=ref, band=not ref)
-    ax.set_ylim(bottom=floor, top=1.0)
-    ax.set_xlabel(S.axis_label("n_queries_wrapped"))
-    ax.set_ylabel(S.axis_label("r2_all_median"))
-
-
-def draw_design_note(ax: Any, lines: Sequence[tuple[str, str]]) -> None:
-    """Name each surrogate's best own design in the panel, one coloured line per surrogate (bottom right).
-
-    Args:
-        ax: Target axes.
-        lines: ``(reconstructor, text)`` in drawing order, the first at the bottom.
-    """
-    x, y = S.PAPER_DESIGN_NOTE_XY
-    for i, (recon, text) in enumerate(lines):
-        ax.text(x, y + i * S.PAPER_DESIGN_NOTE_LINE_STEP, text, transform=ax.transAxes, ha="right", va="bottom",
-                color=S.model_style(recon).color, fontsize=S.FONT_SIZES["annotation"])
-
-
-def draw_queries_reach(ax: Any, reach: pd.DataFrame, series: Sequence[Mapping[str, Any]], *, tau: float,
-                       ylim: Sequence[float]) -> None:
-    """E2: share of tasks (x reps) that have reached ``R^2 >= tau`` by each query count, one step line per system.
-
-    Censored cells (never reached within the budget) stay in the denominator, so a curve ending below 100 % says how
-    many never got there.
-
-    Args:
-        ax: Target axes.
-        reach: :func:`~pfns4neurostim.analysis.bed_threshold.reach_share` rows of one crossing definition
-            (``reconstructor, design_label, n_queries, share``).
-        series: Each ``{reconstructor, design_label, linestyle, legend}`` plus an optional ``reference`` flag.
-        tau: The declared threshold (written in the panel).
-        ylim: Bottom and top of the y axis, in percent.
-    """
-    for s in series:
-        st = S.model_style(str(s["reconstructor"]))
-        ref = bool(s.get("reference", False))
-        g = reach[(reach["reconstructor"] == s["reconstructor"]) & (reach["design_label"] == s["design_label"])]
-        if g.empty:
-            raise ValueError(f"draw_queries_reach: no reach rows for {s['reconstructor']} on {s['design_label']!r}.")
-        g = g.sort_values("n_queries")
-        ax.step(g["n_queries"].to_numpy(float), g["share"].to_numpy(float) * S.BED_E2_PERCENT, where="post",
-                color=st.color, ls=s["linestyle"], label=str(s["legend"]), zorder=st.zorder,
-                lw=S.BED_E2_REFERENCE_WIDTH if ref else S.LINE_WIDTH,
-                alpha=S.BED_E2_REFERENCE_ALPHA if ref else 1.0)
-    ax.set_ylim(*[float(v) for v in ylim])
-    ax.text(*S.PAPER_REACH_TAU_NOTE_XY, S.PAPER_REACH_TAU_NOTE.format(tau=tau), transform=ax.transAxes, ha="left",
-            va="top", fontsize=S.FONT_SIZES["annotation"])
-    ax.set_xlabel(S.axis_label("n_queries_wrapped"))
-    ax.set_ylabel(S.axis_label("r2_reach_share"))
-
-
 def draw_interaction_curves(ax: Any, pairs: pd.DataFrame, x_axis: str, series_axis: str, *, linestyle: Any = "-",
                             label_levels: bool = False, level_format: str = "{:g}") -> None:
     """Response vs ``x_axis``, one line per level of ``series_axis`` (averaged over the other axes; after Watson 2016).
@@ -329,114 +253,92 @@ def draw_interaction_curves(ax: Any, pairs: pd.DataFrame, x_axis: str, series_ax
                 label=level_format.format(lev) if label_levels else "_nolegend_")
 
 
-# ---------------------------------------------------------------------------
-# *TabPFN-2.5-RC against TabPFN-2.5 on real recruitment curves* / *Active designs with TabPFN-2.5-RC* (2026-12-09)
-# ---------------------------------------------------------------------------
 def draw_convergence(ax: Any, steps: pd.DataFrame, series: Sequence[Mapping[str, Any]], *, value: str, ylabel: str,
-                     ylim: Sequence[float | None] | None = None, window: Sequence[float] | None = None) -> None:
-    """A step readout vs queries: median line and IQR band over tasks (reps averaged per task), one per series.
-
-    The generic form of :func:`draw_r2_convergence`: any ``value`` column of ``steps.csv``, any y label.
+                     ylim: Sequence[float | None] | None = None, band: bool = True) -> None:
+    """A step readout vs queries: median line and (optionally) IQR band over tasks (reps averaged per task), one per series.
 
     Args:
         ax: Target axes.
         steps: ``steps.csv`` rows of one run.
         series: Each ``{reconstructor, design, linestyle, legend}`` plus an optional ``reference`` flag (lighter and
-            thinner, no band); colour from the reconstructor.
+            thinner, no band) and ``color`` (default: the reconstructor's).
         value: Step readout column (e.g. ``rmse_norm_all``).
         ylabel: Y axis label.
         ylim: ``(bottom, top)``; ``None`` entries leave that end automatic.
-        window: ``(first, last)`` query counts shaded as the read-out window (``None`` = none).
+        band: Draw the IQR bands (spread between tasks, not an error of the median).
     """
     for s in series:
         st = S.model_style(str(s["reconstructor"]))
         ref = bool(s.get("reference", False))
-        _band(ax, r2_convergence(steps, str(s["design"]), str(s["reconstructor"]), value), color=st.color,
-              linestyle=s["linestyle"], label=str(s["legend"]), zorder=st.zorder, reference=ref, band=not ref)
-    if window is not None:
-        ax.axvspan(float(window[0]), float(window[1]), color=S.NEUTRAL_GREY, alpha=S.PAPER_REPLAY_WINDOW_ALPHA, lw=0)
+        _band(ax, r2_convergence(steps, str(s["design"]), str(s["reconstructor"]), value),
+              color=str(s.get("color", st.color)), linestyle=s["linestyle"], label=str(s["legend"]), zorder=st.zorder,
+              reference=ref, band=band and not ref)
     if ylim is not None:
         ax.set_ylim(bottom=ylim[0], top=ylim[1])
     ax.set_xlabel(S.axis_label("n_queries_wrapped"))
     ax.set_ylabel(ylabel)
 
 
-def draw_paired_median_difference(ax: Any, tables: Mapping[str, pd.DataFrame], *, model: str, other: str,
-                                  level: float) -> None:
-    """Median paired difference ``model - other`` (with its bootstrap CI) at each query count, one marker per metric.
+def draw_loo_elpd(ax: Any, table: pd.DataFrame, *, order: Sequence[str], title: str,
+                  model_labels: bool = True) -> None:
+    """Leave-one-out ELPD of each model on one dataset, drawn as Fig. 3e-g of Tyagi et al. 2025.
 
-    The metrics (keys of ``tables``, each in :data:`style.PAPER_REPLAY_PAIRED_LABELS`) share the x positions, offset
-    horizontally; positions are the query counts as categories. A dashed line marks no difference.
-
-    Args:
-        ax: Target axes.
-        tables: Metric key -> :func:`~pfns4neurostim.analysis.bed_replay_compare.paired_median_difference` rows
-            (``n_queries, median, ci_lo, ci_hi``).
-        model: The model on the left of the difference (its colour is used).
-        other: The model subtracted.
-        level: Confidence level of the intervals (for the y label).
-    """
-    color = S.model_style(model).color
-    counts = sorted({int(n) for t in tables.values() for n in t["n_queries"]})
-    pos = {n: i for i, n in enumerate(counts)}
-    for k, (metric, table) in enumerate(tables.items()):
-        shift = (k - (len(tables) - 1) / 2.0) * 2.0 * S.PAPER_REPLAY_PAIRED_OFFSET
-        x = np.array([pos[int(n)] for n in table["n_queries"]], dtype=float) + shift         # [Q]
-        med = table["median"].to_numpy(dtype=float)
-        err = np.vstack([med - table["ci_lo"].to_numpy(dtype=float), table["ci_hi"].to_numpy(dtype=float) - med])
-        ax.errorbar(x, med, yerr=err, color=color, marker=S.PAPER_REPLAY_PAIRED_MARKERS[metric], linestyle="none",
-                    markersize=S.MARKER_SIZE, linewidth=S.LINE_WIDTH, capsize=0, zorder=3,
-                    markerfacecolor=color if k == 0 else "white",
-                    label=S.PAPER_REPLAY_PAIRED_LABELS[metric].format(model=S.model_label(model)))
-    ax.axhline(0.0, color=S.OUTLINE_COLOR, linewidth=S.REFERENCE_LINE_WIDTH, linestyle="--", zorder=1)
-    ax.set_xticks(range(len(counts)))
-    ax.set_xticklabels([str(n) for n in counts])
-    ax.set_xlabel(S.axis_label("n_queries_wrapped"))
-    ax.set_ylabel(S.PAPER_REPLAY_PAIRED_YLABEL.format(model=S.model_label(model), other=S.model_label(other),
-                                                      level=level))
-
-
-def draw_elpd_by_fraction(ax: Any, table: pd.DataFrame, models: Sequence[str]) -> None:
-    """Mean ELPD +/- SEM of each model against the share of the query budget (a paired-ELPD table's rows).
+    Models keep one order in every panel (the paper ranks them by score). Circle: ELPD summed over the pulses, with its SE. Triangle: the
+    difference from the best model with the SE of that paired difference, placed at the model's own ELPD. Dashed line: the best.
+    Points have their model's colour, as in the example fits.
 
     Args:
         ax: Target axes.
-        table: :func:`~pfns4neurostim.analysis.bed_elpd.paired_elpd` rows with ``snapshot_key="frac"``
-            (``frac, reconstructor, mean, sem``).
-        models: Models drawn, in drawing order.
+        table: :func:`~pfns4neurostim.evaluation.loo_elpd.summarise_loo` rows.
+        order: Models from top to bottom; exactly those of ``table``.
+        title: Dataset name; the pulse and curve counts are added.
+        model_labels: Write the model names on the y axis (off for the panels right of the first, which share its order).
+
+    Raises:
+        ValueError: If ``order`` and ``table`` do not hold the same models.
     """
-    for model in models:
-        rows = table[table["reconstructor"] == model].sort_values("frac")
-        st = S.model_style(model)
-        ax.errorbar(S.PAPER_REPLAY_ELPD_PERCENT * rows["frac"].to_numpy(dtype=float), rows["mean"].to_numpy(dtype=float),
-                    yerr=rows["sem"].to_numpy(dtype=float), color=st.color, linestyle=st.linestyle, marker=st.marker,
-                    markersize=S.MARKER_SIZE, linewidth=S.LINE_WIDTH, capsize=0, zorder=st.zorder,
-                    label=S.PAPER_REPLAY_MODEL_LEGEND.format(model=st.label))
-    ax.set_xlabel(S.PAPER_REPLAY_ELPD_XLABEL)
-    ax.set_ylabel(S.PAPER_REPLAY_ELPD_YLABEL)
+    if sorted(order) != sorted(table["model"]):
+        raise ValueError(f"draw_loo_elpd: order {list(order)} does not match the models {list(table['model'])}.")
+    ranked = table.set_index("model").loc[list(order)[::-1]].reset_index()                   # bottom to top
+    y = np.arange(len(ranked), dtype=float)                                                 # [M]
+    best = float(ranked["elpd"].max())
+    ax.axvline(best, color=S.OUTLINE_COLOR, linestyle="--", linewidth=S.REFERENCE_LINE_WIDTH, zorder=1)
+    common = dict(markersize=S.MARKER_SIZE + 1, linestyle="none", linewidth=S.LINE_WIDTH, capsize=0)
+    circle = dict(marker=S.BED_HBMEP_MEAN_MARKER, markerfacecolor="white", zorder=3, **common)
+    triangle = dict(marker=S.BED_HBMEP_DELTA_MARKER, zorder=2, **common)
+    for yi, row in zip(y, ranked.itertuples()):
+        color = S.PAPER_RECRUITMENT_COLORS.get(row.model, S.model_color(row.model))
+        ax.errorbar([row.elpd], [yi], xerr=[row.se], color=color, **circle)
+        if row.elpd < best:
+            ax.errorbar([best + row.delta], [yi + S.PAPER_LOO_DELTA_OFFSET], xerr=[row.delta_se], color=color, **triangle)
+    for style_kw, key in ((circle, "elpd"), (triangle, "delta")):                            # model-neutral legend entries
+        ax.errorbar([], [], xerr=[], color=S.OUTLINE_COLOR, label=S.PAPER_LOO_LEGEND[key], **style_kw)
+    ax.set_yticks(y)
+    ax.set_yticklabels([S.PAPER_LOO_LABELS.get(m, S.model_label(m)) if model_labels else "" for m in ranked["model"]])
+    ax.set_ylim(-S.PAPER_LOO_YLIM_PAD[0], len(ranked) - 1 + S.PAPER_LOO_YLIM_PAD[1])
+    ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(S.PAPER_LOO_X_TICKS))
+    ax.set_title(S.PAPER_LOO_TITLE.format(title=title, pulses=int(ranked["n_pulses"].iloc[0]),
+                                          curves=int(ranked["n_curves"].iloc[0])), fontsize=S.FONT_SIZES["title"])
 
 
-def draw_elpd_by_system(ax: Any, table: pd.DataFrame, series: Sequence[Mapping[str, Any]]) -> None:
-    """Mean ELPD +/- SEM of each (reconstructor, design) system against the share of the query budget.
+def draw_recruitment_examples(axes: Sequence[Any], ill: Any, r2: Mapping[str, float]) -> None:
+    """One recruitment curve fitted by each model on the same pulses: one panel per model, in its colour.
 
-    Same line conventions as :func:`draw_convergence`: a system on its own design is solid with its error bars, a
-    ``reference`` series is lighter and thinner, without them.
+    Dark dots: the pulses the fits used. Pale dots: the other recorded pulses. Line: predictive mean. Shading: the model's own
+    nested central predictive intervals (``ill`` snapshots' ``intervals``), or mean +- z SD when it has none.
 
     Args:
-        ax: Target axes.
-        table: :func:`~pfns4neurostim.analysis.bed_elpd.elpd_by_system` rows
-            (``reconstructor, design_label, frac, mean, sem``).
-        series: Each ``{reconstructor, design_label, linestyle, legend}`` plus an optional ``reference`` flag.
+        axes: One axes per model of ``ill`` (shared x and y).
+        ill: A one-snapshot :class:`~pfns4neurostim.visualization.bed_reconstruction.ReconIllustration` with a coverage.
+        r2: R^2 over all sites of each model's fit, written in its panel (the metric the example was chosen on).
     """
-    for s in series:
-        rows = table[(table["reconstructor"] == s["reconstructor"])
-                     & (table["design_label"] == s["design_label"])].sort_values("frac")
-        st = S.model_style(str(s["reconstructor"]))
-        ref = bool(s.get("reference", False))
-        ax.errorbar(S.PAPER_REPLAY_ELPD_PERCENT * rows["frac"].to_numpy(dtype=float), rows["mean"].to_numpy(dtype=float),
-                    yerr=None if ref else rows["sem"].to_numpy(dtype=float), color=st.color, linestyle=s["linestyle"],
-                    marker=None if ref else st.marker, markersize=S.MARKER_SIZE, capsize=0, zorder=st.zorder,
-                    linewidth=S.BED_E2_REFERENCE_WIDTH if ref else S.LINE_WIDTH,
-                    alpha=S.BED_E2_REFERENCE_ALPHA if ref else 1.0, label=str(s["legend"]))
-    ax.set_xlabel(S.PAPER_REPLAY_ELPD_XLABEL)
-    ax.set_ylabel(S.PAPER_REPLAY_ELPD_YLABEL)
+    from . import bed_reconstruction as bviz  # noqa: PLC0415 - sibling figure module, no cycle
+
+    snap, z = ill.snapshots[0], bviz.interval_z(ill.coverage)
+    for ax, model in zip(axes, ill.reconstructors):
+        color = S.PAPER_RECRUITMENT_COLORS.get(model, S.model_color(model))
+        bviz._panel_hbmep(ax, ill, snap, model, z, colored=True, color=color, target=False,
+                          note=S.PAPER_RECRUITMENT_SCORE.format(r2=r2[model]))
+        ax.set_title(S.PAPER_RECRUITMENT_TITLES.get(model, S.model_label(model)), fontsize=S.FONT_SIZES["title"], color=color)
+    axes[0].set_ylabel(ill.response_label)
+    axes[0].set_ylim(*bviz._y_range(ill))

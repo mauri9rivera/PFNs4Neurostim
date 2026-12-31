@@ -2,7 +2,7 @@
 
 No generator code exists yet (plan Steps 2-3). These checks pin the declaration itself, so a later edit that breaks a
 mixture, a range or the grid rule fails here instead of inside a sampler. Spec:
-``docs/recruitment_curve_finetuning/generator_spec.md``.
+``.research_assistant/docs/technical-notes/generator_spec.md``.
 """
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ def test_log_uniform_ranges_are_positive(cfg: dict[str, Any], keys: tuple[str, .
 
 
 def test_declared_session_answers(cfg: dict[str, Any]) -> None:
-    """The values the user chose on 2026-12-07 (decisions_2026-12-07.md and the Step 1 confirmations)."""
+    """The values the user chose on 2026-12-07 (research log 2026-12-07 and the Step 1 confirmations)."""
     assert cfg["family"]["weights"] == {"rectified_logistic": 0.5, "logistic5": 0.5, "gp_warp": 0.0}
     assert cfg["recruitment_moment"]["weights"] == {"in_range": 0.80, "late": 0.10, "beyond": 0.05, "early": 0.05}
     assert cfg["context_size"]["weights"] == {"scarce": 0.5, "budget": 0.3, "dense": 0.2}

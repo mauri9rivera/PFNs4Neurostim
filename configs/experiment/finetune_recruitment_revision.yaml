@@ -1,0 +1,85 @@
+# Finetune TabPFN-2.5 on the revised recruitment-curve priors (user, 2026-12-27): three versions, one setting changed at a time.
+#
+#   A  configs/generator/recruitment_prior_quiet_baseline.yaml   quieter baseline
+#   B  configs/generator/recruitment_prior_uniform_pulses.yaml   1 to 120 pulses per curve, uniform
+#   C  configs/generator/recruitment_prior_quiet_uniform.yaml    both (the default below)
+# Everything else is RC's run (generator 759e57389c38, learning rate 1.0e-5, one pass over 100,000 tasks, seed 42). Each version has its own run
+# directory (generator id), so the version is chosen on the command line, one line each; run one at a time on the GPU:
+#   python -m pfns4neurostim finetune_recruitment generate --config configs/experiment/finetune_recruitment_revision.yaml --set generator_config=configs/generator/recruitment_prior_quiet_baseline.yaml
+#   python -m pfns4neurostim finetune_recruitment finetune --config configs/experiment/finetune_recruitment_revision.yaml --set generator_config=configs/generator/recruitment_prior_quiet_baseline.yaml
+#   python -m pfns4neurostim finetune_recruitment evaluate --config configs/experiment/finetune_recruitment_revision.yaml --set generator_config=configs/generator/recruitment_prior_quiet_baseline.yaml
+#
+# SELECTION RULE, declared 2026-12-27 (user), before any version was trained. The winner has the highest exact leave-one-out ELPD per
+#   pulse (scripts/bed_loo_elpd.py, floor -20 nats), averaged over hbMEP rat, hbMEP TMS, NINDS APB and NINDS ADM with equal weight. Candidates:
+#   RC, A, B, C. Shown as references only: TabPFN-2.5 and the 17 December checkpoint (27747e6bc0b5).
+#   Always reported next to it, deciding nothing: ELPD at 5-30 random pulses, ELPD without repeated values, the number of floored
+#   pulses, and the synthetic test set. 95 % CIs over animals, participants or recordings; a version is not called better than another
+#   when the CI of their difference includes 0. One training run per version, so differences include training randomness.
+# DEVELOPMENT DATA. The four datasets motivated the revision and set its baseline range: no result on them is a clean test.
+
+experiment: finetune_recruitment
+tag: lr_1.0e-5                      # run dir: <output_root>/<generator_id>/<tag>
+
+generator_config: configs/generator/recruitment_prior_quiet_uniform.yaml   # plain YAML by path: never composed, never touched by --set
+test_generator_config: configs/generator/recruitment_prior_quiet_test.yaml   # the held-out test set's generator (own id, own shard folder)
+shard_root: data/synthetic-recruitment                           # shards: <shard_root>/<generator_id>/{train,validation}
+output_root: output/bed/finetuning/recruitment-prior              # run dir: <output_root>/<generator_id>/<tag> (output/bed/ layout, user 2026-12-09)
+base_model: tabpfn_v2_5             # registry row whose default checkpoint is finetuned; its model_version is recorded
+
+shards:
+  n_train: 100000                   # one pass over about 100,000 tasks (user, 2026-12-07)
+  n_validation: 1000                # held-out synthetic tasks, validation_seed 43
+  n_test: 10003                     # 1,429 per fixed context size x 7 sizes, test_seed 45
+  shard_size: 1000                  # tasks per .npz (first principles)
+
+finetune:                           # one key per FinetuneConfig field (models/pfn/finetune/loop.py)
+  learning_rate: 1.0e-5             # RC's
+  l2sp_weight: 0.003                # L2 penalty toward the pretrained weights (user, 2026-12-07)
+  weight_decay: 0.0                 # AdamW's own decay stays 0 when the L2 penalty is used (user, 2026-12-07)
+  grad_clip_norm: 1.0               # (user, 2026-12-07)
+  tasks_per_step: 16                # gradient accumulation over 16 tasks (user, 2026-12-07)
+  n_passes: 1                       # no epochs (user, 2026-12-07); the 20-task test uses more
+  n_estimators_train: 2             # (user, 2026-12-07)
+  n_estimators_validation: 2        # (user, 2026-12-07)
+  validation_interval_steps: 500    # best-on-validation checkpoint check interval (first principles)
+  n_validation_tasks: 1000          # the whole validation split (first principles)
+  seed: 42
+  device: cuda
+  crps_alpha: 0.0                   # objective (1 - a) CE + a c CRPS (plan Step 9, user 2026-12-10); 0 = the Step 7 objective; arms 0.5 and 1
+  crps_scale: 2.31668               # c (user, 2026-12-10): `loss-scale` on pretrained TabPFN-2.5, median over 16 steps (ratio 1.71-2.67), RTX 3060;
+                                    # output/bed/finetuning/recruitment-prior/759e57389c38/loss_scale/. null = not measured (refused when crps_alpha > 0)
+  loss_scale_steps: 16              # training steps (x tasks_per_step tasks) the loss-scale median is taken over (first principles: 256 tasks)
+  param_alpha: 0.0                  # weight p of the parameter term, (1 - p) x objective + p x mean_k(c_k L_k); 0 = off, as every run before version E
+  param_scale_threshold: 1.0        # c_k of the parameter term, one per parameter (unused at param_alpha 0)
+  param_scale_s50: 1.0
+  param_scale_saturation: 1.0
+  param_tau: 0.02                   # smoothing of the threshold and S50 crossings, in rise units (first principles: a fifth of the 10 % level)
+
+evaluate:                           # `evaluate` subcommand (plan Step 7); see EvaluateConfig in experiments/finetune_recruitment.py
+  checkpoint: null                  # null = <run_dir>/best.ckpt; given to every model whose params have `checkpoint: null`
+  models: [tabpfn_v2_5, tabpfn_v2_5_rcft]   # registry keys, built as bed_reconstruction builds them (user, 2026-12-08)
+  model_params: {}                  # per-model overrides on top of configs/model/<name>.yaml, e.g. {tabpfn_v2_5_rcft: {n_estimators: 2}}
+  online_y_scaler: minmax           # affine y scaler fitted on each task's context; the setting of the BED reconstruction runs (Step 8)
+  floor_nats: -20.0                 # per-observation log-density floor, range-normalised nats (user: the Step 8 floor)
+  half_max_fraction: 0.5            # half-maximal intensity level (user, 2026-12-08); the threshold level is steepness.rise_fractions[0] of the test generator
+  saturation_fraction: 0.95         # saturation_err only for true curves that reach this share of their rise in range (user, 2026-12-27)
+  flat_signal_tolerance: 1.0e-3     # r2_true excluded (counted) when var(true mean at the queries) <= this x var(y_query) (user, 2026-12-09: 37 of 10,002 test tasks; read r2_true's median)
+  n_boot: 2000                      # bootstrap resamples of the summary CIs (first principles)
+  ci_level: 0.95                    # (first principles)
+  seed: 42
+  device: cuda                      # GPU on Mila or Narval; --set evaluate.device=cpu for a local run
+  max_tasks: null                   # null = all test tasks; a smoke run sets a multiple of 6
+  log_every_tasks: 500              # progress line interval (first principles)
+  coverage_levels: [0.5, 0.9]       # central predictive intervals whose coverage is reported (plan Step 9, user 2026-12-10)
+  output_dir: evaluate_quiet_test   # folder under the run dir, one per test set
+  crps_levels: 200                  # quantile levels of the bar CRPS integral (first principles: midpoint rule, O(1/L^2) error)
+
+figures:                            # `figures` subcommand (user, 2026-12-09); see FiguresConfig in experiments/finetune_recruitment.py
+  runs: {"lr_1.0e-5": "1.0e-5"}     # run folder -> legend text; quoted: YAML reads 1.0e-5 as a number
+  untouched_model: tabpfn_v2_5      # reference line and rows (identical in every run; checked)
+  finetuned_model: tabpfn_v2_5_rcft # shade anchor and the rows of each run
+  smoothing_window: 100             # rolling mean of the training loss and gradient norm, in kept steps (first principles: about 1,600 tasks)
+  smoothing_min_periods: 25         # observations a window needs before it is drawn
+  context_sizes: [5, 8, 12, 20, 30]   # the test generator's fixed sizes
+  test_metrics: {r2: median, elpd: mean, threshold_err: mean, half_max_err: mean, r2_true: median}   # statistic each panel is read with
+  output_dir: figures               # <output_root>/<generator_id>/figures/

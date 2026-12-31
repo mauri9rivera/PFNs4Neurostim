@@ -18,7 +18,7 @@ defaults:
 
 experiment: stress_sweep
 family: stress-k2-channel-draws
-tag: ei
+tag: ei_matern52_adam  # GPs on Matern-5/2 + Adam (2026-12-24); the submitted RBF / L-BFGS run keeps its old tag
 
 knob:
   type: k2_channel
@@ -53,11 +53,13 @@ equivalence_margin: 0.05
 
 # GP models run on CPU: measured ~2.2x faster than CUDA for this Adam GP (P0.12); TabPFN stays
 # on `device`. Regret is unaffected; latency is descriptive only (guardrail G1).
+# GP kernel (user, 2026-12-24): Matern-5/2 ARD for GP-MLL and GP-fixed. GP-MLL is fitted by the default of
+# configs/model/gp_mll.yaml (Adam, 100 steps at lr 0.08, one start). GP-fixed noise 0.05 was chosen on RBF (open).
 model_params:
   # CPU pins (user, 2026-11-17: the EI wave runs on Narval / local CPUs). Per model, never a top-level `device`, which is in
   # every cell's identity: flipping it would orphan the cached GP-fixed EI and PFNs4BO native cells. One rep of TabPFN-2.5
   # on one CPU thread: 0.31 s per query, ~28 s per NHP rep (local probe 2026-11-17). TabFM stays on the GPU (top-level
   # cuda): on CPU it needs ~340 s per prediction (wrappers.py).
   tabpfn_v2_5: {device: cpu}
-  gp_mll: {device: cpu}
-  gp_naive: {device: cpu}
+  gp_mll: {device: cpu, kernel: matern52}
+  gp_naive: {device: cpu, kernel: matern52}

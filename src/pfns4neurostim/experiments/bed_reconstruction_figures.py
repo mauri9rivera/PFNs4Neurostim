@@ -71,6 +71,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
+import yaml
 
 from ..data.bed_tasks import RESPONSE_LABEL_KEY, ReconTask
 from ..evaluation import reconstruction as rc
@@ -400,6 +401,7 @@ def build_illustration(
     dense_points: int,
     check_atol: float,
     layout_2d: str = "curves",
+    interval_coverages: Sequence[float] = (),
 ) -> viz.ReconIllustration:
     """Refit every reconstructor on its own design sequence at every snapshot and collect what one illustration draws.
 
@@ -418,6 +420,8 @@ def build_illustration(
         check_atol: Tolerance of the refit-vs-stored check.
         layout_2d: 2-D layout (:data:`style.BED_ILLUSTRATION_LAYOUTS`); ``surfaces`` predicts at the sites instead of
             on the dense grid.
+        interval_coverages: Coverages of the models' own central predictive intervals to collect, ascending (none by
+            default).
 
     Returns:
         The illustration data.
@@ -425,6 +429,7 @@ def build_illustration(
     Raises:
         RuntimeError: If a refitted all-site nRMSE differs from the stored one by more than ``check_atol``.
     """
+    from ..evaluation.predictive_density import raw_quantiles  # noqa: PLC0415
     from .bed_reconstruction import _build  # noqa: PLC0415 - avoids an import cycle with the runner
 
     online_y = str(cfg.raw["online_y_scaler"])
@@ -439,7 +444,7 @@ def build_illustration(
     sites = {r: np.asarray(members[r][1].site_indices, dtype=int) for r in reconstructors}   # [T] each
     snaps: list[viz.ReconSnapshot] = []
     for t in snapshots:
-        mean, std, rmse, fell_back = {}, {}, {}, {}
+        mean, std, rmse, fell_back, intervals = {}, {}, {}, {}, {}
         for recon in reconstructors:
             design_label, seq, stored = members[recon]
             eval_sites, parts = rc.eval_batch(split, sites[recon][:t])   # [S], the batch reconstruct predicts
@@ -457,8 +462,12 @@ def build_illustration(
                 raise RuntimeError(f"{task.task_id} {design_label} rep={rep} {recon} t={t}: refitted nRMSE "
                                    f"{rmse[recon]!r} differs from the stored {want!r} (atol {check_atol}).")
             mean[recon], std[recon] = rc.predict_raw(task, surrogate, scaler, X_dense_unit, t)   # [G], [G]
+            if len(interval_coverages):
+                tail = 0.5 * (1.0 - np.asarray(interval_coverages, dtype=np.float64))      # [L]
+                q = raw_quantiles(surrogate, scaler, X_dense_unit, [*tail, *(1.0 - tail)], task.task_id, t)   # [2L, G]
+                intervals[recon] = np.stack([q[:len(tail)], q[len(tail):]], axis=1)        # [L, 2, G]
             fell_back[recon] = _fallback(surrogate)
-        snaps.append(viz.ReconSnapshot(int(t), mean, std, rmse, fell_back))
+        snaps.append(viz.ReconSnapshot(int(t), mean, std, rmse, fell_back, intervals))
     labels = [task.labels.get(a, style.axis_label(a)) for a in task.axes]
     return viz.ReconIllustration(
         task_id=task.task_id, meta=dict(task.meta), design=design, rep=int(rep), axes=tuple(task.axes),
@@ -661,9 +670,63 @@ def _clear_illustrations(idir: str, formats: Sequence[str]) -> None:
             os.rmdir(root)
 
 
-def _run_tables(run_dir: str) -> dict[str, pd.DataFrame]:
-    tdir = os.path.join(run_dir, "tables")
-    return {name: pd.read_csv(os.path.join(tdir, f"{fname}.csv"))
+def run_list(run: str | Sequence[str]) -> list[str]:
+    """The run directories a figure config's ``run`` names: one path, or a list (the first one is the primary run)."""
+    runs = [run] if isinstance(run, str) else [str(r) for r in run]
+    if not runs:
+        raise ValueError("'run' names no run directory.")
+    return runs
+
+
+def read_run_table(run: str | Sequence[str], name: str, usecols: Any = None) -> pd.DataFrame:
+    """``tables/<name>.csv`` of one run, or of several runs stacked.
+
+    The finetuned model's rows live in their own tree (``output/bed/finetuning/bed-reconstruction``; user, 2026-12-26),
+    so a figure comparing it with the other models reads two runs. Rows both runs hold (the shared random design's
+    sequences, the held-out sites) are kept once.
+
+    Args:
+        run: Run directory, or several.
+        name: Table name without extension.
+        usecols: As in :func:`pandas.read_csv`.
+
+    Returns:
+        The table.
+
+    Raises:
+        ValueError: If two runs hold the same (task, rep, design, reconstructor) cell: the trees must not overlap.
+    """
+    runs = run_list(run)
+    frames = [pd.read_csv(os.path.join(r, "tables", f"{name}.csv"), usecols=usecols) for r in runs]
+    if len(frames) == 1:
+        return frames[0]
+    keys = ["task_id", "rep", "design_label", "reconstructor"]
+    if all(set(keys) <= set(f.columns) for f in frames):
+        cells = pd.concat([f[keys].drop_duplicates() for f in frames], ignore_index=True)
+        if cells.duplicated().any():
+            raise ValueError(f"{runs}: {int(cells.duplicated().sum())} cell(s) of {name}.csv are in more than one run.")
+        return pd.concat(frames, ignore_index=True)
+    return pd.concat(frames, ignore_index=True).drop_duplicates(ignore_index=True)
+
+
+def read_run_config(run: str | Sequence[str]) -> dict[str, Any]:
+    """The resolved ``config.yaml`` of the primary run, with the models and designs of the other runs added."""
+    configs = []
+    for r in run_list(run):
+        with open(os.path.join(r, "config.yaml"), encoding="utf-8") as fh:
+            configs.append(yaml.safe_load(fh))
+    out = configs[0]
+    for other in configs[1:]:
+        out["reconstructors"] += [m for m in other["reconstructors"] if m not in out["reconstructors"]]
+        names = {d["name"] for d in out["designs"]}
+        out["designs"] += [d for d in other["designs"] if d["name"] not in names]
+        out["model_params"] = {**(other.get("model_params") or {}), **(out.get("model_params") or {})}
+        out["resolved"]["model_versions"] = {**other["resolved"]["model_versions"], **out["resolved"]["model_versions"]}
+    return out
+
+
+def _run_tables(run: str | Sequence[str]) -> dict[str, pd.DataFrame]:
+    return {name: read_run_table(run, fname)
             for name, fname in (("cells", "cells"), ("steps", "steps"), ("sequences", "sequences"),
                                 ("held", "held_out"))}
 
@@ -685,7 +748,8 @@ def _checked_recons(run_dir: str, raw: Mapping[str, Any], run_meta: Mapping[str,
 
 
 def write_illustrations(run_dir: str, resolved: Mapping[str, Any], block: Mapping[str, Any] | None,
-                        formats: Sequence[str], out_dir: str | None = None) -> list[str]:
+                        formats: Sequence[str], out_dir: str | None = None,
+                        runs: Sequence[str] | None = None) -> list[str]:
     """Rebuild the illustrations and ``candidates.csv`` of a run (no-op when ``block`` is None).
 
     Args:
@@ -696,6 +760,8 @@ def write_illustrations(run_dir: str, resolved: Mapping[str, Any], block: Mappin
         out_dir: Folder to write into (and to clear of stale figures) instead of
             ``<run_dir>/figures/reconstruction_illustration``, e.g. a preview folder under ``figures/``; the run's own
             illustrations are then never touched.
+        runs: Runs whose tables are read together (:func:`read_run_table`), ``resolved`` then being their merged
+            config (:func:`read_run_config`); default ``run_dir`` alone.
 
     Returns:
         Written paths.
@@ -713,7 +779,7 @@ def write_illustrations(run_dir: str, resolved: Mapping[str, Any], block: Mappin
     _clear_illustrations(idir, formats)
     if not block["designs"]:
         return []
-    tables = _run_tables(run_dir)
+    tables = _run_tables(runs or run_dir)
     recons = [r for r in _checked_recons(run_dir, raw, run_meta, tables["cells"], block["reconstructors"])
               if r not in style.BED_ILLUSTRATION_EXCLUDE]
     combos = _selected(tables["cells"], block, list(run_meta.get("task_ids") or

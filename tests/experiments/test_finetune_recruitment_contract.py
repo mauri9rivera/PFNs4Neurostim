@@ -187,6 +187,7 @@ _NEW_VALUES: dict[str, Any] = {
     "learning_rate": 2.5e-5, "l2sp_weight": 0.5, "weight_decay": 0.25, "grad_clip_norm": 3.0, "tasks_per_step": 7,
     "n_passes": 3, "n_estimators_train": 3, "n_estimators_validation": 4, "validation_interval_steps": 9,
     "n_validation_tasks": 2, "seed": 11, "device": "cpu", "crps_alpha": 0.5, "crps_scale": 7.5, "loss_scale_steps": 3,
+    "param_alpha": 0.25, "param_scale_threshold": 3.0, "param_scale_s50": 4.0, "param_scale_saturation": 5.0, "param_tau": 0.05,
 }
 #: Fields that need another one declared alongside: a CRPS weight needs a measured scale (the loader refuses a null one).
 _COMPANIONS: dict[str, dict[str, Any]] = {"crps_alpha": {"crps_scale": 7.5}}

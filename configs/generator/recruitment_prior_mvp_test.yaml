@@ -15,11 +15,11 @@
 # --- Header of the training file (kept verbatim for traceability) ---
 # Synthetic recruitment-curve prior: minimal first version (plan Step 1, declared 2026-12-07).
 #
-# Spec: docs/recruitment_curve_finetuning/generator_spec.md (one section per axis below).
+# Spec: .research_assistant/docs/technical-notes/generator_spec.md (one section per axis below).
 # Research log: .research_assistant/research_logs/2026-12-07_finetuning-reinstated-as-exploratory-hyp-d-arm.md
 #
 # BLIND RULE (user, 2026-12-07). These ranges were fixed from first principles and from the user's answers in the
-#   question sessions of 2026-12-07 (docs/recruitment_curve_finetuning/decisions_2026-12-07.md). They were NOT set or
+#   question sessions of 2026-12-07 (.research_assistant/research_logs/2026-12-07_recruitment-curve-generator-three-question-sessions.md). They were NOT set or
 #   tuned from the curve statistics of hbMEP rat or NINDS. The authors had seen both datasets during earlier screening
 #   (Sprint #6, Step 12). This file is committed BEFORE the prior-predictive check of plan Step 4. Any range change
 #   after that check is a logged revision (research log + this header) and makes the dataset it was compared to

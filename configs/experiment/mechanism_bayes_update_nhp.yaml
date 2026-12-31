@@ -159,7 +159,7 @@ analysis: bayes_update
 # plus the exemplar (t = 40). Every cell identity is unchanged, so `--only-cached` rebuilds it without compute. The
 # pre-registered grid this header describes (levels 1 / 2 / 4, t 10 / 25 / 50 / 80, 2 draws) stays reachable with
 # --set "context.sizes=[10,25,50,80]" "bayes_update.stress.levels=[1.0,2.0,4.0]" bayes_update.n_context_draws=2 tag=<name>
-tag: baseline
+tag: matern52_adam  # GPs on Matern-5/2 + Adam (2026-12-24); the submitted RBF / L-BFGS run keeps its old tag
 device: cpu
 seed: 42
 output_root: output
@@ -212,12 +212,14 @@ bayes_update:
   # new grid against 45 lengthscales and against 15 outputscales x 19 noises.
   gp_bayes: {lengthscale: [0.05, 2.0, 23], outputscale: [0.05, 5.0, 11], noise: [1.0e-3, 1.0, 13], b2: 1.0,
              prune_mass: 1.0e-10, chunk: 2048, exact_max_components: 64, sd_bins: 32}
-  # The converged L-BFGS GP of the paper (P0.10), plus the mechanism-only lengthscale floor of 2026-10-01 (half the
-  # finest NHP grid step); keep in step with configs/model/gp_mll.yaml by hand.
-  gp_params: {n_opt_steps: 50, lr: 1.0, optimizer: lbfgs, dtype: float64, noise_floor: 1.0e-3, n_restarts: 5,
-              lengthscale_floor: 0.05}
-  # Keep in step with configs/model/gp_naive.yaml by hand.
-  fixed_gp_params: {lengthscale: 0.6931471805599453, outputscale: 1.0, noise: 0.05}
+  # GP-MLL of Hyp A / B since 2026-12-24 (user): Matern-5/2 ARD, Adam 100 steps at lr 0.08, one start (was the converged
+  # L-BFGS RBF GP of P0.10), plus the mechanism-only lengthscale floor of 2026-10-01 (half the finest NHP grid step);
+  # keep in step with configs/model/gp_mll.yaml (optimizer) and the Hyp A / B kernel by hand.
+  gp_params: {n_opt_steps: 100, lr: 0.08, optimizer: adam, dtype: float64, noise_floor: 1.0e-3, n_restarts: 1,
+              lengthscale_floor: 0.05, kernel: matern52}
+  # Keep in step with configs/model/gp_naive.yaml and the Hyp A / B gp_naive model_params by hand (Matern-5/2 since
+  # 2026-12-24; noise 0.05 was chosen on RBF, open).
+  fixed_gp_params: {lengthscale: 0.6931471805599453, outputscale: 1.0, noise: 0.05, kernel: matern52}
   # exemplar.context_sizes [40] (user, 2026-11-07): the anchor must be unobserved at every exemplar t; over t 30-80 the
   # only such site of nhp-s0-e0 sat on the array edge (site 17); at t = 40 alone it is central (site 42; four sites tie for most central). The workshop
   # figure shows t = 40 (at t = 60, site 43, GP-fixed's change was too small to read). Exemplar cells only: no grid

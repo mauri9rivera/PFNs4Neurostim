@@ -14,7 +14,7 @@ whiskers). The aggregation is per site set first (each cell's readout), then acr
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
 import matplotlib as mpl
@@ -26,8 +26,8 @@ from scipy import stats
 from . import style
 
 __all__ = ["plot_error_curves", "target_reach", "plot_target_reach", "paired_differences",
-           "plot_paired_differences", "plot_calibration", "deployment_view", "plot_design_matrix", "design_display_label", "ReconSnapshot", "ReconIllustration",
-           "plot_reconstruction_illustration", "interval_z",
+           "plot_paired_differences", "plot_calibration", "deployment_view", "design_display_label",
+           "ReconSnapshot", "ReconIllustration", "plot_reconstruction_illustration", "interval_z",
            "response_reference", "as_percent_of_max", "elpd_differences", "plot_elpd", "plot_elpd_hbmep_style",
            "split_queried_trials", "plot_reconstruction_illustration_hbmep", "plot_reconstruction_illustration_models"]
 
@@ -126,8 +126,8 @@ def deployment_view(frame: pd.DataFrame) -> pd.DataFrame:
     """Rows a deployed experiment would produce: each model reconstructs from its OWN design (plus model-free designs).
 
     Keeps a row when the design has no design model (random, fixed P1) or its design model is the reconstructor. The
-    off-diagonal cells (one model's queries reconstructed by another) are dropped; they answer the decomposition
-    question (:func:`plot_design_matrix`), not the deployment one (user, 2026-11-29).
+    off-diagonal cells (one model's queries reconstructed by another) are dropped: they are not a deployed setting
+    (user, 2026-11-29). Only runs made with ``cross: true`` contain them.
     """
     model = frame["design_model"]
     keep = model.isna() | (model.astype(str) == "") | (model.astype(str) == frame["reconstructor"].astype(str))
@@ -277,41 +277,6 @@ def plot_calibration(steps: pd.DataFrame, readout: str, exclude: Sequence[str] =
     return fig
 
 
-def plot_design_matrix(cells: pd.DataFrame, metric: str, exclude: Sequence[str] = ()):
-    """Median ``metric`` (lower = better) of every design (rows) x reconstructor (columns), all cells (decomposition).
-
-    Reading it: along a row, which model reconstructs best from the same queries; down a column, whose queries suit
-    that reconstructor best; the diagonal (outlined) is the deployed setting. Active designs only.
-    """
-    act = cells[(cells["design_kind"] == "active") & ~cells["reconstructor"].isin(list(exclude))]
-    table = act.pivot_table(index="design_label", columns="reconstructor", values=metric, aggfunc="median")
-    cols = [r for r in _recons(act, exclude) if r in table.columns]
-    table = table[cols]
-    fig, ax = style.figure("onehalf", panel_aspect=len(table) / max(len(cols), 1), layout=style.LAYOUT_ENGINE)
-    values = table.to_numpy(dtype=float)                                       # [designs, reconstructors]
-    image = ax.imshow(values, cmap=style.SEQUENTIAL_CMAP, aspect="auto")
-    lo, hi = float(np.nanmin(values)), float(np.nanmax(values))
-    for i, label in enumerate(table.index):
-        for j, recon in enumerate(cols):
-            ax.text(j, i, f"{table.iloc[i, j]:.3f}", ha="center", va="center",
-                    fontsize=style.FONT_SIZES["annotation"],
-                    color=style.BED_MATRIX_TEXT_COLOR_LIGHT_CELL
-                    if hi > lo and (values[i, j] - lo) / (hi - lo) > style.BED_MATRIX_LIGHT_THRESHOLD
-                    else style.BED_MATRIX_TEXT_COLOR)
-            if label.partition(":")[2] == recon:
-                ax.add_patch(mpl.patches.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False,
-                                                   edgecolor=style.OUTLINE_COLOR, linewidth=style.LINE_WIDTH * 1.5))
-    ax.set_xticks(list(range(len(cols))))
-    ax.set_xticklabels([style.model_label(c) for c in cols])
-    ax.set_yticks(list(range(len(table))))
-    ax.set_yticklabels([design_display_label(lab) for lab in table.index])
-    ax.set_xlabel(style.BED_MATRIX_XLABEL)
-    ax.set_ylabel(style.BED_MATRIX_YLABEL)
-    fig.colorbar(image, ax=ax, label=style.axis_label(metric))
-    ax.set_title(style.BED_MATRIX_TITLE, fontsize=style.FONT_SIZES["title"])
-    return fig
-
-
 # ---------------------------------------------------------------------------
 # Reconstruction illustration
 # ---------------------------------------------------------------------------
@@ -327,6 +292,8 @@ class ReconSnapshot:
         std: Per reconstructor, predictive SD on the dense grid (raw units), shape [G].
         rmse: Per reconstructor, RMSE over every site / task target range at this prefix (the primary readout).
         fallback: Per reconstructor, whether the fit fell back to a constant-mean model (comparators only).
+        intervals: Per reconstructor, its own central predictive intervals (raw units), shape [L, 2, G]: ``L`` coverages,
+            narrowest first, lower and upper limit. Empty unless asked for.
     """
 
     t: int
@@ -334,6 +301,7 @@ class ReconSnapshot:
     std: Mapping[str, np.ndarray]
     rmse: Mapping[str, float]
     fallback: Mapping[str, bool]
+    intervals: Mapping[str, np.ndarray] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -470,7 +438,8 @@ def as_percent_of_max(ill: ReconIllustration) -> ReconIllustration:
     :func:`response_reference` (view only; the nRMSE scores are unit-free and unchanged)."""
     k = style.BED_ILLUSTRATION_PERCENT / response_reference(ill)
     snaps = tuple(replace(s, mean={m: np.asarray(v, dtype=float) * k for m, v in s.mean.items()},
-                          std={m: np.asarray(v, dtype=float) * k for m, v in s.std.items()}) for s in ill.snapshots)
+                          std={m: np.asarray(v, dtype=float) * k for m, v in s.std.items()},
+                          intervals={m: np.asarray(v, dtype=float) * k for m, v in s.intervals.items()}) for s in ill.snapshots)
     return replace(ill, trials=tuple(np.asarray(t, dtype=float) * k for t in ill.trials), targets=ill.targets * k,
                    query_values={m: np.asarray(v, dtype=float) * k for m, v in ill.query_values.items()},
                    snapshots=snaps,
@@ -970,14 +939,17 @@ def split_queried_trials(trials: Sequence[np.ndarray], query_sites: np.ndarray, 
 
 
 def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot, model: str, z: float,
-                 colored: bool = False) -> None:
+                 colored: bool = False, color: str | None = None, target: bool = True, note: str | None = None) -> None:
     """One (model, snapshot) panel: queried pulses, other pulses, predictive mean and its central band.
 
     ``colored`` False is the hbMEP-paper style (black mean, grey band, no target). ``colored`` True draws the mean and
-    band in the model's own colour and adds the target (site mean of the recorded trials) as a dashed line.
+    band in the model's own colour and adds the target (site mean of the recorded trials) as a dashed line; ``color`` replaces the model colour and
+    ``target`` False leaves that line out. ``note`` replaces the nRMSE in the corner. A snapshot with ``intervals`` draws those
+    nested intervals instead of mean +- z SD: each layer adds the same opacity, so darker means nearer the centre of the predictive.
     """
+    model_color = color or style.model_color(model)
     x_sites, xd = ill.X_sites[:, 0], ill.X_dense[:, 0]                                  # [S], [G]
-    if colored:
+    if colored and target:
         order = np.argsort(x_sites, kind="stable")                                     # [S]
         ax.plot(x_sites[order], ill.targets[order], color=style.BED_ILLUSTRATION_TARGET_COLOR,
                 ls=style.BED_ILLUSTRATION_TARGET_LINESTYLE, lw=style.LINE_WIDTH, zorder=2)
@@ -989,18 +961,23 @@ def _panel_hbmep(ax: mpl.axes.Axes, ill: ReconIllustration, snap: ReconSnapshot,
         ax.plot(np.full(len(left), x_sites[i]), left, linestyle="", marker="o", color=style.BED_HBMEP_UNQUERIED_COLOR,
                 ms=style.MARKER_SIZE * style.BED_HBMEP_UNQUERIED_SIZE, mew=0, zorder=1)
     mean, std = np.asarray(snap.mean[model]), np.asarray(snap.std[model])               # [G], [G]
-    band_color = style.model_color(model) if colored else style.BED_HBMEP_BAND_COLOR
+    band_color = model_color if colored else style.BED_HBMEP_BAND_COLOR
     band_alpha = style.BAND_ALPHA if colored else style.BED_HBMEP_BAND_ALPHA
-    if not (colored and model in style.BED_ILLUSTRATION_NO_BAND):
+    if model in snap.intervals:
+        layers = snap.intervals[model]                                                 # [L, 2, G]
+        layer_alpha = 1.0 - (1.0 - style.PAPER_DENSITY_MAX_ALPHA) ** (1.0 / len(layers))   # all layers stacked = max alpha
+        for lower, upper in layers:
+            ax.fill_between(xd, lower, upper, color=band_color, alpha=layer_alpha, lw=0, zorder=2)
+    elif not (colored and model in style.BED_ILLUSTRATION_NO_BAND):
         ax.fill_between(xd, mean - z * std, mean + z * std, color=band_color, alpha=band_alpha, lw=0, zorder=2)
     ax.plot(x_sites[q_sites[:t]], q_vals[:t], linestyle="", marker="o", color=style.BED_HBMEP_QUERIED_COLOR,
             ms=style.MARKER_SIZE * style.BED_HBMEP_QUERIED_SIZE, mew=0, zorder=3)
     if colored:
-        ax.plot(xd, mean, **{**style.plot_kwargs(model, marker="", label="_nolegend_"), "zorder": 4})
+        ax.plot(xd, mean, **{**style.plot_kwargs(model, marker="", label="_nolegend_"), "zorder": 4, "color": model_color})
     else:
         ax.plot(xd, mean, color=style.BED_HBMEP_MEAN_LINE_COLOR, lw=style.LINE_WIDTH, zorder=4)
     ax.text(style.BED_ILLUSTRATION_TEXT_INSET, 1.0 - style.BED_ILLUSTRATION_TEXT_INSET,
-            style.BED_HBMEP_TEXT["score"].format(rmse=snap.rmse[model]) + _fallback_suffix(snap, model),
+            (note or style.BED_HBMEP_TEXT["score"].format(rmse=snap.rmse[model])) + _fallback_suffix(snap, model),
             transform=ax.transAxes, ha="left", va="top", fontsize=style.FONT_SIZES["annotation"], zorder=8,
             bbox=_TEXT_BOX)
 

@@ -59,13 +59,15 @@ def hbmep_site(condition: str, position: dict[str, float]) -> str:
     return f"{_safe(condition)}_{segment}"
 
 
-def build_hbmep_tasks(bed_trials: BedTrials, *, channels: Sequence[str] | None = None) -> list[ReconTask]:
+def build_hbmep_tasks(bed_trials: BedTrials, *, channels: Sequence[str] | None = None,
+                      allow_repeats: bool = False) -> list[ReconTask]:
     """Turn an hbMEP rat screening table into one reconstruction task per muscle x rat x site.
 
     Args:
         bed_trials: Table from the ``hbmep_rat`` loader (first axis ``amplitude``; then ``segment``, plus
             ``laterality`` for the monopolar configuration).
         channels: Muscles to build tasks for; None = every channel in the table.
+        allow_repeats: Accept several pulses at one amplitude (only the pre-sweep zero-amplitude block has them).
 
     Returns:
         Tasks sorted by ``task_id`` = ``hbmep_rat/<configuration>/<site>/<subject>/<channel>``. ``X_sites`` is [S, 1] in
@@ -96,24 +98,26 @@ def build_hbmep_tasks(bed_trials: BedTrials, *, channels: Sequence[str] | None =
         site = hbmep_site(condition, position)
         tid = "/".join([DATASET, configuration, site, _safe(subject), _safe(channel)])
         amp = np.round(g[AXIS].to_numpy(dtype=np.float64), 9)                     # [P] uA
-        if np.unique(amp).size != amp.size:
+        levels = np.unique(amp)                                                    # [S] ascending
+        if levels.size != amp.size and not allow_repeats:
             raise ValueError(f"{tid}: an amplitude holds more than one pulse; the hbMEP task expects one per level.")
-        if amp.size < 2:
-            raise ValueError(f"{tid}: {amp.size} amplitude level(s); need >= 2.")
+        if levels.size < 2:
+            raise ValueError(f"{tid}: {levels.size} amplitude level(s); need >= 2.")
         idx = np.argsort(amp, kind="stable")                                       # ascending amplitude
-        response = g["response"].to_numpy(dtype=np.float64)[idx]                   # [S]
+        amp, response = amp[idx], g["response"].to_numpy(dtype=np.float64)[idx]    # [P], [P]
         meta = {"subject": subject, "condition": condition, "channel": channel, "configuration": configuration,
-                "site": site, **{a: f"{v:g}" for a, v in position.items()}, "n_levels": str(int(amp.size)),
+                "site": site, **{a: f"{v:g}" for a, v in position.items()}, "n_levels": str(int(levels.size)),
                 "cohort": str(bed_trials.cohort)}
-        tasks.append(ReconTask(task_id=tid, dataset=DATASET, axes=(AXIS,), X_sites=amp[idx][:, None],   # [S, 1]
-                               trials=tuple(np.array([v]) for v in response), meta=meta, labels=labels))
+        tasks.append(ReconTask(task_id=tid, dataset=DATASET, axes=(AXIS,), X_sites=levels[:, None],   # [S, 1]
+                               trials=tuple(response[amp == v].copy() for v in levels), meta=meta, labels=labels))
     if not tasks:
         raise ValueError("no hbMEP task built: the table has no rows for the requested channels.")
     return sorted(tasks, key=lambda t: t.task_id)
 
 
 def build_hbmep_from_screening(data_root: str, screening_config: str,
-                               channels: Sequence[str] | None = None) -> list[ReconTask]:
+                               channels: Sequence[str] | None = None,
+                               include_noise_block: bool = False) -> list[ReconTask]:
     """Load hbMEP rat through its screening config and build the tasks (``TASK_BUILDERS`` entry).
 
     The loader block (rats, muscles, pulse duration, ``configuration``) is declared once, in
@@ -123,6 +127,8 @@ def build_hbmep_from_screening(data_root: str, screening_config: str,
         data_root: Data root (holds ``external/hbmep_rat/``).
         screening_config: Path of the screening config.
         channels: See :func:`build_hbmep_tasks`.
+        include_noise_block: Also keep each rat's 20 pre-sweep zero-amplitude pulses (at one contact configuration), as
+            the paper's analysis does: 46,056 pulses in all. The BED runs leave them out (default).
 
     Returns:
         The tasks of :func:`build_hbmep_tasks`.
@@ -135,5 +141,8 @@ def build_hbmep_from_screening(data_root: str, screening_config: str,
     scfg = load_bed_screening_config(screening_config)
     if scfg.loader != DATASET:
         raise ValueError(f"{screening_config}: loader {scfg.loader!r}, expected {DATASET!r}.")
-    bt = registry.load(scfg.loader, data_root=data_root, **scfg.loader_args)
-    return build_hbmep_tasks(bt, channels=channels)
+    loader_args = dict(scfg.loader_args)
+    if include_noise_block:
+        loader_args["pulse_duration_ms"] = None
+    bt = registry.load(scfg.loader, data_root=data_root, **loader_args)
+    return build_hbmep_tasks(bt, channels=channels, allow_repeats=include_noise_block)
