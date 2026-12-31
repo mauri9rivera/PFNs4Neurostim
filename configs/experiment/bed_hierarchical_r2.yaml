@@ -1,0 +1,34 @@
+# hbMEP's hierarchical Bayesian rectified-logistic model as an R^2 row on the shared random design (user, 2026-12-31), for row C of
+# *Surrogates for BED in recruitment curves*. Until it exists, that row holds a per-curve maximum-likelihood fit and supports no claim
+# against hbMEP (log 2026-12-27).
+#
+#   python scripts/bed_hierarchical_r2.py export                    (main environment; once)
+#   python scripts/bed_hierarchical_r2.py run                       (pfns4neurostim-hbmep environment; resumable, one fit at a time)
+#   python scripts/bed_hierarchical_r2.py assemble                  (main environment; any time, partial results included)
+#
+# hbMEP datasets only: rat monopolar, rat bipolar, human TMS (user, 2026-12-31). NINDS is not fitted.
+# One fit = every curve of a dataset jointly, on the first n pulses of one repetition of the stored random design. Model, priors and units:
+#   configs/model/hbmep_bayes_rectified_logistic.yaml, the engine of the leave-one-out row (row B). The 20-pulse fits of
+#   output/bed/hbmep-reproduction/joint_final_queries use another version of the authors' model and are not mixed in.
+# Rat monopolar and bipolar are fitted separately, as their BED runs are.
+# Starts at 8 pulses, below the model config's min_queries (10, decided for another row): 8 is where row C starts.
+# Convergence (user, 2026-12-13): judged per curve on the scored quantity, split R-hat of the predicted mean at every site <= rhat_max. The flags over
+#   all parameters (R-hat, effective sample size, divergences) are recorded too. A fit that fails is kept and flagged, never dropped.
+# Sampler settings: the paper's (4 x (4000 + 4000), thinning 4, target acceptance 0.8) did not converge at 8 pulses on any dataset. They are chosen in a
+#   pilot (blocks `pilot`) from convergence and time only; no R^2 is computed there.
+# CPU: one fit of 4 chains, pinned to 4 of the machine's 12 logical processors at below-normal priority (user: 30 % of the CPU).
+out_dir: output/bed/hierarchical-r2
+model: configs/model/hbmep_bayes_rectified_logistic.yaml
+name: hbmep_bayes_rectified_logistic
+design: random
+seed: 42
+cpus: [0, 2, 4, 6]
+# overrides of the model config's params, chosen from convergence only. In tests with these settings (archived 2026-12-31, never scored) the curves that
+#   converged were 74 of 96 on rat monopolar at 8 pulses and 151 of 162 on human TMS at 20 (44 of 162 at 8, with a longer warmup).
+sampler: {target_accept_prob: 0.95, num_samples: 16000, thinning: 16}
+datasets:                         # run: the stored random design. first: counts fitted first, all repetitions, in this dataset order
+  hbmep_rat_monopolar: {run: output/bed/bed-reconstruction/hbmep_rat/monopolar/baseline, first: [8, 12, 16, 20]}
+  hbmep_rat_bipolar: {run: output/bed/bed-reconstruction/hbmep_rat/bipolar/baseline, first: [8, 12, 16, 20]}
+  hbmep_tms: {run: output/bed/bed-reconstruction/hbmep_tms/baseline, first: [8, 12, 16, 20]}
+min_count: 8                      # then every count from here to the budget
+pilot: []

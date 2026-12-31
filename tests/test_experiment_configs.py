@@ -46,6 +46,11 @@ def test_experiment_config_loads(path: str, monkeypatch: pytest.MonkeyPatch) -> 
             cfg_loo = yaml.safe_load(f)
         roles = set(cfg_loo["models"].values())
         assert cfg_loo["datasets"] and all(roles <= set(d) for d in cfg_loo["datasets"].values())
+    elif os.path.basename(path) == "bed_hierarchical_r2.yaml":   # read as plain YAML by scripts/bed_hierarchical_r2.py
+        with open(path, encoding="utf-8") as f:
+            cfg_r2 = yaml.safe_load(f)
+        assert os.path.isfile(cfg_r2["model"])
+        assert cfg_r2["datasets"] and all(min(d["first"]) >= cfg_r2["min_count"] for d in cfg_r2["datasets"].values())
     else:
         cfg = load_experiment_config(path)
         assert cfg.models, f"{path}: no models"
